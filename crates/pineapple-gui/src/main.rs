@@ -541,7 +541,7 @@ impl PineappleApp {
                     "Disconnected"
                 }
             )),
-            text("OpenRGB SDK: 127.0.0.1:6742 (checked on LED apply)"),
+            text("LED Backends: Native HID++ (G733) & ratbagd (G403)"),
         ]
         .spacing(6);
 

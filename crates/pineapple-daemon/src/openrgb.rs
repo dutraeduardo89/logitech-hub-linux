@@ -9,21 +9,30 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 /// Default OpenRGB SDK server address.
+#[allow(dead_code)]
 pub const DEFAULT_OPENRGB_ADDR: &str = "127.0.0.1:6742";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const OPENRGB_PROTOCOL_VERSION: u32 = 3;
 
+#[allow(dead_code)]
 const PKT_REQUEST_CONTROLLER_COUNT: u32 = 0;
+#[allow(dead_code)]
 const PKT_REQUEST_CONTROLLER_DATA: u32 = 1;
+#[allow(dead_code)]
 const PKT_REQUEST_PROTOCOL_VERSION: u32 = 40;
+#[allow(dead_code)]
 const PKT_SET_CLIENT_NAME: u32 = 50;
+#[allow(dead_code)]
 const PKT_UPDATE_LEDS: u32 = 1050;
+#[allow(dead_code)]
 const PKT_SET_CUSTOM_MODE: u32 = 1052;
+#[allow(dead_code)]
 const PKT_UPDATE_MODE: u32 = 1100;
 
 /// Discovered OpenRGB mode metadata.
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenRgbMode {
     /// Zero-based mode index.
@@ -39,6 +48,7 @@ pub struct OpenRgbMode {
 }
 
 /// Discovered OpenRGB controller summary.
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenRgbDeviceInfo {
     /// OpenRGB controller index.
@@ -113,7 +123,8 @@ pub fn encode_packet(device_id: u32, packet_id: u32, payload: &[u8]) -> Vec<u8> 
     buf
 }
 
-/// TCP client for a local OpenRGB SDK server.
+/// TCP client for a local OpenRGB SDK server (optional fallback).
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct OpenRgbClient {
     addr: String,
@@ -125,6 +136,7 @@ impl Default for OpenRgbClient {
     }
 }
 
+#[allow(dead_code)]
 impl OpenRgbClient {
     /// Creates an OpenRGB client targeting `addr` (e.g. `127.0.0.1:6742`).
     pub fn new(addr: impl Into<String>) -> Self {
@@ -244,6 +256,7 @@ impl OpenRgbClient {
     }
 }
 
+#[allow(dead_code)]
 async fn send_packet(
     stream: &mut TcpStream,
     device_id: u32,
@@ -257,6 +270,7 @@ async fn send_packet(
         .map_err(|err| PineappleError::Hardware(format!("OpenRGB write failed: {err}")))
 }
 
+#[allow(dead_code)]
 async fn read_packet(stream: &mut TcpStream) -> Result<(u32, u32, Vec<u8>), PineappleError> {
     let mut header = [0u8; 16];
     timeout(IO_TIMEOUT, stream.read_exact(&mut header))
@@ -292,6 +306,7 @@ async fn read_packet(stream: &mut TcpStream) -> Result<(u32, u32, Vec<u8>), Pine
     Ok((device_id, packet_id, payload))
 }
 
+#[allow(dead_code)]
 async fn request_controller_count(stream: &mut TcpStream) -> Result<u32, PineappleError> {
     send_packet(stream, 0, PKT_REQUEST_CONTROLLER_COUNT, &[]).await?;
     let (_dev, _pkt, data) = read_packet(stream).await?;
@@ -303,6 +318,7 @@ async fn request_controller_count(stream: &mut TcpStream) -> Result<u32, Pineapp
     Ok(u32::from_le_bytes([data[0], data[1], data[2], data[3]]))
 }
 
+#[allow(dead_code)]
 async fn request_controller_data(
     stream: &mut TcpStream,
     index: u32,
@@ -318,6 +334,7 @@ async fn request_controller_data(
     parse_controller_data(index, &data)
 }
 
+#[allow(dead_code)]
 async fn send_update_mode(
     stream: &mut TcpStream,
     device_id: u32,
@@ -356,6 +373,7 @@ async fn send_update_mode(
     send_packet(stream, device_id, PKT_UPDATE_MODE, &framed).await
 }
 
+#[allow(dead_code)]
 fn write_str(buf: &mut Vec<u8>, text: &str) {
     let bytes = text.as_bytes();
     buf.extend_from_slice(&((bytes.len() + 1) as u16).to_le_bytes());
@@ -363,6 +381,7 @@ fn write_str(buf: &mut Vec<u8>, text: &str) {
     buf.push(0);
 }
 
+#[allow(dead_code)]
 fn parse_controller_data(index: u32, data: &[u8]) -> Result<OpenRgbDeviceInfo, PineappleError> {
     let mut cursor = 0usize;
     let _data_size = read_u32(data, &mut cursor)?;
@@ -429,6 +448,7 @@ fn parse_controller_data(index: u32, data: &[u8]) -> Result<OpenRgbDeviceInfo, P
     })
 }
 
+#[allow(dead_code)]
 fn read_u16(data: &[u8], cursor: &mut usize) -> Result<u16, PineappleError> {
     if *cursor + 2 > data.len() {
         return Err(PineappleError::Hardware(
@@ -440,6 +460,7 @@ fn read_u16(data: &[u8], cursor: &mut usize) -> Result<u16, PineappleError> {
     Ok(v)
 }
 
+#[allow(dead_code)]
 fn read_u32(data: &[u8], cursor: &mut usize) -> Result<u32, PineappleError> {
     if *cursor + 4 > data.len() {
         return Err(PineappleError::Hardware(
@@ -456,6 +477,7 @@ fn read_u32(data: &[u8], cursor: &mut usize) -> Result<u32, PineappleError> {
     Ok(v)
 }
 
+#[allow(dead_code)]
 fn read_str(data: &[u8], cursor: &mut usize) -> Result<String, PineappleError> {
     let len = read_u16(data, cursor)? as usize;
     if *cursor + len > data.len() {
@@ -469,6 +491,7 @@ fn read_str(data: &[u8], cursor: &mut usize) -> Result<String, PineappleError> {
     Ok(String::from_utf8_lossy(trimmed).into_owned())
 }
 
+#[allow(dead_code)]
 fn skip_bytes(data: &[u8], cursor: &mut usize, count: usize) -> Result<(), PineappleError> {
     if *cursor + count > data.len() {
         return Err(PineappleError::Hardware(

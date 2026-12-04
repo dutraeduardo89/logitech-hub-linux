@@ -3,9 +3,11 @@
 use std::collections::HashMap;
 
 use pineapple_core::error::PineappleError;
-use pineapple_core::models::G403State;
+use pineapple_core::models::{G403State, RgbConfig, RgbEffect};
 use zbus::Connection;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+
+use crate::openrgb::parse_hex_color;
 
 const RATBAG_BUS: &str = "org.freedesktop.ratbag1";
 const RATBAG_MANAGER_PATH: &str = "/org/freedesktop/ratbag1";
@@ -13,6 +15,7 @@ const RATBAG_MANAGER_IFACE: &str = "org.freedesktop.ratbag1.Manager";
 const RATBAG_DEVICE_IFACE: &str = "org.freedesktop.ratbag1.Device";
 const RATBAG_PROFILE_IFACE: &str = "org.freedesktop.ratbag1.Profile";
 const RATBAG_RESOLUTION_IFACE: &str = "org.freedesktop.ratbag1.Resolution";
+const RATBAG_LED_IFACE: &str = "org.freedesktop.ratbag1.Led";
 const DBUS_PROPS_IFACE: &str = "org.freedesktop.DBus.Properties";
 
 /// USB vendor/product prefix reported by `ratbagd` for Logitech G403 HERO.
@@ -246,6 +249,81 @@ impl RatbagG403Backend {
             "onboard profile index {index} not available on G403"
         )))
     }
+
+    /// Configures all G403 HERO LEDs directly via `org.freedesktop.ratbag1.Led`.
+    pub async fn set_leds(&self, config: &RgbConfig) -> Result<(), PineappleError> {
+        let mode = rgb_effect_to_ratbag_mode(config);
+        let (r, g, b) = if mode == 0 {
+            (0u8, 0u8, 0u8)
+        } else {
+            parse_hex_color(&config.color_hex)?
+        };
+        let duration_ms = speed_to_duration_ms(config.speed);
+
+        let conn = system_bus().await?;
+        let device_path = find_g403_device(&conn).await?;
+        let profile_path = find_active_profile(&conn, &device_path).await?;
+        let profile_props = get_all_props(&conn, &profile_path, RATBAG_PROFILE_IFACE).await?;
+        let led_paths = get_object_paths(&profile_props, "Leds");
+        if led_paths.is_empty() {
+            return Err(PineappleError::Unsupported(
+                "G403 profile exposes no ratbagd LEDs".into(),
+            ));
+        }
+
+        for led_path in &led_paths {
+            set_prop(&conn, led_path, RATBAG_LED_IFACE, "Mode", Value::from(mode)).await?;
+
+            if mode != 0 {
+                set_prop(
+                    &conn,
+                    led_path,
+                    RATBAG_LED_IFACE,
+                    "Color",
+                    Value::from((u32::from(r), u32::from(g), u32::from(b))),
+                )
+                .await?;
+                set_prop(
+                    &conn,
+                    led_path,
+                    RATBAG_LED_IFACE,
+                    "Brightness",
+                    Value::from(255u32),
+                )
+                .await?;
+                if mode == 2 || mode == 3 {
+                    set_prop(
+                        &conn,
+                        led_path,
+                        RATBAG_LED_IFACE,
+                        "EffectDuration",
+                        Value::from(duration_ms),
+                    )
+                    .await?;
+                }
+            }
+        }
+
+        commit_device(&conn, &device_path).await
+    }
+}
+
+/// Maps `RgbConfig` to `org.freedesktop.ratbag1.Led.Mode` (`0`=off, `1`=on, `2`=cycle, `3`=breathing).
+pub fn rgb_effect_to_ratbag_mode(config: &RgbConfig) -> u32 {
+    if !config.enabled {
+        return 0;
+    }
+    match config.effect {
+        RgbEffect::Off => 0,
+        RgbEffect::Fixed | RgbEffect::BatteryReactive => 1,
+        RgbEffect::Cycle => 2,
+        RgbEffect::Breathing => 3,
+    }
+}
+
+/// Maps UI speed (`1..=10`) to `ratbagd` `EffectDuration` in milliseconds (`10000..=1000`).
+pub fn speed_to_duration_ms(speed: u8) -> u32 {
+    11_000 - u32::from(speed.clamp(1, 10)) * 1_000
 }
 
 async fn system_bus() -> Result<Connection, PineappleError> {
@@ -459,5 +537,43 @@ mod tests {
         assert!(validate_polling_rate(333, &[125, 250, 500, 1000]).is_err());
         assert!(validate_polling_rate(500, &[]).is_ok());
         assert!(validate_polling_rate(750, &[]).is_err());
+    }
+
+    #[test]
+    fn ratbag_led_mode_and_duration_mapping() {
+        assert_eq!(
+            rgb_effect_to_ratbag_mode(&RgbConfig {
+                enabled: false,
+                effect: RgbEffect::Fixed,
+                ..RgbConfig::default()
+            }),
+            0
+        );
+        assert_eq!(
+            rgb_effect_to_ratbag_mode(&RgbConfig {
+                enabled: true,
+                effect: RgbEffect::Fixed,
+                ..RgbConfig::default()
+            }),
+            1
+        );
+        assert_eq!(
+            rgb_effect_to_ratbag_mode(&RgbConfig {
+                enabled: true,
+                effect: RgbEffect::Cycle,
+                ..RgbConfig::default()
+            }),
+            2
+        );
+        assert_eq!(
+            rgb_effect_to_ratbag_mode(&RgbConfig {
+                enabled: true,
+                effect: RgbEffect::Breathing,
+                ..RgbConfig::default()
+            }),
+            3
+        );
+        assert_eq!(speed_to_duration_ms(1), 10000);
+        assert_eq!(speed_to_duration_ms(10), 1000);
     }
 }
