@@ -4,6 +4,7 @@ mod battery;
 mod g403;
 mod g733;
 mod ipc;
+mod notifications;
 mod openrgb;
 mod state;
 
@@ -21,6 +22,7 @@ use crate::battery::BatteryEngine;
 use crate::g403::RatbagG403Backend;
 use crate::g733::{G733Backend, HidapiG733Backend};
 use crate::ipc::run_ipc_server;
+use crate::notifications::{NotificationTracker, send_desktop_notification};
 use crate::openrgb::OpenRgbClient;
 use crate::state::DaemonState;
 
@@ -92,6 +94,7 @@ async fn run_g733_poll_loop(
 ) {
     let mut backend = Some(HidapiG733Backend::new());
     let mut engine = BatteryEngine::new();
+    let mut notifier = NotificationTracker::new();
     let mut ticker = tokio::time::interval(poll_interval);
     let mut was_connected = false;
 
@@ -138,6 +141,11 @@ async fn run_g733_poll_loop(
                         .await
                 {
                     debug!(error = %err, "battery-reactive OpenRGB update skipped");
+                }
+                if let Some(alert) = notifier.evaluate(&battery)
+                    && let Err(err) = send_desktop_notification(&alert).await
+                {
+                    warn!(error = %err, "failed to send desktop battery notification");
                 }
                 if !was_connected {
                     info!("Logitech G733 connected");

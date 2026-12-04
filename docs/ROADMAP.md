@@ -12,7 +12,7 @@
 ## Phase 2 — G403, OpenRGB, Notifications & Profiles
 - [x] `ratbagd` D-Bus integration via `zbus` (`feat/g403-ratbag-dbus`)
 - [x] OpenRGB SDK TCP client & battery-reactive effects (`feat/openrgb-leds`)
-- [ ] D-Bus desktop battery notifications (`feat/notifications`)
+- [x] D-Bus desktop battery notifications (`feat/notifications`)
 - [ ] Persistent profile switching & validation (`feat/profiles`)
 
 ## Phase 3 — System Tray & Desktop GUI
