@@ -1,5 +1,7 @@
 # Hardware Notes
 
+Logitech Hub Linux auto-detects connected `046d:*` peripherals via `assets/devices.toml` and sysfs USB enumeration, probing HID++ 2.0 features dynamically and integrating with `ratbagd`. Live hardware verification has been officially performed on the **Logitech G733 LIGHTSPEED** (`046d:0ab5`) and **Logitech G403 HERO** (`046d:c08f`); community testing and PRs for additional `assets/devices.toml` models are welcome.
+
 ## Detected Local Hardware
 
 | Device | USB ID | Primary Backend | Fallback |

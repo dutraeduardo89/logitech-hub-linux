@@ -10,6 +10,7 @@ mod ipc;
 mod notifications;
 mod openrgb;
 mod profiles;
+mod registry;
 mod state;
 
 use std::sync::Arc;
@@ -31,6 +32,7 @@ use crate::hotplug::{HotplugEvent, run_ratbag_monitor, spawn_udev_monitor};
 use crate::ipc::run_ipc_server;
 use crate::notifications::{NotificationTracker, send_desktop_notification};
 use crate::profiles::apply_profile;
+use crate::registry::scan_connected_devices;
 use crate::state::DaemonState;
 
 #[tokio::main]
@@ -57,6 +59,10 @@ async fn main() {
     );
 
     let state = Arc::new(RwLock::new(DaemonState::new(config, config_path)));
+    {
+        let mut guard = state.write().await;
+        guard.status.devices = scan_connected_devices(&guard.status.g733, &guard.status.g403);
+    }
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (usb_tx, usb_rx) = mpsc::channel(16);
     let (mouse_tx, mouse_rx) = mpsc::channel(16);
@@ -202,6 +208,8 @@ async fn run_g733_poll_loop(
                         guard.status.g733.inactive_timeout_min = None;
                     }
                     if guard.status.g733 != prev {
+                        guard.status.devices =
+                            scan_connected_devices(&guard.status.g733, &guard.status.g403);
                         guard.publish_status();
                     }
                     let reactive = if is_connected
@@ -278,6 +286,8 @@ async fn run_g733_poll_loop(
                 guard.status.g733.sidetone = None;
                 guard.status.g733.inactive_timeout_min = None;
                 if changed {
+                    guard.status.devices =
+                        scan_connected_devices(&guard.status.g733, &guard.status.g403);
                     guard.publish_status();
                 }
                 if was_connected {
@@ -325,6 +335,8 @@ async fn run_g403_poll_loop(
                 g403_state.rgb = guard.status.g403.rgb.clone();
                 if guard.status.g403 != g403_state {
                     guard.status.g403 = g403_state;
+                    guard.status.devices =
+                        scan_connected_devices(&guard.status.g733, &guard.status.g403);
                     guard.publish_status();
                 }
                 if !was_connected {
@@ -336,6 +348,8 @@ async fn run_g403_poll_loop(
                 let mut guard = state.write().await;
                 if guard.status.g403.connected {
                     guard.status.g403.connected = false;
+                    guard.status.devices =
+                        scan_connected_devices(&guard.status.g733, &guard.status.g403);
                     guard.publish_status();
                 }
                 if was_connected {

@@ -6,8 +6,12 @@ An ultra-lightweight, open-source, offline-first alternative to Logitech G HUB f
 
 ## Supported Devices
 
-- **Logitech G733 LIGHTSPEED Wireless Headset** (`046d:0ab5`) — Native HID++ 2.0 dynamic feature discovery for battery telemetry, charging state, baseline + live drain runtime estimation, sidetone, inactive timeout, RGB lighting (`fixed`, `breathing`, `cycle`, `battery_reactive`, `off`), plus PipeWire audio/mic control (`wpctl`).
-- **Logitech G403 HERO Gaming Mouse** (`046d:c08f`) — Native `ratbagd` D-Bus integration for DPI stages, active DPI, polling rate, onboard profiles, button remapping, and RGB lighting.
+Logitech Hub Linux is architected to **auto-detect and support Logitech hardware (`046d:*`) universally** via a declarative `assets/devices.toml` registry, dynamic HID++ 2.0 feature discovery, and `ratbagd`:
+
+- **Officially live-verified hardware:**
+  - **Logitech G733 LIGHTSPEED Wireless Headset** (`046d:0ab5`) — Native HID++ 2.0 dynamic feature discovery for battery telemetry, charging state, calibrated runtime estimation, sidetone, inactive timeout, RGB lighting (`fixed`, `breathing`, `cycle`, `battery_reactive`, `off`), plus PipeWire audio/mic control (`wpctl`).
+  - **Logitech G403 HERO Gaming Mouse** (`046d:c08f`) — Native `ratbagd` D-Bus integration for DPI stages, active DPI, polling rate, onboard profiles, button remapping, and RGB lighting.
+- **Built-in catalog (`assets/devices.toml`) + generic fallback:** Includes entries for G502 HERO/LIGHTSPEED, G305, G PRO X SUPERLIGHT, G PRO X Wireless Headset, G535, G915, and G203, plus automatic detection for unrecognized `046d:*` devices. Community testing and PRs for additional models are welcome (see [docs/ADDING_DEVICES.md](docs/ADDING_DEVICES.md)).
 
 ## Architecture Overview
 
