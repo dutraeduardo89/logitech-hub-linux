@@ -171,7 +171,7 @@ pub async fn send_desktop_notification(alert: &BatteryAlert) -> Result<(), Pinea
         Some(NOTIFY_IFACE),
         "Notify",
         &(
-            "Pineapple Hub",
+            "Logitech Hub Linux",
             0u32,
             icon,
             summary,

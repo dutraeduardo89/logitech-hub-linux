@@ -100,19 +100,19 @@ impl Default for AppConfig {
     }
 }
 
-/// Returns the default configuration file path (`~/.config/pineapple-hub/config.toml`).
+/// Returns the default configuration file path (`~/.config/logitech-hub-linux/config.toml`).
 pub fn default_config_path() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
         && !xdg.is_empty()
     {
-        return PathBuf::from(xdg).join("pineapple-hub/config.toml");
+        return PathBuf::from(xdg).join("logitech-hub-linux/config.toml");
     }
     if let Ok(home) = std::env::var("HOME")
         && !home.is_empty()
     {
-        return PathBuf::from(home).join(".config/pineapple-hub/config.toml");
+        return PathBuf::from(home).join(".config/logitech-hub-linux/config.toml");
     }
-    PathBuf::from("pineapple-hub.toml")
+    PathBuf::from("logitech-hub-linux.toml")
 }
 
 impl AppConfig {

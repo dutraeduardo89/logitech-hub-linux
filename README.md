@@ -1,76 +1,71 @@
-# Pineapple Hub
+# Logitech Hub Linux
 
-Ultra-lightweight, open-source-powered alternative to Logitech G HUB for Ubuntu Linux, built in Rust.
+An ultra-lightweight, open-source, offline-first alternative to Logitech G HUB for Ubuntu Linux, written in Rust.
+
+> **Disclaimer:** Logitech Hub Linux is an independent, unofficial open-source community project. It is **not** affiliated with, endorsed by, or supported by Logitech International S.A. All product names and trademarks belong to their respective owners.
 
 ## Supported Devices
 
-- **Logitech G733 LIGHTSPEED Headset** (`046d:0ab5`) — HID++ 2.0 battery telemetry, charging state, sidetone, inactive timeout, RGB lighting.
-- **Logitech G403 HERO Gaming Mouse** (`046d:c08f`) — `ratbagd` D-Bus integration for DPI stages, polling rate, button mappings, onboard profiles, and OpenRGB lighting.
+- **Logitech G733 LIGHTSPEED Wireless Headset** (`046d:0ab5`) — Native HID++ 2.0 dynamic feature discovery for battery telemetry, charging state, baseline + live drain runtime estimation, sidetone, inactive timeout, RGB lighting (`fixed`, `breathing`, `cycle`, `battery_reactive`, `off`), plus PipeWire audio/mic control (`wpctl`).
+- **Logitech G403 HERO Gaming Mouse** (`046d:c08f`) — Native `ratbagd` D-Bus integration for DPI stages, active DPI, polling rate, onboard profiles, button remapping, and RGB lighting.
 
 ## Architecture Overview
 
-Pineapple Hub uses a Cargo workspace with a centralized background daemon (`pineapple-daemon`) that owns all hardware access and exposes a versioned JSON-over-Unix-Socket IPC API (`/run/user/$UID/pineapple-hub.sock`) to the CLI, system tray, and desktop GUI.
+All hardware access is centralized in `logihub-daemon` (~1.5–5 MB RSS), exposing a versioned JSON-over-Unix-Socket IPC API (`$XDG_RUNTIME_DIR/logitech-hub-linux.sock`) to the CLI, tray, and desktop GUI.
 
-Crates:
-- `pineapple-core`: shared domain models, TOML config (`~/.config/pineapple-hub/config.toml`), errors, and IPC protocol.
-- `pineapple-daemon`: Tokio-based hardware service, battery engine, `ratbagd` D-Bus, OpenRGB client, notifications, and IPC server.
-- `pineapple-cli`: terminal interface (`clap`).
-- `pineapple-tray`: lightweight StatusNotifierItem system tray (`ksni`).
-- `pineapple-gui`: accessible desktop dashboard (`iced`).
+Binaries:
+- `logihub-daemon`: Tokio-based hardware service, battery engine, PipeWire audio controller, D-Bus notifications, and IPC server.
+- `logihub` (alias `logitech-hub`): beginner-friendly terminal interface.
+- `logihub-tray`: lightweight StatusNotifierItem system tray (`ksni`).
+- `logihub-gui`: G HUB-inspired desktop app (`iced`).
+
+Configuration is persisted in `~/.config/logitech-hub-linux/config.toml`.
 
 ## Dependencies
 
 Ubuntu system packages:
 ```bash
-sudo apt install libhidapi-dev libudev-dev ratbagd openrgb
+sudo apt install libhidapi-dev libudev-dev ratbagd wireplumber
 ```
-
-Optional fallback for G733 audio/battery: `headsetcontrol`.
 
 ## Build & Install
 
-Build and test from source:
+```bash
+./scripts/install.sh
+```
+
+Or build/test manually:
 ```bash
 cargo check --workspace
 cargo test --workspace
 cargo build --release --workspace
 ```
 
-Or run the install script to build release binaries into `~/.local/bin/` and install the user systemd unit:
-```bash
-./scripts/install.sh
-```
-
 ## CLI Usage
 
 ```bash
-pineapple status
-pineapple g733 battery
-pineapple g733 led --effect breathing --color "#FFAA00" --speed 6
-pineapple g403 dpi 800
-pineapple g403 stages 400 800 1600 3200
-pineapple g403 rate 1000
-pineapple profile load gaming
+logihub status
+logihub battery
+logihub audio volume 65
+logihub audio mic-mute
+logihub led g733 --effect breathing --color "#FFAA00" --speed 6
+logihub dpi 800
+logihub profile load gaming
 ```
 
 ## Service Management
 
-Install udev rules for rootless hardware access:
+Install rootless udev rules:
 ```bash
-sudo cp assets/70-pineapple-hub.rules /etc/udev/rules.d/
+sudo cp assets/70-logitech-hub-linux.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
 
-Install and enable the user systemd service:
+Enable and start the user systemd service:
 ```bash
-mkdir -p ~/.config/systemd/user
-cp systemd/pineapple-hub.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now pineapple-hub.service
+systemctl --user enable --now logitech-hub-linux.service
 ```
 
-## Troubleshooting
+## License
 
-- **Permission denied on HID++ device**: verify `70-pineapple-hub.rules` is installed and replug the USB receiver.
-- **G403 not detected**: check `systemctl status ratbagd`.
-- **RGB unavailable**: verify `openrgb --server` is running on `127.0.0.1:6742`.
+MIT — see [LICENSE](LICENSE).

@@ -116,11 +116,11 @@ pub struct PineappleTray {
 
 impl Tray for PineappleTray {
     fn id(&self) -> String {
-        "pineapple-hub".to_string()
+        "logitech-hub-linux".to_string()
     }
 
     fn title(&self) -> String {
-        format!("Pineapple Hub ({})", format_tray_label(&self.state))
+        format!("Logitech Hub Linux ({})", format_tray_label(&self.state))
     }
 
     fn icon_name(&self) -> String {
@@ -220,7 +220,7 @@ impl Tray for PineappleTray {
             led_submenu.into(),
             MenuItem::Separator,
             StandardItem {
-                label: "Open Pineapple Hub".to_string(),
+                label: "Open Logitech Hub Linux".to_string(),
                 activate: Box::new(|_this: &mut Self| {
                     launch_gui();
                 }),
@@ -242,10 +242,10 @@ impl Tray for PineappleTray {
 fn launch_gui() {
     let sibling = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|dir| dir.join("pineapple-gui")))
+        .and_then(|p| p.parent().map(|dir| dir.join("logihub-gui")))
         .filter(|p| p.exists());
 
-    let program = sibling.unwrap_or_else(|| PathBuf::from("pineapple-gui"));
+    let program = sibling.unwrap_or_else(|| PathBuf::from("logihub-gui"));
     let _ = Command::new(program).spawn();
 }
 

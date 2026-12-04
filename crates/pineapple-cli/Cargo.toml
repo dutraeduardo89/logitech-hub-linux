@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "logihub"
+path = "src/main.rs"
+
 [dependencies]
 pineapple-core = { path = "../pineapple-core" }
 clap.workspace = true
