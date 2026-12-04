@@ -11,6 +11,7 @@ const SMOOTHING_WINDOW: usize = 5;
 const MIN_VALID_MV: u16 = 2800;
 const MAX_VALID_MV: u16 = 4500;
 const INVALID_DEBOUNCE: Duration = Duration::from_secs(2);
+const CONNECT_DEBOUNCE: Duration = Duration::from_secs(2);
 const MIN_ESTIMATE_SPAN: Duration = Duration::from_secs(300);
 const FULL_WEIGHT_SPAN_SECS: u64 = 1800;
 const RATED_MINS_LEDS_ON: u32 = 1200; // ~20h
@@ -53,6 +54,62 @@ pub fn voltage_to_percentage(mv: u16) -> u8 {
     }
 
     0
+}
+
+/// Explicit per-device connection lifecycle state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeviceLifecycle {
+    /// Device is offline, powered off, or unplugged.
+    #[default]
+    Disconnected,
+    /// USB/HID++ activity detected; waiting 2s debounce before full sync.
+    Connecting {
+        /// Timestamp when connection attempt began.
+        since: Instant,
+    },
+    /// Ready to run HID++ feature discovery and reapply active profile.
+    Syncing,
+    /// Device is online and synchronized with daemon/profile state.
+    Online,
+}
+
+impl DeviceLifecycle {
+    /// Advances the lifecycle on a valid hardware response or hotplug event.
+    ///
+    /// Returns `true` on the transition into `Syncing` so callers know to reapply the profile.
+    pub fn on_activity(&mut self, now: Instant) -> bool {
+        match *self {
+            Self::Disconnected => {
+                *self = Self::Connecting { since: now };
+                false
+            }
+            Self::Connecting { since } => {
+                if now.saturating_duration_since(since) >= CONNECT_DEBOUNCE {
+                    *self = Self::Syncing;
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::Syncing => {
+                *self = Self::Online;
+                false
+            }
+            Self::Online => false,
+        }
+    }
+
+    /// Marks the lifecycle `Online` once profile sync completes.
+    pub fn mark_synced(&mut self) {
+        if *self == Self::Syncing {
+            *self = Self::Online;
+        }
+    }
+
+    /// Transitions immediately to `Disconnected`.
+    pub fn on_disconnect(&mut self) {
+        *self = Self::Disconnected;
+    }
 }
 
 /// Stateful battery telemetry processor handling power transitions, glitches, and drain estimation.
@@ -303,5 +360,29 @@ mod tests {
         }
         assert_eq!(last.percentage, Some(70));
         assert_eq!(last.estimated_minutes, Some(210));
+    }
+
+    #[test]
+    fn device_lifecycle_transitions_debounce_then_sync() {
+        let mut lc = DeviceLifecycle::default();
+        let t0 = Instant::now();
+        assert_eq!(lc, DeviceLifecycle::Disconnected);
+
+        assert!(!lc.on_activity(t0));
+        assert!(matches!(lc, DeviceLifecycle::Connecting { .. }));
+
+        // Before 2s debounce, stays Connecting.
+        assert!(!lc.on_activity(t0 + Duration::from_secs(1)));
+        assert!(matches!(lc, DeviceLifecycle::Connecting { .. }));
+
+        // At 2s, transitions to Syncing and requests profile reapply.
+        assert!(lc.on_activity(t0 + Duration::from_secs(2)));
+        assert_eq!(lc, DeviceLifecycle::Syncing);
+
+        lc.mark_synced();
+        assert_eq!(lc, DeviceLifecycle::Online);
+
+        lc.on_disconnect();
+        assert_eq!(lc, DeviceLifecycle::Disconnected);
     }
 }

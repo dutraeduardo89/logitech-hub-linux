@@ -1,4 +1,4 @@
-//! System tray client for Pineapple Hub.
+//! System tray client for Logitech Hub Linux (`logihub-tray`).
 
 mod tray;
 
@@ -10,12 +10,22 @@ use std::time::Duration;
 
 use ksni::blocking::TrayMethods;
 use pineapple_core::ipc::{
-    IpcCommand, IpcPayload, IpcRequest, default_socket_path, send_ipc_request,
+    IpcCommand, IpcPayload, IpcRequest, default_socket_path, send_ipc_request, subscribe_ipc_events,
 };
 
 use crate::tray::{PineappleTray, TrayState};
 
-const POLL_INTERVAL: Duration = Duration::from_secs(10);
+const RECONNECT_DELAY: Duration = Duration::from_secs(3);
+
+fn fetch_profiles(socket_path: &Path) -> Vec<String> {
+    match send_ipc_request(socket_path, &IpcRequest::new(IpcCommand::ListProfiles)) {
+        Ok(p_resp) => match p_resp.result {
+            Ok(IpcPayload::Profiles(list)) => list,
+            _ => Vec::new(),
+        },
+        Err(_) => Vec::new(),
+    }
+}
 
 fn fetch_tray_state(socket_path: &Path) -> TrayState {
     let status_resp = send_ipc_request(socket_path, &IpcRequest::new(IpcCommand::GetStatus));
@@ -26,18 +36,10 @@ fn fetch_tray_state(socket_path: &Path) -> TrayState {
         return TrayState::default();
     };
 
-    let profiles = match send_ipc_request(socket_path, &IpcRequest::new(IpcCommand::ListProfiles)) {
-        Ok(p_resp) => match p_resp.result {
-            Ok(IpcPayload::Profiles(list)) => list,
-            _ => Vec::new(),
-        },
-        Err(_) => Vec::new(),
-    };
-
     TrayState {
         daemon_online: true,
         status: *status,
-        profiles,
+        profiles: fetch_profiles(socket_path),
     }
 }
 
@@ -61,14 +63,32 @@ fn main() {
     };
 
     while running.load(Ordering::SeqCst) {
-        thread::sleep(POLL_INTERVAL);
+        let profiles = fetch_profiles(&socket_path);
+        let sub_res = subscribe_ipc_events(&socket_path, |status| {
+            let profs = if profiles.is_empty() {
+                fetch_profiles(&socket_path)
+            } else {
+                profiles.clone()
+            };
+            handle.update(|tray| {
+                tray.state = TrayState {
+                    daemon_online: true,
+                    status,
+                    profiles: profs,
+                };
+            });
+            running.load(Ordering::SeqCst)
+        });
+
         if !running.load(Ordering::SeqCst) {
             break;
         }
-        let next = fetch_tray_state(&socket_path);
-        handle.update(|tray| {
-            tray.state = next;
-        });
+        if sub_res.is_err() {
+            handle.update(|tray| {
+                tray.state = TrayState::default();
+            });
+        }
+        thread::sleep(RECONNECT_DELAY);
     }
 
     handle.shutdown();

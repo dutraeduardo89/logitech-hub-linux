@@ -48,8 +48,9 @@ pub async fn run_ipc_server(
                 match accept_res {
                     Ok((stream, _addr)) => {
                         let state = Arc::clone(&state);
+                        let shutdown_rx = shutdown.clone();
                         tokio::spawn(async move {
-                            handle_connection(stream, state).await;
+                            handle_connection(stream, state, shutdown_rx).await;
                         });
                     }
                     Err(err) => {
@@ -74,7 +75,11 @@ pub async fn run_ipc_server(
     Ok(())
 }
 
-async fn handle_connection(stream: UnixStream, state: Arc<RwLock<DaemonState>>) {
+async fn handle_connection(
+    stream: UnixStream,
+    state: Arc<RwLock<DaemonState>>,
+    mut shutdown: watch::Receiver<bool>,
+) {
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader);
     let mut line = String::new();
@@ -95,40 +100,87 @@ async fn handle_connection(stream: UnixStream, state: Arc<RwLock<DaemonState>>) 
         }
     }
 
-    let response = process_raw_request(&line, &state).await;
-    let mut encoded = match serde_json::to_string(&response) {
-        Ok(json) => json,
-        Err(err) => {
-            warn!(error = %err, "failed to serialize IPC response");
-            return;
-        }
-    };
-    encoded.push('\n');
-
-    if let Err(err) = timeout(IO_TIMEOUT, writer.write_all(encoded.as_bytes())).await {
-        debug!(error = %err, "IPC write timed out");
-    }
-}
-
-async fn process_raw_request(raw: &str, state: &Arc<RwLock<DaemonState>>) -> IpcResponse {
-    let request: IpcRequest = match serde_json::from_str(raw.trim_end()) {
+    let request: IpcRequest = match serde_json::from_str(line.trim_end()) {
         Ok(req) => req,
         Err(err) => {
-            return IpcResponse::err("invalid_request", format!("malformed JSON request: {err}"));
+            let resp =
+                IpcResponse::err("invalid_request", format!("malformed JSON request: {err}"));
+            let _ = write_json_line(&mut writer, &resp).await;
+            return;
         }
     };
 
     if request.version != IPC_PROTOCOL_VERSION {
-        return IpcResponse::err(
+        let resp = IpcResponse::err(
             "version_mismatch",
             format!(
                 "unsupported protocol version {}, expected {IPC_PROTOCOL_VERSION}",
                 request.version
             ),
         );
+        let _ = write_json_line(&mut writer, &resp).await;
+        return;
     }
 
-    dispatch_command(request.command, state).await
+    if matches!(request.command, IpcCommand::Subscribe) {
+        let (initial, mut rx) = {
+            let guard = state.read().await;
+            (guard.status.clone(), guard.events_tx.subscribe())
+        };
+        if write_json_line(
+            &mut writer,
+            &IpcResponse::ok(IpcPayload::Status(Box::new(initial))),
+        )
+        .await
+        .is_err()
+        {
+            return;
+        }
+        loop {
+            tokio::select! {
+                ev = rx.recv() => {
+                    match ev {
+                        Ok(status) => {
+                            let resp = IpcResponse::ok(IpcPayload::Status(Box::new(status)));
+                            if write_json_line(&mut writer, &resp).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    let response = dispatch_command(request.command, &state).await;
+    let _ = write_json_line(&mut writer, &response).await;
+}
+
+async fn write_json_line(
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    response: &IpcResponse,
+) -> Result<(), ()> {
+    let mut encoded = match serde_json::to_string(response) {
+        Ok(json) => json,
+        Err(err) => {
+            warn!(error = %err, "failed to serialize IPC response");
+            return Err(());
+        }
+    };
+    encoded.push('\n');
+
+    match timeout(IO_TIMEOUT, writer.write_all(encoded.as_bytes())).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) | Err(_) => Err(()),
+    }
 }
 
 async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>) -> IpcResponse {
@@ -196,6 +248,11 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
             for w in warnings {
                 warn!(warning = %w, "non-fatal backend warning while applying profile");
             }
+            state.read().await.publish_status();
+            IpcResponse::ok(IpcPayload::Ack)
+        }
+        IpcCommand::Subscribe => {
+            // Handled in `handle_connection`.
             IpcResponse::ok(IpcPayload::Ack)
         }
         IpcCommand::SetG403Dpi { dpi } => {
@@ -287,7 +344,10 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
                     .await;
                     match res {
                         Ok(Ok(())) => {
-                            state.write().await.status.g733.rgb = config;
+                            let guard = state.write().await;
+                            let mut guard = guard;
+                            guard.status.g733.rgb = config;
+                            guard.publish_status();
                             IpcResponse::ok(IpcPayload::Ack)
                         }
                         Ok(Err(err)) => error_to_ipc(err),
@@ -296,7 +356,9 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
                 }
                 "g403" => match RatbagG403Backend::new().set_leds(&config).await {
                     Ok(()) => {
-                        state.write().await.status.g403.rgb = config;
+                        let mut guard = state.write().await;
+                        guard.status.g403.rgb = config;
+                        guard.publish_status();
                         IpcResponse::ok(IpcPayload::Ack)
                     }
                     Err(err) => error_to_ipc(err),
@@ -321,7 +383,9 @@ where
     .await;
     match res {
         Ok(Ok(audio)) => {
-            state.write().await.status.audio = audio;
+            let mut guard = state.write().await;
+            guard.status.audio = audio;
+            guard.publish_status();
             IpcResponse::ok(IpcPayload::Ack)
         }
         Ok(Err(err)) => error_to_ipc(err),
@@ -339,6 +403,7 @@ where
                 let mut guard = state.write().await;
                 refreshed.rgb = guard.status.g403.rgb.clone();
                 guard.status.g403 = refreshed;
+                guard.publish_status();
             }
             IpcResponse::ok(IpcPayload::Ack)
         }
