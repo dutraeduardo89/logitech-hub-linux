@@ -9,6 +9,20 @@ ICONS_DIR="${HOME}/.local/share/icons/hicolor/scalable/apps"
 
 cd "${ROOT_DIR}"
 
+if ! command -v npm >/dev/null 2>&1 && [ -s "${HOME}/.nvm/nvm.sh" ]; then
+    # shellcheck source=/dev/null
+    . "${HOME}/.nvm/nvm.sh"
+fi
+
+echo "Preparing Tauri Linux sysdeps..."
+"${ROOT_DIR}/scripts/setup-tauri-sysdeps.sh"
+
+echo "Building Logitech Hub Linux desktop UI (React + Tailwind)..."
+if [ ! -d "${ROOT_DIR}/ui/node_modules" ]; then
+    npm --prefix "${ROOT_DIR}/ui" install --no-audit --no-fund
+fi
+npm --prefix "${ROOT_DIR}/ui" run build
+
 echo "Building Logitech Hub Linux release binaries..."
 cargo build --release -p pineapple-cli -p pineapple-gui
 
@@ -33,7 +47,7 @@ cat <<EOF
 
 Installed binaries to ${BIN_DIR}:
   - logihub (unified CLI + daemon + tray, symlinked as logitech-hub)
-  - logihub-gui (desktop app)
+  - logihub-gui (Tauri v2 desktop app)
 
 Installed desktop launcher & icon:
   - ${APPS_DIR}/logitech-hub-linux.desktop

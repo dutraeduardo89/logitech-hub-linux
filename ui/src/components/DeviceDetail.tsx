@@ -1,0 +1,366 @@
+import { useState } from "react";
+import {
+  BatteryCharging,
+  Crosshair,
+  PlusSquare,
+  Sun,
+  Volume2,
+} from "lucide-react";
+import {
+  deviceImageUrl,
+  formatActionLabel,
+  formatRemainingTime,
+  type DetectedDevice,
+  type DeviceStatus,
+  type RgbConfig,
+} from "../types";
+import { AssignmentsPanel } from "./AssignmentsPanel";
+import { AudioPanel } from "./AudioPanel";
+import { LightsyncPanel } from "./LightsyncPanel";
+import { PowerPanel } from "./PowerPanel";
+import { SensitivityPanel } from "./SensitivityPanel";
+
+type RailTab = "lighting" | "assignments" | "sensitivity" | "audio" | "power";
+
+interface DeviceDetailProps {
+  device: DetectedDevice;
+  status: DeviceStatus;
+  onSetRgb: (device: "g733" | "g403", config: RgbConfig) => void;
+  onSelectDpi: (dpi: number) => void;
+  onApplyDpiStages: (stages: number[]) => void;
+  onSetPollingRate: (hz: number) => void;
+  onSetOnboardProfile: (index: number) => void;
+  onAssignButton: (index: number, action: string) => void;
+  onSetOutputVolume: (vol: number) => void;
+  onToggleOutputMute: (muted: boolean) => void;
+  onSetInputVolume: (vol: number) => void;
+  onToggleInputMute: (muted: boolean) => void;
+  onSetDefaultOutput: (id: number) => void;
+  onSetDefaultInput: (id: number) => void;
+  onSetSidetone: (level: number) => void;
+  onSetTimeout: (minutes: number) => void;
+}
+
+// Calibrated to the official top-down assets/devices/g403.webp (453x900)
+const G403_CALLOUTS: {
+  index: number;
+  code: string;
+  anchorX: number; // % inside 620x460 showcase SVG
+  anchorY: number;
+  labelX: number;
+  labelY: number;
+  side: "left" | "right";
+}[] = [
+  {
+    index: 0,
+    code: "G1",
+    anchorX: 43,
+    anchorY: 32,
+    labelX: 8,
+    labelY: 22,
+    side: "left",
+  },
+  {
+    index: 4,
+    code: "G5",
+    anchorX: 37.5,
+    anchorY: 46,
+    labelX: 8,
+    labelY: 46,
+    side: "left",
+  },
+  {
+    index: 3,
+    code: "G4",
+    anchorX: 38.5,
+    anchorY: 60,
+    labelX: 8,
+    labelY: 66,
+    side: "left",
+  },
+  {
+    index: 2,
+    code: "G3",
+    anchorX: 50.5,
+    anchorY: 34,
+    labelX: 92,
+    labelY: 16,
+    side: "right",
+  },
+  {
+    index: 1,
+    code: "G2",
+    anchorX: 57,
+    anchorY: 32,
+    labelX: 92,
+    labelY: 34,
+    side: "right",
+  },
+  {
+    index: 5,
+    code: "G6",
+    anchorX: 50.5,
+    anchorY: 47,
+    labelX: 92,
+    labelY: 54,
+    side: "right",
+  },
+];
+
+export function DeviceDetail(props: DeviceDetailProps) {
+  const { device, status } = props;
+  const isMouse = device.id === "g403" || device.category === "mouse";
+
+  const [tab, setTab] = useState<RailTab>(isMouse ? "sensitivity" : "lighting");
+  const [selectedButton, setSelectedButton] = useState<number>(0);
+
+  const railItems: { id: RailTab; label: string; icon: JSX.Element }[] = isMouse
+    ? [
+        {
+          id: "lighting",
+          label: "LIGHTSYNC",
+          icon: <Sun className="w-5 h-5" />,
+        },
+        {
+          id: "assignments",
+          label: "Assignments",
+          icon: <PlusSquare className="w-5 h-5" />,
+        },
+        {
+          id: "sensitivity",
+          label: "Sensitivity (DPI)",
+          icon: <Crosshair className="w-5 h-5" />,
+        },
+      ]
+    : [
+        {
+          id: "lighting",
+          label: "LIGHTSYNC",
+          icon: <Sun className="w-5 h-5" />,
+        },
+        {
+          id: "audio",
+          label: "Acoustics & Mic",
+          icon: <Volume2 className="w-5 h-5" />,
+        },
+        {
+          id: "power",
+          label: "Power & Battery",
+          icon: <BatteryCharging className="w-5 h-5" />,
+        },
+      ];
+
+  const activeRgb = isMouse ? status.g403.rgb : status.g733.rgb;
+  const glowColor =
+    activeRgb.enabled && activeRgb.effect !== "off"
+      ? activeRgb.color_hex
+      : "#00B8FC";
+
+  return (
+    <div className="flex-1 flex min-h-0 overflow-hidden">
+      {/* Left 56px Vertical Icon Rail (Icons only — zero broken wrapping text) */}
+      <aside className="w-14 shrink-0 bg-[#0C0C10] border-r border-[#1F1F27] flex flex-col items-center py-3 gap-2">
+        {railItems.map((item) => {
+          const active = tab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setTab(item.id)}
+              title={item.label}
+              aria-label={item.label}
+              className={`w-11 h-11 rounded-md flex items-center justify-center transition-colors cursor-pointer ${
+                active
+                  ? "bg-[#00B8FC] text-[#08080A] shadow-[0_0_16px_rgba(0,184,252,0.35)]"
+                  : "text-[#8A8A96] hover:text-white hover:bg-[#18181F]"
+              }`}
+            >
+              {item.icon}
+            </button>
+          );
+        })}
+      </aside>
+
+      {/* Middle Configuration Panel (~330px) */}
+      <section className="w-[332px] shrink-0 bg-[#121216] border-r border-[#1F1F27] overflow-y-auto p-5">
+        {isMouse && tab === "sensitivity" && (
+          <SensitivityPanel
+            g403={status.g403}
+            onSelectDpi={props.onSelectDpi}
+            onApplyStages={props.onApplyDpiStages}
+            onSetPollingRate={props.onSetPollingRate}
+            onSetOnboardProfile={props.onSetOnboardProfile}
+          />
+        )}
+        {isMouse && tab === "assignments" && (
+          <AssignmentsPanel
+            g403={status.g403}
+            selectedButton={selectedButton}
+            onSelectButton={setSelectedButton}
+            onAssignButton={props.onAssignButton}
+          />
+        )}
+        {isMouse && tab === "lighting" && (
+          <LightsyncPanel
+            deviceId="g403"
+            config={status.g403.rgb}
+            onApply={(cfg) => props.onSetRgb("g403", cfg)}
+          />
+        )}
+        {!isMouse && tab === "lighting" && (
+          <LightsyncPanel
+            deviceId="g733"
+            config={status.g733.rgb}
+            onApply={(cfg) => props.onSetRgb("g733", cfg)}
+          />
+        )}
+        {!isMouse && tab === "audio" && (
+          <AudioPanel
+            audio={status.audio}
+            g733={status.g733}
+            onSetOutputVolume={props.onSetOutputVolume}
+            onToggleOutputMute={props.onToggleOutputMute}
+            onSetInputVolume={props.onSetInputVolume}
+            onToggleInputMute={props.onToggleInputMute}
+            onSetDefaultOutput={props.onSetDefaultOutput}
+            onSetDefaultInput={props.onSetDefaultInput}
+            onSetSidetone={props.onSetSidetone}
+          />
+        )}
+        {!isMouse && tab === "power" && (
+          <PowerPanel g733={status.g733} onSetTimeout={props.onSetTimeout} />
+        )}
+      </section>
+
+      {/* Right Device Showcase */}
+      <main className="flex-1 bg-[#08080A] relative flex flex-col items-center justify-center p-6 overflow-hidden">
+        {/* Ambient RGB Glow */}
+        <div
+          className="pointer-events-none absolute w-80 h-80 rounded-full blur-[110px] opacity-15 transition-colors duration-500"
+          style={{ backgroundColor: glowColor }}
+        />
+
+        {isMouse && tab === "assignments" ? (
+          /* G403 HERO Interactive Callout Showcase */
+          <div className="relative w-full max-w-[640px] h-[460px] flex items-center justify-center">
+            <img
+              src={deviceImageUrl(device.image_key)}
+              alt={device.name}
+              draggable={false}
+              className="h-[400px] w-auto object-contain select-none drop-shadow-[0_20px_36px_rgba(0,0,0,0.85)]"
+            />
+
+            {/* Crisp Leader Lines SVG */}
+            <svg
+              viewBox="0 0 100 100"
+              preserveAspectRatio="none"
+              className="pointer-events-none absolute inset-0 w-full h-full"
+            >
+              {G403_CALLOUTS.map((c) => {
+                const isSelected = selectedButton === c.index;
+                const kneeX =
+                  c.side === "left"
+                    ? Math.max(c.labelX + 16, c.anchorX - 8)
+                    : Math.min(c.labelX - 16, c.anchorX + 8);
+                return (
+                  <g key={c.code}>
+                    <polyline
+                      points={`${c.anchorX},${c.anchorY} ${kneeX},${c.labelY} ${c.labelX},${c.labelY}`}
+                      fill="none"
+                      stroke={isSelected ? "#00B8FC" : "#4A4A58"}
+                      strokeWidth={isSelected ? "0.45" : "0.28"}
+                    />
+                  </g>
+                );
+              })}
+            </svg>
+
+            {/* Interactive Anchor Dots & Labels */}
+            {G403_CALLOUTS.map((c) => {
+              const isSelected = selectedButton === c.index;
+              const mapped =
+                status.g403.buttons.find((b) => b.index === c.index)?.action ??
+                `button ${c.index + 1}`;
+              return (
+                <div key={c.code}>
+                  {/* Dot on mouse button */}
+                  <button
+                    type="button"
+                    onClick={() => setSelectedButton(c.index)}
+                    style={{ left: `${c.anchorX}%`, top: `${c.anchorY}%` }}
+                    title={`${c.code}: ${formatActionLabel(mapped)}`}
+                    className={`absolute -translate-x-1/2 -translate-y-1/2 rounded-full transition-all cursor-pointer ${
+                      isSelected
+                        ? "w-3.5 h-3.5 bg-[#00B8FC] ring-4 ring-[#00B8FC]/30 z-20"
+                        : "w-2.5 h-2.5 bg-white/90 hover:bg-[#00B8FC] z-10"
+                    }`}
+                  />
+                  {/* Callout label */}
+                  <button
+                    type="button"
+                    onClick={() => setSelectedButton(c.index)}
+                    style={{
+                      left: c.side === "left" ? "2%" : undefined,
+                      right: c.side === "right" ? "2%" : undefined,
+                      top: `${c.labelY}%`,
+                    }}
+                    className={`absolute -translate-y-1/2 px-2.5 py-1 rounded border text-xs transition-colors cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
+                      isSelected
+                        ? "bg-[#00B8FC]/15 border-[#00B8FC] text-white"
+                        : "bg-[#141418]/90 border-[#26262E] text-[#D1D1DA] hover:border-[#4A4A58] hover:text-white"
+                    }`}
+                  >
+                    <span className="text-[10px] font-bold text-[#00B8FC]">
+                      {c.code}
+                    </span>
+                    <span className="font-medium">
+                      {formatActionLabel(mapped)}
+                    </span>
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          /* Clean Studio Product Showcase */
+          <div className="flex flex-col items-center gap-6 z-10">
+            <img
+              src={deviceImageUrl(device.image_key)}
+              alt={device.name}
+              draggable={false}
+              className="max-h-[400px] max-w-[420px] object-contain select-none drop-shadow-[0_24px_40px_rgba(0,0,0,0.85)]"
+            />
+            <div className="flex items-center gap-3 text-xs">
+              {isMouse ? (
+                <>
+                  <span className="px-3 py-1.5 rounded-md bg-[#141418] border border-[#26262E] text-[#D1D1DA] font-medium">
+                    {status.g403.active_dpi ?? "--"} DPI
+                  </span>
+                  <span className="px-3 py-1.5 rounded-md bg-[#141418] border border-[#26262E] text-[#D1D1DA] font-medium">
+                    {status.g403.polling_rate_hz ?? "--"} Hz
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="px-3 py-1.5 rounded-md bg-[#141418] border border-[#26262E] text-[#D1D1DA] font-medium">
+                    {status.g733.connected &&
+                    status.g733.battery.percentage !== null
+                      ? `Battery ${status.g733.battery.percentage}%`
+                      : "Headset Offline"}
+                  </span>
+                  {status.g733.connected && (
+                    <span className="px-3 py-1.5 rounded-md bg-[#141418] border border-[#26262E] text-[#9A9AA6]">
+                      {formatRemainingTime(
+                        status.g733.battery.estimated_minutes
+                      )}
+                    </span>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}

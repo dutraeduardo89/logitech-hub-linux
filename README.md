@@ -19,7 +19,7 @@ All hardware access is centralized in `logihub-daemon` (~1.5–5 MB RSS), exposi
 
 Binaries:
 - `logihub` (alias `logitech-hub`): unified CLI, background hardware service (`logihub daemon`), and StatusNotifierItem tray (`logihub tray`).
-- `logihub-gui`: authentic G HUB-inspired desktop app (`iced`) with SVG device views and live IPC push updates.
+- `logihub-gui`: authentic Logitech G HUB-inspired desktop app (Tauri v2 + React + TypeScript + Tailwind CSS) with official transparent WebP product assets and real-time IPC push updates; exits completely to 0 MB RAM on window close.
 
 Configuration is persisted in `~/.config/logitech-hub-linux/config.toml`.
 

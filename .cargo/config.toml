@@ -1,0 +1,2 @@
+[env]
+PKG_CONFIG_PATH = { value = "target/tauri-sysdeps/pkgconfig", relative = true }
