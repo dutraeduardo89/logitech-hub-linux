@@ -14,6 +14,7 @@ use tokio::sync::{RwLock, watch};
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
+use crate::audio::WpctlAudioBackend;
 use crate::g403::RatbagG403Backend;
 use crate::g733::HidapiG733Backend;
 use crate::profiles::apply_profile;
@@ -135,7 +136,7 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
         IpcCommand::Ping => IpcResponse::ok(IpcPayload::Pong),
         IpcCommand::GetStatus => {
             let guard = state.read().await;
-            IpcResponse::ok(IpcPayload::Status(guard.status.clone()))
+            IpcResponse::ok(IpcPayload::Status(Box::new(guard.status.clone())))
         }
         IpcCommand::GetG733Battery => {
             let guard = state.read().await;
@@ -221,6 +222,59 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
             })
             .await
         }
+        IpcCommand::SetG403Button { index, action } => {
+            handle_g403_op(state, async move {
+                RatbagG403Backend::new()
+                    .set_button_mapping(index, &action)
+                    .await
+            })
+            .await
+        }
+        IpcCommand::SetOutputVolume { volume } => {
+            handle_audio_op(state, move || {
+                WpctlAudioBackend::new().set_output_volume(volume)
+            })
+            .await
+        }
+        IpcCommand::SetOutputMute { muted } => {
+            handle_audio_op(state, move || {
+                WpctlAudioBackend::new().set_output_mute(muted)
+            })
+            .await
+        }
+        IpcCommand::SetInputVolume { volume } => {
+            handle_audio_op(state, move || {
+                WpctlAudioBackend::new().set_input_volume(volume)
+            })
+            .await
+        }
+        IpcCommand::SetInputMute { muted } => {
+            handle_audio_op(state, move || {
+                WpctlAudioBackend::new().set_input_mute(muted)
+            })
+            .await
+        }
+        IpcCommand::SetDefaultOutput { id } => {
+            handle_audio_op(state, move || {
+                WpctlAudioBackend::new().set_default_output(id)
+            })
+            .await
+        }
+        IpcCommand::SetDefaultInput { id } => {
+            handle_audio_op(state, move || {
+                WpctlAudioBackend::new().set_default_input(id)
+            })
+            .await
+        }
+        IpcCommand::UpdateNotificationSettings { settings } => {
+            let mut guard = state.write().await;
+            guard.config.notifications = settings.clone();
+            guard.status.notifications = settings;
+            if let Err(err) = guard.config.save_to_path(&guard.config_path) {
+                warn!(error = %err, "failed to persist notification settings");
+            }
+            IpcResponse::ok(IpcPayload::Ack)
+        }
         IpcCommand::SetRgb { device, config } => {
             let key = device.to_ascii_lowercase();
             match key.as_str() {
@@ -253,6 +307,25 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
                 ),
             }
         }
+    }
+}
+
+async fn handle_audio_op<F>(state: &Arc<RwLock<DaemonState>>, op: F) -> IpcResponse
+where
+    F: FnOnce() -> Result<(), PineappleError> + Send + 'static,
+{
+    let res = tokio::task::spawn_blocking(move || {
+        op()?;
+        WpctlAudioBackend::new().read_state()
+    })
+    .await;
+    match res {
+        Ok(Ok(audio)) => {
+            state.write().await.status.audio = audio;
+            IpcResponse::ok(IpcPayload::Ack)
+        }
+        Ok(Err(err)) => error_to_ipc(err),
+        Err(err) => IpcResponse::err("hardware_error", err.to_string()),
     }
 }
 

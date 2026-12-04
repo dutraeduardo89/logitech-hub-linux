@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::PineappleError;
-use crate::models::{HeadsetSettings, MouseSettings, Profile, RgbConfig, RgbEffect};
+use crate::models::{
+    HeadsetSettings, MouseSettings, NotificationSettings, Profile, RgbConfig, RgbEffect,
+};
 
 /// Top-level persisted application configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,6 +20,9 @@ pub struct AppConfig {
     pub poll_interval_secs: u64,
     /// Named profiles indexed by profile name.
     pub profiles: BTreeMap<String, Profile>,
+    /// Desktop battery notification preferences.
+    #[serde(default)]
+    pub notifications: NotificationSettings,
 }
 
 impl Default for AppConfig {
@@ -90,6 +95,7 @@ impl Default for AppConfig {
             active_profile: "default".to_string(),
             poll_interval_secs: 15,
             profiles,
+            notifications: NotificationSettings::default(),
         }
     }
 }

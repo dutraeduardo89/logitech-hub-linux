@@ -113,6 +113,70 @@ pub struct G403State {
     pub active_profile: Option<u8>,
     /// Active RGB configuration.
     pub rgb: RgbConfig,
+    /// Discovered button mappings.
+    #[serde(default)]
+    pub buttons: Vec<ButtonMapping>,
+}
+
+/// Mouse button mapping entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ButtonMapping {
+    /// Zero-based button index.
+    pub index: u8,
+    /// Human-readable action name (e.g. `button 1`, `dpi_cycle_up`, `disabled`).
+    pub action: String,
+}
+
+/// PipeWire / PulseAudio sink or source node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioNode {
+    /// PipeWire node ID.
+    pub id: u32,
+    /// Display name.
+    pub name: String,
+    /// Whether this node is currently selected as default.
+    pub is_default: bool,
+}
+
+/// Live audio output and microphone state from PipeWire (`wpctl`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AudioState {
+    /// Default output sink volume (0-100), if available.
+    pub output_volume: Option<u8>,
+    /// Whether default output sink is muted.
+    pub output_muted: bool,
+    /// Default input source volume (0-100), if available.
+    pub input_volume: Option<u8>,
+    /// Whether default input source is muted.
+    pub input_muted: bool,
+    /// Available output sinks.
+    pub outputs: Vec<AudioNode>,
+    /// Available input sources.
+    pub inputs: Vec<AudioNode>,
+}
+
+/// Configurable desktop battery notification preferences.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationSettings {
+    /// Whether desktop battery notifications are enabled.
+    pub enabled: bool,
+    /// Discharge percentage milestones (e.g. `75, 50, 25, 10, 5`).
+    pub thresholds: Vec<u8>,
+    /// Notify when battery reaches 100% / Full.
+    pub notify_full: bool,
+    /// Notify when charger is plugged in or unplugged.
+    pub notify_power_events: bool,
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            thresholds: vec![75, 50, 25, 10, 5],
+            notify_full: true,
+            notify_power_events: true,
+        }
+    }
 }
 
 /// Persisted headset settings stored inside a profile.
@@ -178,6 +242,12 @@ pub struct DeviceStatus {
     pub g733: G733State,
     /// Logitech G403 HERO mouse state.
     pub g403: G403State,
+    /// PipeWire audio output and microphone state.
+    #[serde(default)]
+    pub audio: AudioState,
+    /// Active notification preferences.
+    #[serde(default)]
+    pub notifications: NotificationSettings,
     /// Currently active profile name.
     pub active_profile: String,
 }

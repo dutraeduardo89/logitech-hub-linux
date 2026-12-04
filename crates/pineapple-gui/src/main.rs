@@ -44,6 +44,7 @@ struct DaemonSnapshot {
     error: Option<String>,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 enum Message {
     SelectTab(Tab),
@@ -628,7 +629,7 @@ fn fetch_snapshot(socket_path: PathBuf) -> DaemonSnapshot {
     };
 
     let status = match status_resp.result {
-        Ok(IpcPayload::Status(s)) => s,
+        Ok(IpcPayload::Status(s)) => *s,
         Ok(_) => {
             return DaemonSnapshot {
                 daemon_online: false,

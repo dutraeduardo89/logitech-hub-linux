@@ -36,7 +36,7 @@ fn fetch_tray_state(socket_path: &Path) -> TrayState {
 
     TrayState {
         daemon_online: true,
-        status,
+        status: *status,
         profiles,
     }
 }

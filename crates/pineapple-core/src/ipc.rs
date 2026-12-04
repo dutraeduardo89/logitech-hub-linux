@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::error::PineappleError;
-use crate::models::{BatteryState, DeviceStatus, RgbConfig};
+use crate::models::{BatteryState, DeviceStatus, NotificationSettings, RgbConfig};
 
 /// Current IPC wire protocol version.
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
@@ -96,6 +96,48 @@ pub enum IpcCommand {
         /// Profile name.
         name: String,
     },
+    /// Set default audio output sink volume (0-100).
+    SetOutputVolume {
+        /// Target volume percentage.
+        volume: u8,
+    },
+    /// Mute or unmute default audio output sink.
+    SetOutputMute {
+        /// Whether to mute output.
+        muted: bool,
+    },
+    /// Set default microphone input source volume (0-100).
+    SetInputVolume {
+        /// Target volume percentage.
+        volume: u8,
+    },
+    /// Mute or unmute default microphone input source.
+    SetInputMute {
+        /// Whether to mute microphone.
+        muted: bool,
+    },
+    /// Switch default audio output sink by PipeWire node ID.
+    SetDefaultOutput {
+        /// PipeWire sink node ID.
+        id: u32,
+    },
+    /// Switch default audio input source by PipeWire node ID.
+    SetDefaultInput {
+        /// PipeWire source node ID.
+        id: u32,
+    },
+    /// Remap a G403 HERO button via `ratbagd`.
+    SetG403Button {
+        /// Zero-based button index.
+        index: u8,
+        /// Target action (`button 1`..`button 5`, `dpi_cycle_up`, `dpi_cycle_down`, `disabled`).
+        action: String,
+    },
+    /// Update and persist desktop battery notification settings.
+    UpdateNotificationSettings {
+        /// New notification preferences.
+        settings: NotificationSettings,
+    },
 }
 
 /// Top-level IPC response envelope returned by `pineapple-daemon`.
@@ -135,7 +177,7 @@ pub enum IpcPayload {
     /// Response to `Ping`.
     Pong,
     /// Full device status snapshot.
-    Status(DeviceStatus),
+    Status(Box<DeviceStatus>),
     /// G733 battery telemetry.
     Battery(BatteryState),
     /// Available profile names.

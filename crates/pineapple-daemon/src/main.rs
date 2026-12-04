@@ -1,5 +1,6 @@
 //! Background hardware service for Pineapple Hub.
 
+mod audio;
 mod battery;
 mod g403;
 mod g733;
@@ -19,6 +20,7 @@ use tokio::sync::{RwLock, watch};
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
+use crate::audio::WpctlAudioBackend;
 use crate::battery::BatteryEngine;
 use crate::g403::RatbagG403Backend;
 use crate::g733::{G733Backend, HidapiG733Backend};
@@ -65,6 +67,11 @@ async fn main() {
     let g403_task = tokio::spawn(run_g403_poll_loop(
         Arc::clone(&state),
         poll_interval,
+        shutdown_rx.clone(),
+    ));
+    let audio_task = tokio::spawn(run_audio_poll_loop(
+        Arc::clone(&state),
+        poll_interval,
         shutdown_rx,
     ));
 
@@ -83,6 +90,9 @@ async fn main() {
     }
     if let Err(err) = g403_task.await {
         error!(error = %err, "G403 polling task panicked");
+    }
+    if let Err(err) = audio_task.await {
+        error!(error = %err, "Audio polling task panicked");
     }
     info!("pineapple-daemon stopped cleanly");
 }
@@ -178,11 +188,13 @@ async fn run_g733_poll_loop(
                 } else {
                     backend = Some(returned_backend);
                 }
-                if is_connected
-                    && let Some(alert) = notifier.evaluate(&battery)
-                    && let Err(err) = send_desktop_notification(&alert).await
-                {
-                    warn!(error = %err, "failed to send desktop battery notification");
+                if is_connected {
+                    let notif_settings = state.read().await.config.notifications.clone();
+                    for alert in notifier.evaluate(&battery, &notif_settings) {
+                        if let Err(err) = send_desktop_notification(&alert).await {
+                            warn!(error = %err, "failed to send desktop battery notification");
+                        }
+                    }
                 }
                 if is_connected && !was_connected {
                     info!("Logitech G733 connected");
@@ -254,6 +266,37 @@ async fn run_g403_poll_loop(
                 } else {
                     debug!(error = %err, "G403 poll failed");
                 }
+            }
+        }
+    }
+}
+
+async fn run_audio_poll_loop(
+    state: Arc<RwLock<DaemonState>>,
+    poll_interval: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut ticker = tokio::time::interval(poll_interval);
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {}
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+                continue;
+            }
+        }
+
+        match tokio::task::spawn_blocking(|| WpctlAudioBackend::new().read_state()).await {
+            Ok(Ok(audio)) => {
+                state.write().await.status.audio = audio;
+            }
+            Ok(Err(err)) => {
+                debug!(error = %err, "wpctl audio poll failed");
+            }
+            Err(err) => {
+                error!(error = %err, "audio polling task panicked");
             }
         }
     }

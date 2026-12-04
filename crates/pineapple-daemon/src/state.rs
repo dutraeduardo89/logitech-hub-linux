@@ -21,6 +21,7 @@ impl DaemonState {
     pub fn new(config: AppConfig, config_path: PathBuf) -> Self {
         let status = DeviceStatus {
             active_profile: config.active_profile.clone(),
+            notifications: config.notifications.clone(),
             ..DeviceStatus::default()
         };
         Self {

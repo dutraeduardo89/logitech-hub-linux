@@ -284,6 +284,7 @@ mod tests {
                     ..Default::default()
                 },
                 active_profile: "default".to_string(),
+                ..Default::default()
             },
             profiles: vec!["default".to_string(), "gaming".to_string()],
         };
