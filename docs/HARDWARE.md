@@ -25,6 +25,12 @@
 - Exposes 1 onboard profile (`Index = 0`), 5 DPI resolution stages (`100..=25600` DPI), and `ReportRate` (`125`/`250`/`500`/`1000` Hz).
 - `Resolution` D-Bus property may be encoded as `u32` or `(u32, u32)` depending on `ratbagd` driver/version; `pineapple-daemon` handles both.
 
+## OpenRGB SDK (`127.0.0.1:6742`)
+
+- Connects over TCP using OpenRGB SDK protocol v3 (`ORGB` binary framing) to discover controllers, zones, and modes.
+- Supports `fixed`, `breathing`, `cycle`, `battery_reactive`, and `off`.
+- If `openrgb --server` is offline, `pineapple-daemon` returns a structured `hardware_error` without panicking.
+
 ## udev Rules
 
 `assets/70-pineapple-hub.rules` grants `uaccess` and `0660` (`plugdev`) access to `046d:0ab5` and `046d:c08f` on both `hidraw` and `usb` subsystems so `pineapple-daemon` runs without root privileges.
