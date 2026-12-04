@@ -7,7 +7,7 @@
 - [x] udev rules (`assets/70-pineapple-hub.rules`) & systemd user unit (`systemd/pineapple-hub.service`)
 - [x] `pineapple-daemon` Unix socket IPC server (`feat/ipc-protocol`)
 - [x] G733 HID++ 2.0 battery engine, smoothing, discharge estimation (`feat/g733-battery-engine`)
-- [ ] `pineapple-cli` IPC client & battery/status commands (`feat/cli`)
+- [x] `pineapple-cli` IPC client & battery/status commands (`feat/cli`)
 
 ## Phase 2 — G403, OpenRGB, Notifications & Profiles
 - [ ] `ratbagd` D-Bus integration via `zbus` (`feat/g403-ratbag-dbus`)

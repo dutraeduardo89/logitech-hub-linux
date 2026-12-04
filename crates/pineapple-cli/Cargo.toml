@@ -7,3 +7,4 @@ license.workspace = true
 [dependencies]
 pineapple-core = { path = "../pineapple-core" }
 clap.workspace = true
+serde_json.workspace = true
