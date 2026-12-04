@@ -20,5 +20,9 @@
 - [x] `pineapple-gui` with `iced` (`feat/desktop-gui`)
 
 ## Testing Status
-- `pineapple-core`: unit tests for config load/save/corruption fallback and IPC JSON round-trips.
-- Hardware-dependent tests: pending Phase 1/2 backend implementation.
+- `pineapple-core`: 6 unit tests (config load/save/corruption fallback, IPC JSON round-trips).
+- `pineapple-daemon`: 17 unit/integration tests (IPC server, battery smoothing/curve/drain, G403 validation, OpenRGB mock server, notification hysteresis, profile apply).
+- `pineapple-cli`: 2 unit tests (IPC client round-trip, missing socket error).
+- `pineapple-tray`: 2 unit tests (tray label, G733/G403 menu lines, icon state).
+- `pineapple-gui`: 2 unit tests (DPI CSV parser, remaining time formatting).
+- Live hardware verified: G733 HID++ battery (`83% / 4021 mV`), G403 HERO `ratbagd` DPI/stages/polling rate/profile switching.
