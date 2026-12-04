@@ -1,8 +1,8 @@
-//! Pure UI formatting and input-parsing helpers for `pineapple-gui`.
+//! Pure UI formatting and input-parsing helpers for `logihub-gui`.
 
 use std::fmt;
 
-use pineapple_core::models::RgbEffect;
+use pineapple_core::models::{AudioNode, RgbEffect};
 
 /// Selectable RGB effect wrapper implementing `Display` for `iced` pick lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,6 +12,34 @@ impl fmt::Display for RgbEffectOption {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(rgb_effect_label(self.0))
     }
+}
+
+/// Selectable PipeWire audio sink/source wrapper for `iced` pick lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioNodeOption(pub AudioNode);
+
+impl fmt::Display for AudioNodeOption {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_default {
+            write!(f, "* {}", self.0.name)
+        } else {
+            write!(f, "  {}", self.0.name)
+        }
+    }
+}
+
+/// Returns supported G403 button remapping actions for `iced` pick lists.
+pub fn button_action_options() -> Vec<String> {
+    vec![
+        "button 1".to_string(),
+        "button 2".to_string(),
+        "button 3".to_string(),
+        "button 4".to_string(),
+        "button 5".to_string(),
+        "dpi_cycle_up".to_string(),
+        "dpi_cycle_down".to_string(),
+        "disabled".to_string(),
+    ]
 }
 
 /// Returns all RGB effects in UI display order.
@@ -68,12 +96,12 @@ pub fn format_remaining_time(estimated_minutes: Option<u32>) -> String {
             let h = mins / 60;
             let m = mins % 60;
             if h > 0 {
-                format!("~{h}h {m}m remaining")
+                format!("~{h}h {m}m left")
             } else {
-                format!("~{m}m remaining")
+                format!("~{m}m left")
             }
         }
-        None => "Estimating...".to_string(),
+        None => "Charging / N/A".to_string(),
     }
 }
 
@@ -95,8 +123,8 @@ mod tests {
 
     #[test]
     fn remaining_time_formatting() {
-        assert_eq!(format_remaining_time(None), "Estimating...");
-        assert_eq!(format_remaining_time(Some(45)), "~45m remaining");
-        assert_eq!(format_remaining_time(Some(135)), "~2h 15m remaining");
+        assert_eq!(format_remaining_time(None), "Charging / N/A");
+        assert_eq!(format_remaining_time(Some(45)), "~45m left");
+        assert_eq!(format_remaining_time(Some(135)), "~2h 15m left");
     }
 }

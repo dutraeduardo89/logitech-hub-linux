@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Logitech Hub Linux
+Comment=Open-source peripheral manager for Logitech G733 and G403 HERO
+Exec=logihub-gui
+Icon=logitech-hub-linux
+Terminal=false
+Categories=Utility;HardwareSettings;
+Keywords=logitech;g733;g403;dpi;rgb;headset;mouse;
+StartupNotify=true
