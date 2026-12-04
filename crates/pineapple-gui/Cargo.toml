@@ -1,0 +1,19 @@
+[package]
+name = "pineapple-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "logihub-gui"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+pineapple-core = { path = "../pineapple-core" }
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = ["custom-protocol"] }
+tokio.workspace = true

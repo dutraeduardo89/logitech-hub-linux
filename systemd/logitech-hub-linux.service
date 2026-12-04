@@ -1,0 +1,16 @@
+[Unit]
+Description=Logitech Hub Linux Hardware Daemon
+Documentation=https://github.com/dutraeduardo89/pineapple-hub
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/logihub daemon
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=default.target

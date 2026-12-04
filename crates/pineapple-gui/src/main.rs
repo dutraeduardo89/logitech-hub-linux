@@ -1,0 +1,180 @@
+//! Authentic Logitech G HUB-inspired Desktop GUI (`logihub-gui`) powered by Tauri v2.
+//!
+//! Connects directly to `logihub daemon` over the local Unix Domain Socket for
+//! zero-delay push updates and exits completely (0 MB RAM) when the window closes.
+
+mod helpers;
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use pineapple_core::ipc::{
+    IpcCommand, IpcPayload, IpcRequest, default_socket_path, send_ipc_request, subscribe_ipc_events,
+};
+use pineapple_core::models::DeviceStatus;
+use serde::Serialize;
+use tauri::Emitter;
+
+#[derive(Debug, Clone, Serialize)]
+struct SnapshotDto {
+    daemon_online: bool,
+    status: DeviceStatus,
+    profiles: Vec<String>,
+    error: Option<String>,
+}
+
+fn fetch_snapshot_blocking(socket_path: &Path) -> SnapshotDto {
+    let status_resp = match send_ipc_request(socket_path, &IpcRequest::new(IpcCommand::GetStatus)) {
+        Ok(resp) => resp,
+        Err(err) => {
+            return SnapshotDto {
+                daemon_online: false,
+                status: DeviceStatus::default(),
+                profiles: Vec::new(),
+                error: Some(err.to_string()),
+            };
+        }
+    };
+
+    let status = match status_resp.result {
+        Ok(IpcPayload::Status(s)) => *s,
+        Ok(_) => {
+            return SnapshotDto {
+                daemon_online: false,
+                status: DeviceStatus::default(),
+                profiles: Vec::new(),
+                error: Some("unexpected IPC response for GetStatus".to_string()),
+            };
+        }
+        Err(err) => {
+            return SnapshotDto {
+                daemon_online: false,
+                status: DeviceStatus::default(),
+                profiles: Vec::new(),
+                error: Some(format!("[{}] {}", err.code, err.message)),
+            };
+        }
+    };
+
+    let profiles = match send_ipc_request(socket_path, &IpcRequest::new(IpcCommand::ListProfiles)) {
+        Ok(resp) => match resp.result {
+            Ok(IpcPayload::Profiles(list)) => list,
+            _ => Vec::new(),
+        },
+        Err(_) => Vec::new(),
+    };
+
+    SnapshotDto {
+        daemon_online: true,
+        status,
+        profiles,
+        error: None,
+    }
+}
+
+#[tauri::command]
+async fn get_snapshot() -> SnapshotDto {
+    tokio::task::spawn_blocking(move || fetch_snapshot_blocking(&default_socket_path()))
+        .await
+        .unwrap_or_else(|e| SnapshotDto {
+            daemon_online: false,
+            status: DeviceStatus::default(),
+            profiles: Vec::new(),
+            error: Some(format!("snapshot task failed: {e}")),
+        })
+}
+
+#[tauri::command]
+async fn dispatch_ipc(command: IpcCommand) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let socket = default_socket_path();
+        let resp =
+            send_ipc_request(&socket, &IpcRequest::new(command)).map_err(|e| e.to_string())?;
+        match resp.result {
+            Ok(IpcPayload::Ack) => Ok("Applied".to_string()),
+            Ok(IpcPayload::Pong) => Ok("Pong".to_string()),
+            Ok(IpcPayload::ProfileToml(toml)) => Ok(toml),
+            Ok(_) => Ok("Updated".to_string()),
+            Err(err) => Err(format!("[{}] {}", err.code, err.message)),
+        }
+    })
+    .await
+    .map_err(|e| format!("IPC task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn export_profile_to_file(name: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let socket = default_socket_path();
+        let resp = send_ipc_request(
+            &socket,
+            &IpcRequest::new(IpcCommand::ExportProfile { name: name.clone() }),
+        )
+        .map_err(|e| e.to_string())?;
+        let toml_data = match resp.result {
+            Ok(IpcPayload::ProfileToml(t)) => t,
+            Ok(_) => return Err("unexpected IPC payload for export".to_string()),
+            Err(err) => return Err(format!("[{}] {}", err.code, err.message)),
+        };
+        let dir = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".local/share/logitech-hub-linux/exports");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let out_path = dir.join(format!("{name}.toml"));
+        std::fs::write(&out_path, toml_data).map_err(|e| e.to_string())?;
+        Ok(format!("Exported '{name}' to {}", out_path.display()))
+    })
+    .await
+    .map_err(|e| format!("export task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn import_profile_from_file(path: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let toml_data =
+            std::fs::read_to_string(&path).map_err(|e| format!("failed to read {path}: {e}"))?;
+        let socket = default_socket_path();
+        let resp = send_ipc_request(
+            &socket,
+            &IpcRequest::new(IpcCommand::ImportProfile { toml_data }),
+        )
+        .map_err(|e| e.to_string())?;
+        match resp.result {
+            Ok(IpcPayload::Ack) => Ok(format!("Imported profile from {path}")),
+            Ok(_) => Ok("Imported profile".to_string()),
+            Err(err) => Err(format!("[{}] {}", err.code, err.message)),
+        }
+    })
+    .await
+    .map_err(|e| format!("import task failed: {e}"))?
+}
+
+fn main() {
+    tauri::Builder::default()
+        .setup(|app| {
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let socket = default_socket_path();
+                loop {
+                    let res = subscribe_ipc_events(&socket, |status| {
+                        let _ = handle.emit("device-status", &status);
+                        true
+                    });
+                    if res.is_err() {
+                        let _ = handle.emit("daemon-online", false);
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_snapshot,
+            dispatch_ipc,
+            export_profile_to_file,
+            import_profile_from_file
+        ])
+        .run(tauri::generate_context!())
+        .expect("failed to run Logitech Hub Linux GUI");
+}

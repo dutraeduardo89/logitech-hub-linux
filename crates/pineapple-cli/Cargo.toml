@@ -1,0 +1,16 @@
+[package]
+name = "pineapple-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "logihub"
+path = "src/main.rs"
+
+[dependencies]
+pineapple-core = { path = "../pineapple-core" }
+pineapple-daemon = { path = "../pineapple-daemon" }
+pineapple-tray = { path = "../pineapple-tray" }
+clap.workspace = true
+serde_json.workspace = true

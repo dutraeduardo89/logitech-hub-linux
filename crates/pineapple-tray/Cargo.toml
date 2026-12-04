@@ -1,0 +1,13 @@
+[package]
+name = "pineapple-tray"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "logihub-tray"
+path = "src/main.rs"
+
+[dependencies]
+pineapple-core = { path = "../pineapple-core" }
+ksni.workspace = true
