@@ -73,6 +73,15 @@ enum G403Action {
     Rate { hz: u16 },
     /// Switch onboard profile by index.
     Profile { index: u8 },
+    /// Configure G403 RGB lighting.
+    Led {
+        #[arg(long)]
+        effect: String,
+        #[arg(long)]
+        color: Option<String>,
+        #[arg(long, default_value_t = 5)]
+        speed: u8,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -96,6 +105,26 @@ fn parse_effect(raw: &str) -> Result<RgbEffect, String> {
     }
 }
 
+fn build_rgb_command(
+    device: &str,
+    effect: &str,
+    color: Option<String>,
+    speed: u8,
+) -> Result<IpcCommand, String> {
+    let parsed_effect = parse_effect(effect)?;
+    let defaults = RgbConfig::default();
+    Ok(IpcCommand::SetRgb {
+        device: device.to_string(),
+        config: RgbConfig {
+            enabled: parsed_effect != RgbEffect::Off,
+            effect: parsed_effect,
+            color_hex: color.unwrap_or(defaults.color_hex),
+            speed: speed.clamp(1, 10),
+            battery_reactive: parsed_effect == RgbEffect::BatteryReactive,
+        },
+    })
+}
+
 fn build_ipc_command(command: Command) -> Result<IpcCommand, String> {
     match command {
         Command::Status => Ok(IpcCommand::GetStatus),
@@ -109,20 +138,7 @@ fn build_ipc_command(command: Command) -> Result<IpcCommand, String> {
                     color,
                     speed,
                 },
-        } => {
-            let parsed_effect = parse_effect(&effect)?;
-            let defaults = RgbConfig::default();
-            Ok(IpcCommand::SetRgb {
-                device: "g733".to_string(),
-                config: RgbConfig {
-                    enabled: parsed_effect != RgbEffect::Off,
-                    effect: parsed_effect,
-                    color_hex: color.unwrap_or(defaults.color_hex),
-                    speed: speed.clamp(1, 10),
-                    battery_reactive: parsed_effect == RgbEffect::BatteryReactive,
-                },
-            })
-        }
+        } => build_rgb_command("g733", &effect, color, speed),
         Command::G403 {
             action: G403Action::Dpi { dpi },
         } => Ok(IpcCommand::SetG403Dpi { dpi }),
@@ -135,6 +151,14 @@ fn build_ipc_command(command: Command) -> Result<IpcCommand, String> {
         Command::G403 {
             action: G403Action::Profile { index },
         } => Ok(IpcCommand::SetG403Profile { index }),
+        Command::G403 {
+            action:
+                G403Action::Led {
+                    effect,
+                    color,
+                    speed,
+                },
+        } => build_rgb_command("g403", &effect, color, speed),
         Command::Profile {
             action: ProfileAction::List,
         } => Ok(IpcCommand::ListProfiles),

@@ -4,6 +4,7 @@ mod battery;
 mod g403;
 mod g733;
 mod ipc;
+mod openrgb;
 mod state;
 
 use std::sync::Arc;
@@ -20,6 +21,7 @@ use crate::battery::BatteryEngine;
 use crate::g403::RatbagG403Backend;
 use crate::g733::{G733Backend, HidapiG733Backend};
 use crate::ipc::run_ipc_server;
+use crate::openrgb::OpenRgbClient;
 use crate::state::DaemonState;
 
 #[tokio::main]
@@ -119,9 +121,24 @@ async fn run_g733_poll_loop(
             Ok((returned_backend, Ok(raw))) => {
                 backend = Some(returned_backend);
                 let battery = engine.record_reading(raw, Instant::now());
-                let mut guard = state.write().await;
-                guard.status.g733.connected = true;
-                guard.status.g733.battery = battery;
+                let reactive_cfg = {
+                    let mut guard = state.write().await;
+                    let prev_battery = guard.status.g733.battery.clone();
+                    guard.status.g733.connected = true;
+                    guard.status.g733.battery = battery.clone();
+                    if guard.status.g733.rgb.battery_reactive && prev_battery != battery {
+                        Some(guard.status.g733.rgb.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(rgb_cfg) = reactive_cfg
+                    && let Err(err) = OpenRgbClient::default()
+                        .apply_rgb("g733", &rgb_cfg, Some(&battery))
+                        .await
+                {
+                    debug!(error = %err, "battery-reactive OpenRGB update skipped");
+                }
                 if !was_connected {
                     info!("Logitech G733 connected");
                     was_connected = true;

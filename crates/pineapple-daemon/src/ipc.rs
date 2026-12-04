@@ -15,6 +15,7 @@ use tokio::time::timeout;
 use tracing::{debug, warn};
 
 use crate::g403::RatbagG403Backend;
+use crate::openrgb::OpenRgbClient;
 use crate::state::DaemonState;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -184,8 +185,34 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
             })
             .await
         }
-        IpcCommand::SetRgb { .. } => {
-            IpcResponse::err("not_implemented", "feature scheduled for Phase 2")
+        IpcCommand::SetRgb { device, config } => {
+            let key = device.to_ascii_lowercase();
+            if key != "g733" && key != "g403" {
+                return IpcResponse::err(
+                    "unsupported",
+                    format!("unknown RGB device '{device}' (expected 'g733' or 'g403')"),
+                );
+            }
+            let battery = if key == "g733" {
+                Some(state.read().await.status.g733.battery.clone())
+            } else {
+                None
+            };
+            match OpenRgbClient::default()
+                .apply_rgb(&key, &config, battery.as_ref())
+                .await
+            {
+                Ok(()) => {
+                    let mut guard = state.write().await;
+                    if key == "g733" {
+                        guard.status.g733.rgb = config;
+                    } else {
+                        guard.status.g403.rgb = config;
+                    }
+                    IpcResponse::ok(IpcPayload::Ack)
+                }
+                Err(err) => error_to_ipc(err),
+            }
         }
     }
 }
@@ -349,18 +376,18 @@ mod tests {
             "profile_not_found".to_string()
         );
 
-        let unimplemented = send_line(
+        let unknown_rgb = send_line(
             &socket_path,
             &serde_json::to_string(&IpcRequest::new(IpcCommand::SetRgb {
-                device: "g733".to_string(),
+                device: "unknown".to_string(),
                 config: RgbConfig::default(),
             }))
             .unwrap(),
         )
         .await;
         assert_eq!(
-            unimplemented.result.unwrap_err().code,
-            "not_implemented".to_string()
+            unknown_rgb.result.unwrap_err().code,
+            "unsupported".to_string()
         );
 
         let malformed = send_line(&socket_path, "{not valid json").await;
