@@ -7,14 +7,13 @@ use tokio::sync::RwLock;
 
 use crate::g403::RatbagG403Backend;
 use crate::g733::HidapiG733Backend;
-use crate::openrgb::OpenRgbClient;
 use crate::state::DaemonState;
 
-/// Applies `profile` across all hardware backends, returning non-fatal warnings for offline backends.
+/// Applies `profile` across all native hardware backends, returning non-fatal warnings.
 pub async fn apply_profile(profile: &Profile, state: &Arc<RwLock<DaemonState>>) -> Vec<String> {
     let mut warnings = Vec::new();
 
-    // 1. G403 HERO via ratbagd.
+    // 1. G403 HERO via ratbagd (DPI, polling rate, and native LEDs).
     let g403 = RatbagG403Backend::new();
     if !profile.mouse.dpi_stages.is_empty()
         && let Err(err) = g403.set_dpi_stages(&profile.mouse.dpi_stages).await
@@ -27,15 +26,28 @@ pub async fn apply_profile(profile: &Profile, state: &Arc<RwLock<DaemonState>>) 
     if let Err(err) = g403.set_polling_rate(profile.mouse.polling_rate_hz).await {
         warnings.push(format!("G403 polling_rate: {err}"));
     }
+    if let Err(err) = g403.set_leds(&profile.mouse.rgb).await {
+        warnings.push(format!("G403 LEDs: {err}"));
+    }
     if let Ok(mut refreshed) = g403.read_state().await {
         let mut guard = state.write().await;
         refreshed.rgb = profile.mouse.rgb.clone();
         guard.status.g403 = refreshed;
     }
 
-    // 2. G733 sidetone & inactive timeout via hidapi.
+    // 2. G733 sidetone, inactive timeout, and native HID++ LEDs.
     let sidetone = profile.headset.sidetone;
     let timeout_min = profile.headset.inactive_timeout_min;
+    let g733_rgb = profile.headset.rgb.clone();
+    let g733_battery = {
+        let mut guard = state.write().await;
+        guard.status.g733.sidetone = Some(sidetone);
+        guard.status.g733.inactive_timeout_min = Some(timeout_min);
+        guard.status.g733.rgb = g733_rgb.clone();
+        guard.status.g403.rgb = profile.mouse.rgb.clone();
+        guard.status.g733.battery.clone()
+    };
+
     let g733_res = tokio::task::spawn_blocking(move || {
         let mut backend = HidapiG733Backend::new();
         let mut errs = Vec::new();
@@ -45,6 +57,9 @@ pub async fn apply_profile(profile: &Profile, state: &Arc<RwLock<DaemonState>>) 
         if let Err(err) = backend.set_inactive_timeout(timeout_min) {
             errs.push(format!("G733 inactive_timeout: {err}"));
         }
+        if let Err(err) = backend.set_rgb(&g733_rgb, Some(&g733_battery)) {
+            errs.push(format!("G733 LEDs: {err}"));
+        }
         errs
     })
     .await;
@@ -52,27 +67,6 @@ pub async fn apply_profile(profile: &Profile, state: &Arc<RwLock<DaemonState>>) 
     match g733_res {
         Ok(mut errs) => warnings.append(&mut errs),
         Err(err) => warnings.push(format!("G733 task error: {err}")),
-    }
-
-    // 3. RGB lighting via OpenRGB (always store target RGB in daemon state).
-    let g733_battery = {
-        let mut guard = state.write().await;
-        guard.status.g733.sidetone = Some(sidetone);
-        guard.status.g733.inactive_timeout_min = Some(timeout_min);
-        guard.status.g733.rgb = profile.headset.rgb.clone();
-        guard.status.g403.rgb = profile.mouse.rgb.clone();
-        guard.status.g733.battery.clone()
-    };
-
-    let openrgb = OpenRgbClient::default();
-    if let Err(err) = openrgb
-        .apply_rgb("g733", &profile.headset.rgb, Some(&g733_battery))
-        .await
-    {
-        warnings.push(format!("OpenRGB g733: {err}"));
-    }
-    if let Err(err) = openrgb.apply_rgb("g403", &profile.mouse.rgb, None).await {
-        warnings.push(format!("OpenRGB g403: {err}"));
     }
 
     warnings

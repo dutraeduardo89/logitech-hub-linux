@@ -24,7 +24,6 @@ use crate::g403::RatbagG403Backend;
 use crate::g733::{G733Backend, HidapiG733Backend};
 use crate::ipc::run_ipc_server;
 use crate::notifications::{NotificationTracker, send_desktop_notification};
-use crate::openrgb::OpenRgbClient;
 use crate::state::DaemonState;
 
 #[tokio::main]
@@ -117,31 +116,57 @@ async fn run_g733_poll_loop(
 
         let poll_res = tokio::task::spawn_blocking(move || {
             let res = active_backend.poll_battery();
-            (active_backend, res)
+            let sidetone = if res.is_ok() {
+                active_backend.get_sidetone().ok()
+            } else {
+                None
+            };
+            let timeout_min = if res.is_ok() {
+                active_backend.get_inactive_timeout().ok()
+            } else {
+                None
+            };
+            (active_backend, res, sidetone, timeout_min)
         })
         .await;
 
         match poll_res {
-            Ok((returned_backend, Ok(raw))) => {
-                backend = Some(returned_backend);
+            Ok((mut returned_backend, Ok(raw), sidetone, timeout_min)) => {
                 let battery = engine.record_reading(raw, Instant::now());
                 let reactive_cfg = {
                     let mut guard = state.write().await;
                     let prev_battery = guard.status.g733.battery.clone();
                     guard.status.g733.connected = true;
                     guard.status.g733.battery = battery.clone();
+                    if let Some(st) = sidetone {
+                        guard.status.g733.sidetone = Some(st);
+                    }
+                    if let Some(tm) = timeout_min {
+                        guard.status.g733.inactive_timeout_min = Some(tm);
+                    }
                     if guard.status.g733.rgb.battery_reactive && prev_battery != battery {
                         Some(guard.status.g733.rgb.clone())
                     } else {
                         None
                     }
                 };
-                if let Some(rgb_cfg) = reactive_cfg
-                    && let Err(err) = OpenRgbClient::default()
-                        .apply_rgb("g733", &rgb_cfg, Some(&battery))
-                        .await
-                {
-                    debug!(error = %err, "battery-reactive OpenRGB update skipped");
+                if let Some(rgb_cfg) = reactive_cfg {
+                    let bat_clone = battery.clone();
+                    let led_res = tokio::task::spawn_blocking(move || {
+                        let res = returned_backend.set_rgb(&rgb_cfg, Some(&bat_clone));
+                        (returned_backend, res)
+                    })
+                    .await;
+                    match led_res {
+                        Ok((b, Ok(()))) => backend = Some(b),
+                        Ok((b, Err(err))) => {
+                            backend = Some(b);
+                            debug!(error = %err, "battery-reactive G733 LED update skipped");
+                        }
+                        Err(_) => backend = Some(HidapiG733Backend::new()),
+                    }
+                } else {
+                    backend = Some(returned_backend);
                 }
                 if let Some(alert) = notifier.evaluate(&battery)
                     && let Err(err) = send_desktop_notification(&alert).await
@@ -153,7 +178,7 @@ async fn run_g733_poll_loop(
                     was_connected = true;
                 }
             }
-            Ok((returned_backend, Err(err))) => {
+            Ok((returned_backend, Err(err), _, _)) => {
                 backend = Some(returned_backend);
                 let battery = engine.on_disconnect();
                 let mut guard = state.write().await;

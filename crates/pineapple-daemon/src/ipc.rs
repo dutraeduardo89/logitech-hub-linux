@@ -16,7 +16,6 @@ use tracing::{debug, warn};
 
 use crate::g403::RatbagG403Backend;
 use crate::g733::HidapiG733Backend;
-use crate::openrgb::OpenRgbClient;
 use crate::profiles::apply_profile;
 use crate::state::DaemonState;
 
@@ -224,31 +223,34 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
         }
         IpcCommand::SetRgb { device, config } => {
             let key = device.to_ascii_lowercase();
-            if key != "g733" && key != "g403" {
-                return IpcResponse::err(
+            match key.as_str() {
+                "g733" => {
+                    let battery = state.read().await.status.g733.battery.clone();
+                    let cfg_clone = config.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        HidapiG733Backend::new().set_rgb(&cfg_clone, Some(&battery))
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(())) => {
+                            state.write().await.status.g733.rgb = config;
+                            IpcResponse::ok(IpcPayload::Ack)
+                        }
+                        Ok(Err(err)) => error_to_ipc(err),
+                        Err(err) => IpcResponse::err("hardware_error", err.to_string()),
+                    }
+                }
+                "g403" => match RatbagG403Backend::new().set_leds(&config).await {
+                    Ok(()) => {
+                        state.write().await.status.g403.rgb = config;
+                        IpcResponse::ok(IpcPayload::Ack)
+                    }
+                    Err(err) => error_to_ipc(err),
+                },
+                _ => IpcResponse::err(
                     "unsupported",
                     format!("unknown RGB device '{device}' (expected 'g733' or 'g403')"),
-                );
-            }
-            let battery = if key == "g733" {
-                Some(state.read().await.status.g733.battery.clone())
-            } else {
-                None
-            };
-            match OpenRgbClient::default()
-                .apply_rgb(&key, &config, battery.as_ref())
-                .await
-            {
-                Ok(()) => {
-                    let mut guard = state.write().await;
-                    if key == "g733" {
-                        guard.status.g733.rgb = config;
-                    } else {
-                        guard.status.g403.rgb = config;
-                    }
-                    IpcResponse::ok(IpcPayload::Ack)
-                }
-                Err(err) => error_to_ipc(err),
+                ),
             }
         }
     }

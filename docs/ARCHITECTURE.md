@@ -20,9 +20,8 @@ All hardware communication is centralized in `pineapple-daemon`. Clients (`pinea
 
 ```text
 CLI / Tray / GUI  ──(JSON over /run/user/$UID/pineapple-hub.sock)──>  pineapple-daemon
-                                                                         ├── hidapi (G733 HID++ 2.0)
-                                                                         ├── zbus   (ratbagd + Desktop Notifications)
-                                                                         └── TCP    (OpenRGB 127.0.0.1:6742)
+                                                                         ├── hidapi (G733 HID++ 2.0: Battery, Sidetone, Timeout, RGB)
+                                                                         └── zbus   (ratbagd DPI/Polling/LEDs + Desktop Notifications)
 ```
 
 ## IPC Protocol

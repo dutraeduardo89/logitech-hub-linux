@@ -1,9 +1,11 @@
-//! Logitech G733 LIGHTSPEED HID++ 2.0 hardware communication.
+//! Logitech G733 LIGHTSPEED HID++ 2.0 hardware communication and dynamic feature discovery.
 
 use hidapi::{HidApi, HidDevice};
 use pineapple_core::error::PineappleError;
-use pineapple_core::models::ChargingState;
+use pineapple_core::models::{BatteryState, ChargingState, RgbConfig, RgbEffect};
 use tracing::{debug, warn};
+
+use crate::openrgb::{battery_reactive_rgb, parse_hex_color};
 
 /// Logitech USB vendor ID.
 pub const LOGITECH_VID: u16 = 0x046d;
@@ -16,11 +18,23 @@ pub const HIDPP_USAGE_PAGE: u16 = 0xff43;
 
 const HIDPP_LONG_REPORT_ID: u8 = 0x11;
 const HIDPP_RECEIVER_INDEX: u8 = 0xff;
-const G733_SIDETONE_FEATURE_INDEX: u8 = 0x07;
-const G733_SIDETONE_WRITE_FN: u8 = 0x1a;
-const G733_BATTERY_FEATURE_INDEX: u8 = 0x08;
-const G733_BATTERY_READ_FN: u8 = 0x0a;
-const G733_INACTIVE_TIMEOUT_FN: u8 = 0x2a;
+const HIDPP_ERROR_FEATURE: u8 = 0xff;
+
+const FEATURE_ROOT: u8 = 0x00;
+const ROOT_GET_FEATURE_FN: u8 = 0x0a;
+
+const FEATURE_ID_RGB_EFFECTS: u16 = 0x8070;
+const FEATURE_ID_SIDETONE: u16 = 0x8300;
+const FEATURE_ID_BATTERY_ADC: u16 = 0x1f20;
+
+const RGB_GET_COUNT_FN: u8 = 0x0a;
+const RGB_SET_EFFECT_FN: u8 = 0x3a;
+const SIDETONE_GET_FN: u8 = 0x0a;
+const SIDETONE_SET_FN: u8 = 0x1a;
+const BATTERY_GET_VOLTAGE_FN: u8 = 0x0a;
+const TIMEOUT_GET_FN: u8 = 0x1a;
+const TIMEOUT_SET_FN: u8 = 0x2a;
+
 const READ_TIMEOUT_MS: i32 = 1000;
 const MAX_READ_ATTEMPTS: usize = 5;
 
@@ -39,136 +53,318 @@ pub trait G733Backend: Send {
     fn poll_battery(&mut self) -> Result<G733RawBattery, PineappleError>;
 }
 
-/// Direct HID++ 2.0 G733 backend powered by `hidapi`.
+#[derive(Debug, Default, Clone, Copy)]
+struct G733Features {
+    rgb: Option<u8>,
+    sidetone: Option<u8>,
+    battery: Option<u8>,
+}
+
+/// Maps UI speed (`1..=10`) to HID++ `0x8070` effect period in milliseconds (`10000..=1000`).
+pub fn speed_to_period_ms(speed: u8) -> u16 {
+    11_000 - u16::from(speed.clamp(1, 10)) * 1_000
+}
+
+/// Builds the 16-byte parameter payload for HID++ `0x8070` `setZoneEffect` (`fn 0x3a`).
+pub fn build_g733_led_params(
+    zone: u8,
+    effect: RgbEffect,
+    rgb: (u8, u8, u8),
+    speed: u8,
+) -> [u8; 16] {
+    let mut params = [0u8; 16];
+    params[0] = zone;
+    let [p_hi, p_lo] = speed_to_period_ms(speed).to_be_bytes();
+
+    match effect {
+        RgbEffect::Off => {
+            params[1] = 0x00;
+        }
+        RgbEffect::Fixed | RgbEffect::BatteryReactive => {
+            params[1] = 0x01;
+            params[2] = rgb.0;
+            params[3] = rgb.1;
+            params[4] = rgb.2;
+        }
+        RgbEffect::Breathing => {
+            params[1] = 0x02;
+            params[2] = rgb.0;
+            params[3] = rgb.1;
+            params[4] = rgb.2;
+            params[5] = p_hi;
+            params[6] = p_lo;
+            params[8] = 0x64; // 100% brightness
+        }
+        RgbEffect::Cycle => {
+            params[1] = 0x03;
+            params[7] = p_hi;
+            params[8] = p_lo;
+            params[9] = 0x64; // 100% brightness
+        }
+    }
+
+    params
+}
+
+/// Direct HID++ 2.0 G733 backend powered by `hidapi` with dynamic Root (`0x0000`) discovery.
 #[derive(Default)]
 pub struct HidapiG733Backend {
     device: Option<HidDevice>,
+    features: G733Features,
 }
 
 impl HidapiG733Backend {
-    /// Creates a disconnected backend that opens the HID++ interface lazily on first poll.
+    /// Creates a disconnected backend that opens the HID++ interface lazily on first use.
     pub fn new() -> Self {
-        Self { device: None }
+        Self {
+            device: None,
+            features: G733Features::default(),
+        }
+    }
+
+    /// Reads the current G733 sidetone level (`0..=100`).
+    pub fn get_sidetone(&mut self) -> Result<u8, PineappleError> {
+        self.ensure_connected()?;
+        let idx = self.features.sidetone.ok_or_else(|| {
+            PineappleError::Unsupported("G733 sidetone feature (0x8300) not discovered".into())
+        })?;
+        let resp = self.hidpp_request(idx, SIDETONE_GET_FN, &[])?;
+        Ok(resp[4])
     }
 
     /// Sets the G733 sidetone level (`0..=100`).
     pub fn set_sidetone(&mut self, level: u8) -> Result<(), PineappleError> {
-        let mut req = [0u8; 20];
-        req[0] = HIDPP_LONG_REPORT_ID;
-        req[1] = HIDPP_RECEIVER_INDEX;
-        req[2] = G733_SIDETONE_FEATURE_INDEX;
-        req[3] = G733_SIDETONE_WRITE_FN;
-        req[4] = level.min(100);
-        self.write_report(&req)
+        self.ensure_connected()?;
+        let idx = self.features.sidetone.ok_or_else(|| {
+            PineappleError::Unsupported("G733 sidetone feature (0x8300) not discovered".into())
+        })?;
+        self.hidpp_request(idx, SIDETONE_SET_FN, &[level.min(100)])?;
+        Ok(())
+    }
+
+    /// Reads the current G733 inactivity auto-power-off timeout in minutes.
+    pub fn get_inactive_timeout(&mut self) -> Result<u8, PineappleError> {
+        self.ensure_connected()?;
+        let idx = self.features.battery.ok_or_else(|| {
+            PineappleError::Unsupported("G733 timeout feature (0x1f20) not discovered".into())
+        })?;
+        let resp = self.hidpp_request(idx, TIMEOUT_GET_FN, &[])?;
+        Ok(resp[4])
     }
 
     /// Sets the G733 inactivity auto-power-off timeout in minutes (`0` disables).
     pub fn set_inactive_timeout(&mut self, minutes: u8) -> Result<(), PineappleError> {
-        let mut req = [0u8; 20];
-        req[0] = HIDPP_LONG_REPORT_ID;
-        req[1] = HIDPP_RECEIVER_INDEX;
-        req[2] = G733_BATTERY_FEATURE_INDEX;
-        req[3] = G733_INACTIVE_TIMEOUT_FN;
-        req[4] = minutes;
-        self.write_report(&req)
+        self.ensure_connected()?;
+        let idx = self.features.battery.ok_or_else(|| {
+            PineappleError::Unsupported("G733 timeout feature (0x1f20) not discovered".into())
+        })?;
+        self.hidpp_request(idx, TIMEOUT_SET_FN, &[minutes])?;
+        Ok(())
     }
 
-    fn write_report(&mut self, req: &[u8; 20]) -> Result<(), PineappleError> {
-        let device = self.ensure_connected()?;
-        if let Err(err) = device.write(req) {
-            warn!(error = %err, "G733 HID++ write failed; resetting HID handle");
-            self.device = None;
-            return Err(PineappleError::Hardware(format!(
-                "HID++ write failed: {err}"
-            )));
+    /// Applies RGB lighting across all G733 zones via HID++ `0x8070`.
+    pub fn set_rgb(
+        &mut self,
+        config: &RgbConfig,
+        battery: Option<&BatteryState>,
+    ) -> Result<(), PineappleError> {
+        let effective = if config.effect == RgbEffect::BatteryReactive || config.battery_reactive {
+            battery
+                .map(|b| battery_reactive_rgb(b, config))
+                .unwrap_or_else(|| config.clone())
+        } else {
+            config.clone()
+        };
+
+        let effect = if !effective.enabled {
+            RgbEffect::Off
+        } else {
+            effective.effect
+        };
+        let rgb = if effect == RgbEffect::Off {
+            (0, 0, 0)
+        } else {
+            parse_hex_color(&effective.color_hex)?
+        };
+
+        self.ensure_connected()?;
+        let idx = self.features.rgb.ok_or_else(|| {
+            PineappleError::Unsupported("G733 RGB feature (0x8070) not discovered".into())
+        })?;
+        let count_resp = self.hidpp_request(idx, RGB_GET_COUNT_FN, &[])?;
+        let zones = count_resp[4].clamp(1, 2);
+
+        for zone in 0..zones {
+            let params = build_g733_led_params(zone, effect, rgb, effective.speed);
+            self.hidpp_request(idx, RGB_SET_EFFECT_FN, &params)?;
         }
         Ok(())
     }
 
-    fn ensure_connected(&mut self) -> Result<&HidDevice, PineappleError> {
-        if self.device.is_none() {
-            let api = HidApi::new().map_err(|err| PineappleError::Hardware(err.to_string()))?;
-            let mut fallback_path = None;
-            let mut preferred_path = None;
-
-            for info in api.device_list() {
-                if info.vendor_id() == LOGITECH_VID && info.product_id() == G733_PID {
-                    if info.usage_page() == HIDPP_USAGE_PAGE {
-                        preferred_path = Some(info.path().to_owned());
-                        break;
-                    }
-                    if info.usage_page() >= 0xff00 && fallback_path.is_none() {
-                        fallback_path = Some(info.path().to_owned());
-                    }
-                }
-            }
-
-            let path = preferred_path.or(fallback_path).ok_or_else(|| {
-                PineappleError::DeviceNotFound("Logitech G733 HID++ interface not found".into())
-            })?;
-
-            let dev = api
-                .open_path(&path)
-                .map_err(|err| PineappleError::Hardware(format!("failed to open G733: {err}")))?;
-            debug!("opened G733 HID++ interface");
-            self.device = Some(dev);
+    fn ensure_connected(&mut self) -> Result<(), PineappleError> {
+        if self.device.is_some() {
+            return Ok(());
         }
 
-        Ok(self.device.as_ref().expect("device initialized above"))
+        let api = HidApi::new().map_err(|err| PineappleError::Hardware(err.to_string()))?;
+        let mut fallback_path = None;
+        let mut preferred_path = None;
+
+        for info in api.device_list() {
+            if info.vendor_id() == LOGITECH_VID && info.product_id() == G733_PID {
+                if info.usage_page() == HIDPP_USAGE_PAGE {
+                    preferred_path = Some(info.path().to_owned());
+                    break;
+                }
+                if info.usage_page() >= 0xff00 && fallback_path.is_none() {
+                    fallback_path = Some(info.path().to_owned());
+                }
+            }
+        }
+
+        let path = preferred_path.or(fallback_path).ok_or_else(|| {
+            PineappleError::DeviceNotFound("Logitech G733 HID++ interface not found".into())
+        })?;
+
+        let dev = api
+            .open_path(&path)
+            .map_err(|err| PineappleError::Hardware(format!("failed to open G733: {err}")))?;
+        debug!("opened G733 HID++ interface");
+        self.device = Some(dev);
+
+        self.features = G733Features {
+            rgb: self.discover_feature(FEATURE_ID_RGB_EFFECTS),
+            sidetone: self.discover_feature(FEATURE_ID_SIDETONE),
+            battery: self.discover_feature(FEATURE_ID_BATTERY_ADC),
+        };
+        debug!(?self.features, "discovered G733 HID++ 2.0 feature indices");
+        Ok(())
     }
 
-    fn query_battery(device: &HidDevice) -> Result<G733RawBattery, PineappleError> {
-        // HID++ 2.0 20-byte long report querying G733 battery voltage & charging state.
+    fn discover_feature(&mut self, feature_id: u16) -> Option<u8> {
+        let [hi, lo] = feature_id.to_be_bytes();
+        let resp = self
+            .hidpp_request(FEATURE_ROOT, ROOT_GET_FEATURE_FN, &[hi, lo])
+            .ok()?;
+        let idx = resp[4];
+        if idx == 0 { None } else { Some(idx) }
+    }
+
+    fn hidpp_request(
+        &mut self,
+        feature_idx: u8,
+        fn_sw: u8,
+        params: &[u8],
+    ) -> Result<[u8; 20], PineappleError> {
         let mut req = [0u8; 20];
         req[0] = HIDPP_LONG_REPORT_ID;
         req[1] = HIDPP_RECEIVER_INDEX;
-        req[2] = G733_BATTERY_FEATURE_INDEX;
-        req[3] = G733_BATTERY_READ_FN;
+        req[2] = feature_idx;
+        req[3] = fn_sw;
+        let copy_len = params.len().min(16);
+        req[4..4 + copy_len].copy_from_slice(&params[..copy_len]);
 
-        device
-            .write(&req)
-            .map_err(|err| PineappleError::Hardware(format!("HID++ write failed: {err}")))?;
+        let Some(device) = self.device.as_ref() else {
+            return Err(PineappleError::DeviceNotFound(
+                "Logitech G733 not connected".into(),
+            ));
+        };
+
+        if let Err(err) = device.write(&req) {
+            self.reset_connection();
+            return Err(PineappleError::Hardware(format!(
+                "HID++ write failed: {err}"
+            )));
+        }
 
         let mut buf = [0u8; 20];
         for _ in 0..MAX_READ_ATTEMPTS {
-            let read = device
-                .read_timeout(&mut buf, READ_TIMEOUT_MS)
-                .map_err(|err| PineappleError::Hardware(format!("HID++ read failed: {err}")))?;
+            let read = match device.read_timeout(&mut buf, READ_TIMEOUT_MS) {
+                Ok(n) => n,
+                Err(err) => {
+                    self.reset_connection();
+                    return Err(PineappleError::Hardware(format!(
+                        "HID++ read failed: {err}"
+                    )));
+                }
+            };
             if read == 0 {
                 continue;
             }
-            if read >= 7 && buf[0] == HIDPP_LONG_REPORT_ID && buf[2] == G733_BATTERY_FEATURE_INDEX {
-                let voltage_mv = u16::from_be_bytes([buf[4], buf[5]]);
-                let charging = match buf[6] {
-                    0x01 => ChargingState::Discharging,
-                    0x03 => ChargingState::Charging,
-                    0x04 => ChargingState::Full,
-                    _ => ChargingState::Unknown,
-                };
-                return Ok(G733RawBattery {
-                    voltage_mv,
-                    charging,
-                });
+            if read >= 6
+                && buf[0] == HIDPP_LONG_REPORT_ID
+                && (buf[2] == feature_idx || buf[2] == HIDPP_ERROR_FEATURE)
+            {
+                if buf[2] == HIDPP_ERROR_FEATURE {
+                    return Err(PineappleError::Hardware(format!(
+                        "G733 HID++ error code 0x{:02x} for feature 0x{feature_idx:02x}",
+                        buf[5]
+                    )));
+                }
+                return Ok(buf);
             }
         }
 
+        self.reset_connection();
         Err(PineappleError::Hardware(
-            "timed out waiting for G733 HID++ battery response".into(),
+            "timed out waiting for G733 HID++ response".into(),
         ))
+    }
+
+    fn reset_connection(&mut self) {
+        warn!("resetting G733 HID++ handle");
+        self.device = None;
+        self.features = G733Features::default();
     }
 }
 
 impl G733Backend for HidapiG733Backend {
     fn poll_battery(&mut self) -> Result<G733RawBattery, PineappleError> {
-        let device = self.ensure_connected()?;
-        match Self::query_battery(device) {
-            Ok(reading) => Ok(reading),
-            Err(err) => {
-                // Drop handle so the next poll attempts clean reconnection.
-                warn!(error = %err, "G733 poll failed; resetting HID handle");
-                self.device = None;
-                Err(err)
-            }
-        }
+        self.ensure_connected()?;
+        let idx = self.features.battery.ok_or_else(|| {
+            PineappleError::Unsupported("G733 battery feature (0x1f20) not discovered".into())
+        })?;
+        let buf = self.hidpp_request(idx, BATTERY_GET_VOLTAGE_FN, &[])?;
+        let voltage_mv = u16::from_be_bytes([buf[4], buf[5]]);
+        let charging = match buf[6] {
+            0x01 => ChargingState::Discharging,
+            0x03 => ChargingState::Charging,
+            0x04 => ChargingState::Full,
+            _ => ChargingState::Unknown,
+        };
+        Ok(G733RawBattery {
+            voltage_mv,
+            charging,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speed_maps_to_hidpp_period_ms() {
+        assert_eq!(speed_to_period_ms(1), 10000);
+        assert_eq!(speed_to_period_ms(10), 1000);
+    }
+
+    #[test]
+    fn led_params_encode_modes_and_colors() {
+        let off = build_g733_led_params(0, RgbEffect::Off, (255, 0, 0), 5);
+        assert_eq!(off[0..2], [0, 0x00]);
+
+        let fixed = build_g733_led_params(1, RgbEffect::Fixed, (0x11, 0x22, 0x33), 5);
+        assert_eq!(fixed[0..5], [1, 0x01, 0x11, 0x22, 0x33]);
+
+        let breathing = build_g733_led_params(0, RgbEffect::Breathing, (0xff, 0xaa, 0x00), 6);
+        assert_eq!(breathing[0..5], [0, 0x02, 0xff, 0xaa, 0x00]);
+        assert_eq!(u16::from_be_bytes([breathing[5], breathing[6]]), 5000);
+        assert_eq!(breathing[8], 0x64);
+
+        let cycle = build_g733_led_params(1, RgbEffect::Cycle, (0, 0, 0), 10);
+        assert_eq!(cycle[0..2], [1, 0x03]);
+        assert_eq!(u16::from_be_bytes([cycle[7], cycle[8]]), 1000);
+        assert_eq!(cycle[9], 0x64);
     }
 }
