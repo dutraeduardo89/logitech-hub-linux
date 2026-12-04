@@ -148,11 +148,23 @@ impl BatteryEngine {
     /// - Debounces transient out-of-range/0 mV glitches for up to 2s; consecutive invalid readings
     ///   mark the headset offline (`is_connected = false`) and clear stale telemetry.
     /// - Provides an immediate baseline remaining-time estimate blended with live discharge rate.
+    #[allow(dead_code)]
     pub fn record_reading(
         &mut self,
         raw: G733RawBattery,
         now: Instant,
         leds_enabled: bool,
+    ) -> (bool, BatteryState) {
+        self.record_reading_with_calibration(raw, now, leds_enabled, None)
+    }
+
+    /// Like `record_reading`, but uses `calibrated_rated_mins` (when available) as the baseline.
+    pub fn record_reading_with_calibration(
+        &mut self,
+        raw: G733RawBattery,
+        now: Instant,
+        leds_enabled: bool,
+        calibrated_rated_mins: Option<u32>,
     ) -> (bool, BatteryState) {
         if !(MIN_VALID_MV..=MAX_VALID_MV).contains(&raw.voltage_mv) {
             self.consecutive_invalid = self.consecutive_invalid.saturating_add(1);
@@ -197,7 +209,12 @@ impl BatteryEngine {
             if self.drain_history.len() > 240 {
                 self.drain_history.pop_front();
             }
-            Some(self.estimate_remaining_minutes(now, percentage, leds_enabled))
+            Some(self.estimate_remaining_minutes(
+                now,
+                percentage,
+                leds_enabled,
+                calibrated_rated_mins,
+            ))
         } else {
             self.drain_history.clear();
             None
@@ -223,12 +240,31 @@ impl BatteryEngine {
         BatteryState::default()
     }
 
-    fn estimate_remaining_minutes(&self, now: Instant, current_pct: u8, leds_enabled: bool) -> u32 {
-        let rated = if leds_enabled {
+    /// Returns observed `minutes_per_percent` over the current discharge window if >= 5 min & >= 1%.
+    pub fn observed_minutes_per_percent(&self, now: Instant) -> Option<f32> {
+        let (first_time, first_pct) = self.drain_history.front().copied()?;
+        let current_pct = self.last_valid.percentage?;
+        let elapsed = now.checked_duration_since(first_time)?;
+        if elapsed < MIN_ESTIMATE_SPAN || first_pct <= current_pct {
+            return None;
+        }
+        let dropped = f32::from(first_pct - current_pct);
+        let mins = elapsed.as_secs_f32() / 60.0;
+        Some(mins / dropped)
+    }
+
+    fn estimate_remaining_minutes(
+        &self,
+        now: Instant,
+        current_pct: u8,
+        leds_enabled: bool,
+        calibrated_rated_mins: Option<u32>,
+    ) -> u32 {
+        let rated = calibrated_rated_mins.unwrap_or(if leds_enabled {
             RATED_MINS_LEDS_ON
         } else {
             RATED_MINS_LEDS_OFF
-        };
+        });
         let baseline = (rated * u32::from(current_pct)) / 100;
 
         let Some((first_time, first_pct)) = self.drain_history.front().copied() else {

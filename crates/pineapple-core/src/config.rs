@@ -23,6 +23,9 @@ pub struct AppConfig {
     /// Desktop battery notification preferences.
     #[serde(default)]
     pub notifications: NotificationSettings,
+    /// Process-name -> profile-name auto-switching rules (e.g. `"cs2" = "gaming"`).
+    #[serde(default)]
+    pub app_rules: BTreeMap<String, String>,
 }
 
 impl Default for AppConfig {
@@ -35,6 +38,7 @@ impl Default for AppConfig {
                 name: "default".to_string(),
                 headset: HeadsetSettings::default(),
                 mouse: MouseSettings::default(),
+                easyeffects_preset: None,
             },
         );
 
@@ -62,6 +66,7 @@ impl Default for AppConfig {
                         ..RgbConfig::default()
                     },
                 },
+                easyeffects_preset: None,
             },
         );
 
@@ -88,6 +93,7 @@ impl Default for AppConfig {
                         ..RgbConfig::default()
                     },
                 },
+                easyeffects_preset: None,
             },
         );
 
@@ -96,6 +102,7 @@ impl Default for AppConfig {
             poll_interval_secs: 15,
             profiles,
             notifications: NotificationSettings::default(),
+            app_rules: BTreeMap::new(),
         }
     }
 }
