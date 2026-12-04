@@ -1,6 +1,7 @@
 //! Background hardware service for Pineapple Hub.
 
 mod battery;
+mod g403;
 mod g733;
 mod ipc;
 mod state;
@@ -16,6 +17,7 @@ use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::battery::BatteryEngine;
+use crate::g403::RatbagG403Backend;
 use crate::g733::{G733Backend, HidapiG733Backend};
 use crate::ipc::run_ipc_server;
 use crate::state::DaemonState;
@@ -54,6 +56,11 @@ async fn main() {
     let g733_task = tokio::spawn(run_g733_poll_loop(
         Arc::clone(&state),
         poll_interval,
+        shutdown_rx.clone(),
+    ));
+    let g403_task = tokio::spawn(run_g403_poll_loop(
+        Arc::clone(&state),
+        poll_interval,
         shutdown_rx,
     ));
 
@@ -69,6 +76,9 @@ async fn main() {
 
     if let Err(err) = g733_task.await {
         error!(error = %err, "G733 polling task panicked");
+    }
+    if let Err(err) = g403_task.await {
+        error!(error = %err, "G403 polling task panicked");
     }
     info!("pineapple-daemon stopped cleanly");
 }
@@ -133,6 +143,50 @@ async fn run_g733_poll_loop(
             Err(err) => {
                 error!(error = %err, "G733 blocking poll task failed");
                 backend = Some(HidapiG733Backend::new());
+            }
+        }
+    }
+}
+
+async fn run_g403_poll_loop(
+    state: Arc<RwLock<DaemonState>>,
+    poll_interval: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let backend = RatbagG403Backend::new();
+    let mut ticker = tokio::time::interval(poll_interval);
+    let mut was_connected = false;
+
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {}
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+                continue;
+            }
+        }
+
+        match backend.read_state().await {
+            Ok(mut g403_state) => {
+                let mut guard = state.write().await;
+                g403_state.rgb = guard.status.g403.rgb.clone();
+                guard.status.g403 = g403_state;
+                if !was_connected {
+                    info!("Logitech G403 HERO connected via ratbagd");
+                    was_connected = true;
+                }
+            }
+            Err(err) => {
+                let mut guard = state.write().await;
+                guard.status.g403.connected = false;
+                if was_connected {
+                    info!("Logitech G403 HERO disconnected");
+                    was_connected = false;
+                } else {
+                    debug!(error = %err, "G403 poll failed");
+                }
             }
         }
     }

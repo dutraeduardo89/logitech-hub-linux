@@ -19,6 +19,12 @@
 - Immediately after power-on, the headset may report `0 mV` battery voltage transiently.
 - `BatteryEngine` rejects readings outside `2800..=4500 mV`, preserves the last valid state, applies a 5-sample moving average, maps voltage via a piecewise-linear Li-Po curve (`3500 mV` -> `0%`, `4180 mV` -> `100%`), and requires at least 5 minutes of discharge history before reporting remaining time.
 
+## Logitech G403 HERO (`ratbagd`)
+
+- Discovered on `org.freedesktop.ratbag1` by `Model` prefix `usb:046d:c08f` (or `Name` containing `G403`).
+- Exposes 1 onboard profile (`Index = 0`), 5 DPI resolution stages (`100..=25600` DPI), and `ReportRate` (`125`/`250`/`500`/`1000` Hz).
+- `Resolution` D-Bus property may be encoded as `u32` or `(u32, u32)` depending on `ratbagd` driver/version; `pineapple-daemon` handles both.
+
 ## udev Rules
 
 `assets/70-pineapple-hub.rules` grants `uaccess` and `0660` (`plugdev`) access to `046d:0ab5` and `046d:c08f` on both `hidraw` and `usb` subsystems so `pineapple-daemon` runs without root privileges.
