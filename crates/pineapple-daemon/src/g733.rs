@@ -5,7 +5,7 @@ use pineapple_core::error::PineappleError;
 use pineapple_core::models::{BatteryState, ChargingState, RgbConfig, RgbEffect};
 use tracing::{debug, warn};
 
-use crate::openrgb::{battery_reactive_rgb, parse_hex_color};
+use crate::rgb::{battery_reactive_rgb, parse_hex_color};
 
 /// Logitech USB vendor ID.
 pub const LOGITECH_VID: u16 = 0x046d;

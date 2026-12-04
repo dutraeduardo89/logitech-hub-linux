@@ -8,6 +8,10 @@ license.workspace = true
 name = "logihub-daemon"
 path = "src/main.rs"
 
+[features]
+default = []
+openrgb = []
+
 [dependencies]
 pineapple-core = { path = "../pineapple-core" }
 hidapi.workspace = true
