@@ -1,4 +1,4 @@
-//! Command-line client for Pineapple Hub.
+//! Beginner-friendly command-line client for Logitech Hub Linux (`logihub`).
 
 mod client;
 
@@ -10,7 +10,13 @@ use pineapple_core::ipc::{IpcCommand, IpcPayload, IpcRequest, default_socket_pat
 use pineapple_core::models::{BatteryState, ChargingState, RgbConfig, RgbEffect};
 
 #[derive(Debug, Parser)]
-#[command(name = "pineapple", version, about = "CLI for Pineapple Hub")]
+#[command(
+    name = "logihub",
+    version,
+    about = "Logitech Hub Linux — manage G733 headset, G403 HERO mouse, audio, RGB, and profiles",
+    long_about = "Logitech Hub Linux CLI communicates with logihub-daemon over a Unix socket to inspect battery telemetry, control PipeWire audio/mic, configure DPI/buttons, and manage RGB lighting.",
+    after_help = "Examples:\n  logihub status\n  logihub battery\n  logihub audio volume 65\n  logihub led g733 --effect breathing --color \"#FFAA00\" --speed 6\n  logihub dpi 800\n  logihub profile load gaming"
+)]
 struct Cli {
     /// Override the daemon Unix socket path.
     #[arg(long, global = true)]
@@ -26,14 +32,40 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Show overall device and profile status.
+    /// Show overall device, audio, and profile status.
     Status,
-    /// Logitech G733 headset controls.
+    /// Quick shortcut to read G733 headset battery and remaining runtime.
+    Battery,
+    /// Control PipeWire audio output and microphone volume/mute/routing.
+    Audio {
+        #[command(subcommand)]
+        action: AudioAction,
+    },
+    /// Quick shortcut to configure RGB lighting on `g733` or `g403`.
+    Led {
+        /// Target device (`g733` or `g403`).
+        device: String,
+        /// Lighting effect (`fixed`, `breathing`, `cycle`, `battery_reactive`, `off`).
+        #[arg(long)]
+        effect: String,
+        /// Hexadecimal color (e.g. `#00B4D8`).
+        #[arg(long)]
+        color: Option<String>,
+        /// Animation speed (1-10).
+        #[arg(long, default_value_t = 5)]
+        speed: u8,
+    },
+    /// Quick shortcut to set G403 HERO active DPI.
+    Dpi {
+        /// Target DPI (e.g. 800, 1600, 3600).
+        dpi: u16,
+    },
+    /// Logitech G733 LIGHTSPEED headset controls.
     G733 {
         #[command(subcommand)]
         action: G733Action,
     },
-    /// Logitech G403 HERO mouse controls.
+    /// Logitech G403 HERO gaming mouse controls.
     G403 {
         #[command(subcommand)]
         action: G403Action,
@@ -46,9 +78,55 @@ enum Command {
 }
 
 #[derive(Debug, Subcommand)]
+enum AudioAction {
+    /// Set default output speaker/headset volume (0-100).
+    Volume {
+        /// Volume percentage (0-100).
+        percent: u8,
+    },
+    /// Mute default audio output.
+    Mute,
+    /// Unmute default audio output.
+    Unmute,
+    /// Set microphone input volume (0-100).
+    MicVolume {
+        /// Microphone percentage (0-100).
+        percent: u8,
+    },
+    /// Mute microphone input.
+    MicMute,
+    /// Unmute microphone input.
+    MicUnmute,
+    /// List available PipeWire audio output sinks.
+    Outputs,
+    /// List available PipeWire microphone input sources.
+    Inputs,
+    /// Switch default audio output sink by PipeWire node ID.
+    SetOutput {
+        /// PipeWire sink node ID (see `logihub audio outputs`).
+        id: u32,
+    },
+    /// Switch default microphone input source by PipeWire node ID.
+    SetInput {
+        /// PipeWire source node ID (see `logihub audio inputs`).
+        id: u32,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum G733Action {
     /// Read G733 battery telemetry.
     Battery,
+    /// Set G733 sidetone level (0-100).
+    Sidetone {
+        /// Sidetone percentage (0-100).
+        level: u8,
+    },
+    /// Set G733 auto-off inactivity timeout in minutes (0 disables).
+    Timeout {
+        /// Minutes before auto-off (0 = disabled).
+        minutes: u8,
+    },
     /// Configure G733 RGB lighting.
     Led {
         #[arg(long)]
@@ -73,6 +151,13 @@ enum G403Action {
     Rate { hz: u16 },
     /// Switch onboard profile by index.
     Profile { index: u8 },
+    /// Remap a mouse button (`button 1`..`button 5`, `dpi_cycle_up`, `dpi_cycle_down`, `disabled`).
+    Button {
+        /// Zero-based button index (0..5).
+        index: u8,
+        /// Target action.
+        action: String,
+    },
     /// Configure G403 RGB lighting.
     Led {
         #[arg(long)]
@@ -88,8 +173,14 @@ enum G403Action {
 enum ProfileAction {
     /// List available profiles.
     List,
-    /// Load a named profile.
+    /// Load and apply a named profile across all devices.
     Load { name: String },
+}
+
+enum LocalOrIpc {
+    Ipc(IpcCommand),
+    ListOutputs,
+    ListInputs,
 }
 
 fn parse_effect(raw: &str) -> Result<RgbEffect, String> {
@@ -125,12 +216,38 @@ fn build_rgb_command(
     })
 }
 
-fn build_ipc_command(command: Command) -> Result<IpcCommand, String> {
-    match command {
-        Command::Status => Ok(IpcCommand::GetStatus),
+fn resolve_command(command: Command) -> Result<LocalOrIpc, String> {
+    let ipc = match command {
+        Command::Status => IpcCommand::GetStatus,
+        Command::Battery => IpcCommand::GetG733Battery,
+        Command::Led {
+            device,
+            effect,
+            color,
+            speed,
+        } => build_rgb_command(&device, &effect, color, speed)?,
+        Command::Dpi { dpi } => IpcCommand::SetG403Dpi { dpi },
+        Command::Audio { action } => match action {
+            AudioAction::Volume { percent } => IpcCommand::SetOutputVolume { volume: percent },
+            AudioAction::Mute => IpcCommand::SetOutputMute { muted: true },
+            AudioAction::Unmute => IpcCommand::SetOutputMute { muted: false },
+            AudioAction::MicVolume { percent } => IpcCommand::SetInputVolume { volume: percent },
+            AudioAction::MicMute => IpcCommand::SetInputMute { muted: true },
+            AudioAction::MicUnmute => IpcCommand::SetInputMute { muted: false },
+            AudioAction::Outputs => return Ok(LocalOrIpc::ListOutputs),
+            AudioAction::Inputs => return Ok(LocalOrIpc::ListInputs),
+            AudioAction::SetOutput { id } => IpcCommand::SetDefaultOutput { id },
+            AudioAction::SetInput { id } => IpcCommand::SetDefaultInput { id },
+        },
         Command::G733 {
             action: G733Action::Battery,
-        } => Ok(IpcCommand::GetG733Battery),
+        } => IpcCommand::GetG733Battery,
+        Command::G733 {
+            action: G733Action::Sidetone { level },
+        } => IpcCommand::SetG733Sidetone { level },
+        Command::G733 {
+            action: G733Action::Timeout { minutes },
+        } => IpcCommand::SetG733InactiveTimeout { minutes },
         Command::G733 {
             action:
                 G733Action::Led {
@@ -138,19 +255,22 @@ fn build_ipc_command(command: Command) -> Result<IpcCommand, String> {
                     color,
                     speed,
                 },
-        } => build_rgb_command("g733", &effect, color, speed),
+        } => build_rgb_command("g733", &effect, color, speed)?,
         Command::G403 {
             action: G403Action::Dpi { dpi },
-        } => Ok(IpcCommand::SetG403Dpi { dpi }),
+        } => IpcCommand::SetG403Dpi { dpi },
         Command::G403 {
             action: G403Action::Stages { stages },
-        } => Ok(IpcCommand::SetG403DpiStages { stages }),
+        } => IpcCommand::SetG403DpiStages { stages },
         Command::G403 {
             action: G403Action::Rate { hz },
-        } => Ok(IpcCommand::SetG403PollingRate { rate_hz: hz }),
+        } => IpcCommand::SetG403PollingRate { rate_hz: hz },
         Command::G403 {
             action: G403Action::Profile { index },
-        } => Ok(IpcCommand::SetG403Profile { index }),
+        } => IpcCommand::SetG403Profile { index },
+        Command::G403 {
+            action: G403Action::Button { index, action },
+        } => IpcCommand::SetG403Button { index, action },
         Command::G403 {
             action:
                 G403Action::Led {
@@ -158,14 +278,15 @@ fn build_ipc_command(command: Command) -> Result<IpcCommand, String> {
                     color,
                     speed,
                 },
-        } => build_rgb_command("g403", &effect, color, speed),
+        } => build_rgb_command("g403", &effect, color, speed)?,
         Command::Profile {
             action: ProfileAction::List,
-        } => Ok(IpcCommand::ListProfiles),
+        } => IpcCommand::ListProfiles,
         Command::Profile {
             action: ProfileAction::Load { name },
-        } => Ok(IpcCommand::LoadProfile { name }),
-    }
+        } => IpcCommand::LoadProfile { name },
+    };
+    Ok(LocalOrIpc::Ipc(ipc))
 }
 
 fn format_charging(state: ChargingState) -> &'static str {
@@ -189,7 +310,7 @@ fn print_battery(battery: &BatteryState) {
         format_charging(battery.charging)
     );
     if let Some(mins) = battery.estimated_minutes {
-        println!("Estimated remaining: {}h {}m", mins / 60, mins % 60);
+        println!("Estimated remaining: ~{}h {}m", mins / 60, mins % 60);
     }
 }
 
@@ -210,18 +331,47 @@ fn print_payload(payload: &IpcPayload) {
                 if status.g733.connected {
                     "connected"
                 } else {
-                    "disconnected"
+                    "offline"
                 }
             );
             if status.g733.connected || status.g733.battery.percentage.is_some() {
                 print_battery(&status.g733.battery);
             }
+            if let Some(st) = status.g733.sidetone {
+                println!("G733 Sidetone: {st}%");
+            }
+            if let Some(tm) = status.g733.inactive_timeout_min {
+                println!("G733 Auto-off: {tm} min");
+            }
+
+            let out_vol = status
+                .audio
+                .output_volume
+                .map_or_else(|| "n/a".to_string(), |v| format!("{v}%"));
+            let mic_vol = status
+                .audio
+                .input_volume
+                .map_or_else(|| "n/a".to_string(), |v| format!("{v}%"));
+            println!(
+                "Audio: Out {out_vol}{} | Mic {mic_vol}{}",
+                if status.audio.output_muted {
+                    " [MUTED]"
+                } else {
+                    ""
+                },
+                if status.audio.input_muted {
+                    " [MUTED]"
+                } else {
+                    ""
+                }
+            );
+
             println!(
                 "G403 HERO: {}",
                 if status.g403.connected {
                     "connected"
                 } else {
-                    "disconnected"
+                    "offline"
                 }
             );
             if let Some(dpi) = status.g403.active_dpi {
@@ -249,7 +399,7 @@ fn print_payload(payload: &IpcPayload) {
 fn main() {
     let cli = Cli::parse();
     let socket_path = cli.socket.unwrap_or_else(default_socket_path);
-    let ipc_command = match build_ipc_command(cli.command) {
+    let resolved = match resolve_command(cli.command) {
         Ok(cmd) => cmd,
         Err(err) => {
             eprintln!("error: {err}");
@@ -257,10 +407,19 @@ fn main() {
         }
     };
 
+    let (ipc_command, list_mode) = match resolved {
+        LocalOrIpc::Ipc(cmd) => (cmd, None),
+        LocalOrIpc::ListOutputs => (IpcCommand::GetStatus, Some(true)),
+        LocalOrIpc::ListInputs => (IpcCommand::GetStatus, Some(false)),
+    };
+
     let response = match client::send_request(&socket_path, &IpcRequest::new(ipc_command)) {
         Ok(resp) => resp,
         Err(err) => {
             eprintln!("error: {err}");
+            eprintln!(
+                "hint: start the daemon with `systemctl --user start logitech-hub-linux.service` or `logihub-daemon`"
+            );
             process::exit(1);
         }
     };
@@ -277,9 +436,21 @@ fn main() {
         return;
     }
 
-    match response.result {
-        Ok(payload) => print_payload(&payload),
-        Err(err) => {
+    match (response.result, list_mode) {
+        (Ok(IpcPayload::Status(status)), Some(true)) => {
+            for node in status.audio.outputs {
+                let mark = if node.is_default { "*" } else { " " };
+                println!("{mark} {:>3}  {}", node.id, node.name);
+            }
+        }
+        (Ok(IpcPayload::Status(status)), Some(false)) => {
+            for node in status.audio.inputs {
+                let mark = if node.is_default { "*" } else { " " };
+                println!("{mark} {:>3}  {}", node.id, node.name);
+            }
+        }
+        (Ok(payload), _) => print_payload(&payload),
+        (Err(err), _) => {
             eprintln!("error [{}]: {}", err.code, err.message);
             process::exit(1);
         }
