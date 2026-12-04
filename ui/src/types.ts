@@ -1,0 +1,231 @@
+export type ChargingState = "discharging" | "charging" | "full" | "unknown";
+
+export type RgbEffect =
+  | "fixed"
+  | "breathing"
+  | "cycle"
+  | "battery_reactive"
+  | "off";
+
+export type DeviceCategory =
+  | "mouse"
+  | "headset"
+  | "keyboard"
+  | "webcam"
+  | "other";
+
+export type ConnectionKind = "lightspeed" | "usb";
+
+export interface BatteryState {
+  percentage: number | null;
+  voltage_mv: number | null;
+  charging: ChargingState;
+  estimated_minutes: number | null;
+}
+
+export interface RgbConfig {
+  enabled: boolean;
+  effect: RgbEffect;
+  color_hex: string;
+  speed: number;
+  battery_reactive: boolean;
+}
+
+export interface G733State {
+  connected: boolean;
+  battery: BatteryState;
+  sidetone: number | null;
+  inactive_timeout_min: number | null;
+  rgb: RgbConfig;
+}
+
+export interface ButtonMapping {
+  index: number;
+  action: string;
+}
+
+export interface G403State {
+  connected: boolean;
+  dpi_stages: number[];
+  active_dpi: number | null;
+  polling_rate_hz: number | null;
+  active_profile: number | null;
+  rgb: RgbConfig;
+  buttons: ButtonMapping[];
+}
+
+export interface AudioNode {
+  id: number;
+  name: string;
+  is_default: boolean;
+}
+
+export interface AudioState {
+  output_volume: number | null;
+  output_muted: boolean;
+  input_volume: number | null;
+  input_muted: boolean;
+  outputs: AudioNode[];
+  inputs: AudioNode[];
+}
+
+export interface NotificationSettings {
+  enabled: boolean;
+  thresholds: number[];
+  notify_full: boolean;
+  notify_power_events: boolean;
+}
+
+export interface DetectedDevice {
+  id: string;
+  name: string;
+  vid: string;
+  pid: string;
+  category: DeviceCategory;
+  connection: ConnectionKind;
+  image_key: string;
+  online: boolean;
+  capabilities: string[];
+}
+
+export interface DeviceStatus {
+  g733: G733State;
+  g403: G403State;
+  audio: AudioState;
+  notifications: NotificationSettings;
+  devices: DetectedDevice[];
+  active_auto_app: string | null;
+  active_profile: string;
+}
+
+export interface SnapshotDto {
+  daemon_online: boolean;
+  status: DeviceStatus;
+  profiles: string[];
+  error: string | null;
+}
+
+export type IpcCommand =
+  | { type: "ping" }
+  | { type: "get_status" }
+  | { type: "set_g733_sidetone"; level: number }
+  | { type: "set_g733_inactive_timeout"; minutes: number }
+  | { type: "set_g403_dpi"; dpi: number }
+  | { type: "set_g403_dpi_stages"; stages: number[] }
+  | { type: "set_g403_polling_rate"; rate_hz: number }
+  | { type: "set_g403_profile"; index: number }
+  | { type: "set_g403_button"; index: number; action: string }
+  | { type: "set_rgb"; device: string; config: RgbConfig }
+  | { type: "load_profile"; name: string }
+  | { type: "set_output_volume"; volume: number }
+  | { type: "set_output_mute"; muted: boolean }
+  | { type: "set_input_volume"; volume: number }
+  | { type: "set_input_mute"; muted: boolean }
+  | { type: "set_default_output"; id: number }
+  | { type: "set_default_input"; id: number }
+  | { type: "update_notification_settings"; settings: NotificationSettings };
+
+export function deviceImageUrl(imageKey: string): string {
+  switch (imageKey) {
+    case "g403":
+      return "/devices/g403.webp";
+    case "g733":
+      return "/devices/g733.webp";
+    case "generic-headset":
+      return "/devices/generic-headset.svg";
+    case "generic-keyboard":
+      return "/devices/generic-keyboard.svg";
+    default:
+      return "/devices/generic-mouse.svg";
+  }
+}
+
+export function formatRemainingTime(minutes: number | null): string {
+  if (minutes === null || minutes === undefined) return "Estimating...";
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  return h > 0 ? `~${h}h ${m}m left` : `~${m}m left`;
+}
+
+export function formatActionLabel(action: string): string {
+  switch (action) {
+    case "button 1":
+      return "Primary Click";
+    case "button 2":
+      return "Secondary Click";
+    case "button 3":
+      return "Middle Click";
+    case "button 4":
+      return "Back";
+    case "button 5":
+      return "Forward";
+    case "dpi_cycle_up":
+      return "DPI Cycle Up";
+    case "dpi_cycle_down":
+      return "DPI Cycle Down";
+    case "disabled":
+      return "Disabled";
+    default:
+      return action;
+  }
+}
+
+export const DEFAULT_DEVICE_STATUS: DeviceStatus = {
+  g733: {
+    connected: false,
+    battery: {
+      percentage: null,
+      voltage_mv: null,
+      charging: "unknown",
+      estimated_minutes: null,
+    },
+    sidetone: null,
+    inactive_timeout_min: null,
+    rgb: {
+      enabled: true,
+      effect: "fixed",
+      color_hex: "#00B8FC",
+      speed: 5,
+      battery_reactive: false,
+    },
+  },
+  g403: {
+    connected: false,
+    dpi_stages: [400, 800, 1600, 3200],
+    active_dpi: 800,
+    polling_rate_hz: 1000,
+    active_profile: 0,
+    rgb: {
+      enabled: true,
+      effect: "fixed",
+      color_hex: "#00B8FC",
+      speed: 5,
+      battery_reactive: false,
+    },
+    buttons: [
+      { index: 0, action: "button 1" },
+      { index: 1, action: "button 2" },
+      { index: 2, action: "button 3" },
+      { index: 3, action: "button 4" },
+      { index: 4, action: "button 5" },
+      { index: 5, action: "dpi_cycle_up" },
+    ],
+  },
+  audio: {
+    output_volume: null,
+    output_muted: false,
+    input_volume: null,
+    input_muted: false,
+    outputs: [],
+    inputs: [],
+  },
+  notifications: {
+    enabled: true,
+    thresholds: [75, 50, 25, 10, 5],
+    notify_full: true,
+    notify_power_events: true,
+  },
+  devices: [],
+  active_auto_app: null,
+  active_profile: "default",
+};

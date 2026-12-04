@@ -8,6 +8,12 @@ license.workspace = true
 name = "logihub-gui"
 path = "src/main.rs"
 
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
 [dependencies]
 pineapple-core = { path = "../pineapple-core" }
-iced.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = ["custom-protocol"] }
+tokio.workspace = true

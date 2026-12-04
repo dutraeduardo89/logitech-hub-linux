@@ -33,6 +33,11 @@
 - [x] App-based auto-profile switching (`/proc/*/comm`), EasyEffects presets, TOML profile import/export, and persistent battery calibration (`feat/power-user-features`)
 - [x] Authentic G HUB dark UI with embedded SVG device renders, button callouts, and live IPC push subscription (`feat/ghub-authentic-ui-and-assets`)
 
+## Phase 6 (v0.4.0) — Authentic Logitech G HUB Desktop App (Tauri v2 + Real Product Photos)
+- [x] Persistent `SetRgb` to `DaemonState` + `config.toml` and anti-revert battery-reactive guard (`fix/led-persistence-and-state`)
+- [x] Replaced `iced` GUI with Tauri v2 + React + TypeScript + Tailwind CSS desktop app (`feat/tauri-ghub-ui`)
+- [x] Official transparent WebP product photos (`assets/devices/g403.webp`, `assets/devices/g733.webp`), interactive HSV color picker, horizontal DPI stage track, G1–G6 mouse button callouts, and zero-RAM exit on close
+
 ## Testing Status
 - `pineapple-core`: 6 unit tests (config load/save/corruption fallback, IPC JSON round-trips).
 - `pineapple-daemon`: 26 unit/integration tests (IPC server, battery smoothing/curve/drain/calibration, G403 validation, app auto-switcher, registry, notification hysteresis, profile apply).
