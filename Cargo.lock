@@ -263,6 +263,7 @@ name = "pineapple-daemon"
 version = "0.1.0"
 dependencies = [
  "pineapple-core",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

@@ -1,0 +1,352 @@
+//! Unix domain socket IPC server for `pineapple-daemon`.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use pineapple_core::error::PineappleError;
+use pineapple_core::ipc::{IPC_PROTOCOL_VERSION, IpcCommand, IpcPayload, IpcRequest, IpcResponse};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{RwLock, watch};
+use tokio::time::timeout;
+use tracing::{debug, warn};
+
+use crate::state::DaemonState;
+
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Runs the Unix domain socket IPC server until `shutdown` receives `true`.
+pub async fn run_ipc_server(
+    socket_path: PathBuf,
+    state: Arc<RwLock<DaemonState>>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), PineappleError> {
+    if let Some(parent) = socket_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    // Remove stale socket from an unclean previous exit before binding.
+    if socket_path.exists() {
+        fs::remove_file(&socket_path)?;
+    }
+
+    let listener = UnixListener::bind(&socket_path)?;
+    fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
+
+    loop {
+        tokio::select! {
+            accept_res = listener.accept() => {
+                match accept_res {
+                    Ok((stream, _addr)) => {
+                        let state = Arc::clone(&state);
+                        tokio::spawn(async move {
+                            handle_connection(stream, state).await;
+                        });
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "IPC accept error");
+                    }
+                }
+            }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+
+    if socket_path.exists()
+        && let Err(err) = fs::remove_file(&socket_path)
+    {
+        warn!(error = %err, path = %socket_path.display(), "failed to remove socket on shutdown");
+    }
+
+    Ok(())
+}
+
+async fn handle_connection(stream: UnixStream, state: Arc<RwLock<DaemonState>>) {
+    let (reader, mut writer) = stream.into_split();
+    let mut lines = BufReader::new(reader);
+    let mut line = String::new();
+
+    match timeout(IO_TIMEOUT, lines.read_line(&mut line)).await {
+        Ok(Ok(0)) => {
+            debug!("IPC client disconnected before sending request");
+            return;
+        }
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            debug!(error = %err, "IPC read error");
+            return;
+        }
+        Err(_) => {
+            debug!("IPC read timed out");
+            return;
+        }
+    }
+
+    let response = process_raw_request(&line, &state).await;
+    let mut encoded = match serde_json::to_string(&response) {
+        Ok(json) => json,
+        Err(err) => {
+            warn!(error = %err, "failed to serialize IPC response");
+            return;
+        }
+    };
+    encoded.push('\n');
+
+    if let Err(err) = timeout(IO_TIMEOUT, writer.write_all(encoded.as_bytes())).await {
+        debug!(error = %err, "IPC write timed out");
+    }
+}
+
+async fn process_raw_request(raw: &str, state: &Arc<RwLock<DaemonState>>) -> IpcResponse {
+    let request: IpcRequest = match serde_json::from_str(raw.trim_end()) {
+        Ok(req) => req,
+        Err(err) => {
+            return IpcResponse::err("invalid_request", format!("malformed JSON request: {err}"));
+        }
+    };
+
+    if request.version != IPC_PROTOCOL_VERSION {
+        return IpcResponse::err(
+            "version_mismatch",
+            format!(
+                "unsupported protocol version {}, expected {IPC_PROTOCOL_VERSION}",
+                request.version
+            ),
+        );
+    }
+
+    dispatch_command(request.command, state).await
+}
+
+async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>) -> IpcResponse {
+    match command {
+        IpcCommand::Ping => IpcResponse::ok(IpcPayload::Pong),
+        IpcCommand::GetStatus => {
+            let guard = state.read().await;
+            IpcResponse::ok(IpcPayload::Status(guard.status.clone()))
+        }
+        IpcCommand::GetG733Battery => {
+            let guard = state.read().await;
+            IpcResponse::ok(IpcPayload::Battery(guard.status.g733.battery.clone()))
+        }
+        IpcCommand::ListProfiles => {
+            let guard = state.read().await;
+            let names = guard.config.profiles.keys().cloned().collect();
+            IpcResponse::ok(IpcPayload::Profiles(names))
+        }
+        IpcCommand::LoadProfile { name } => {
+            let mut guard = state.write().await;
+            if !guard.config.profiles.contains_key(&name) {
+                return IpcResponse::err(
+                    "profile_not_found",
+                    format!("profile '{name}' does not exist"),
+                );
+            }
+            guard.config.active_profile = name.clone();
+            guard.status.active_profile = name;
+            let save_res = guard.config.save_to_path(&guard.config_path);
+            if let Err(err) = save_res {
+                warn!(error = %err, "failed to persist active profile");
+            }
+            IpcResponse::ok(IpcPayload::Ack)
+        }
+        IpcCommand::SetG403Dpi { .. } | IpcCommand::SetRgb { .. } => {
+            IpcResponse::err("not_implemented", "feature scheduled for Phase 2")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pineapple_core::config::AppConfig;
+    use pineapple_core::models::RgbConfig;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    fn temp_path(name: &str, ext: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock before unix epoch")
+            .as_nanos();
+        std::env::temp_dir().join(format!("pineapple_ipc_{name}_{nanos}.{ext}"))
+    }
+
+    async fn send_line(socket_path: &PathBuf, line: &str) -> IpcResponse {
+        let stream = UnixStream::connect(socket_path)
+            .await
+            .expect("connect to test socket");
+        let (reader, mut writer) = stream.into_split();
+        writer
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .expect("write request");
+
+        let mut buf_reader = BufReader::new(reader);
+        let mut resp_line = String::new();
+        buf_reader
+            .read_line(&mut resp_line)
+            .await
+            .expect("read response");
+        serde_json::from_str(&resp_line).expect("decode response")
+    }
+
+    async fn spawn_test_server() -> (
+        PathBuf,
+        PathBuf,
+        watch::Sender<bool>,
+        tokio::task::JoinHandle<Result<(), PineappleError>>,
+    ) {
+        let socket_path = temp_path("srv", "sock");
+        let config_path = temp_path("cfg", "toml");
+        let state = Arc::new(RwLock::new(DaemonState::new(
+            AppConfig::default(),
+            config_path.clone(),
+        )));
+        let (tx, rx) = watch::channel(false);
+        let srv_socket = socket_path.clone();
+        let handle = tokio::spawn(async move { run_ipc_server(srv_socket, state, rx).await });
+
+        for _ in 0..50 {
+            if socket_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        (socket_path, config_path, tx, handle)
+    }
+
+    #[tokio::test]
+    async fn ipc_commands_and_error_cases() {
+        let (socket_path, config_path, tx, handle) = spawn_test_server().await;
+
+        let perms = fs::metadata(&socket_path)
+            .expect("socket metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(perms, 0o600);
+
+        let ping = send_line(
+            &socket_path,
+            &serde_json::to_string(&IpcRequest::new(IpcCommand::Ping)).unwrap(),
+        )
+        .await;
+        assert_eq!(ping.result, Ok(IpcPayload::Pong));
+
+        let status = send_line(
+            &socket_path,
+            &serde_json::to_string(&IpcRequest::new(IpcCommand::GetStatus)).unwrap(),
+        )
+        .await;
+        assert!(matches!(status.result, Ok(IpcPayload::Status(_))));
+
+        let battery = send_line(
+            &socket_path,
+            &serde_json::to_string(&IpcRequest::new(IpcCommand::GetG733Battery)).unwrap(),
+        )
+        .await;
+        assert!(matches!(battery.result, Ok(IpcPayload::Battery(_))));
+
+        let profiles = send_line(
+            &socket_path,
+            &serde_json::to_string(&IpcRequest::new(IpcCommand::ListProfiles)).unwrap(),
+        )
+        .await;
+        match profiles.result {
+            Ok(IpcPayload::Profiles(list)) => {
+                assert!(list.contains(&"default".to_string()));
+                assert!(list.contains(&"gaming".to_string()));
+            }
+            other => panic!("unexpected profiles response: {other:?}"),
+        }
+
+        let load_ok = send_line(
+            &socket_path,
+            &serde_json::to_string(&IpcRequest::new(IpcCommand::LoadProfile {
+                name: "gaming".to_string(),
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(load_ok.result, Ok(IpcPayload::Ack));
+
+        let load_missing = send_line(
+            &socket_path,
+            &serde_json::to_string(&IpcRequest::new(IpcCommand::LoadProfile {
+                name: "nonexistent".to_string(),
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            load_missing.result.unwrap_err().code,
+            "profile_not_found".to_string()
+        );
+
+        let unimplemented = send_line(
+            &socket_path,
+            &serde_json::to_string(&IpcRequest::new(IpcCommand::SetRgb {
+                device: "g733".to_string(),
+                config: RgbConfig::default(),
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            unimplemented.result.unwrap_err().code,
+            "not_implemented".to_string()
+        );
+
+        let malformed = send_line(&socket_path, "{not valid json").await;
+        assert_eq!(
+            malformed.result.unwrap_err().code,
+            "invalid_request".to_string()
+        );
+
+        let wrong_version = send_line(
+            &socket_path,
+            &serde_json::to_string(&IpcRequest {
+                version: 99,
+                command: IpcCommand::Ping,
+            })
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            wrong_version.result.unwrap_err().code,
+            "version_mismatch".to_string()
+        );
+
+        // Abrupt disconnect without sending bytes must not crash the server.
+        let stream = UnixStream::connect(&socket_path)
+            .await
+            .expect("connect for abrupt close");
+        drop(stream);
+
+        let ping_after = send_line(
+            &socket_path,
+            &serde_json::to_string(&IpcRequest::new(IpcCommand::Ping)).unwrap(),
+        )
+        .await;
+        assert_eq!(ping_after.result, Ok(IpcPayload::Pong));
+
+        let _ = tx.send(true);
+        handle
+            .await
+            .expect("join server")
+            .expect("server clean exit");
+        assert!(!socket_path.exists());
+        let _ = fs::remove_file(&config_path);
+    }
+}
