@@ -18,15 +18,18 @@ const DBUS_PROPS_IFACE: &str = "org.freedesktop.DBus.Properties";
 /// USB vendor/product prefix reported by `ratbagd` for Logitech G403 HERO.
 pub const G403_MODEL_PREFIX: &str = "usb:046d:c08f";
 
-/// Extracts a DPI value from a `ratbagd` `Resolution` D-Bus variant (`u32` or `(u32, u32)`).
-pub fn parse_resolution_value(val: &OwnedValue) -> Option<u16> {
-    if let Ok(dpi) = u32::try_from(val.clone()) {
-        return u16::try_from(dpi).ok();
+/// Extracts a DPI value from a `ratbagd` `Resolution` D-Bus variant (`u32`, `(u32, u32)`,
+/// or nested `Value` wrapping either).
+pub fn parse_resolution_value(val: &Value<'_>) -> Option<u16> {
+    match val {
+        Value::Value(inner) => parse_resolution_value(inner),
+        Value::U32(dpi) => u16::try_from(*dpi).ok(),
+        Value::Structure(s) => match s.fields().first() {
+            Some(Value::U32(x)) => u16::try_from(*x).ok(),
+            _ => None,
+        },
+        _ => None,
     }
-    if let Ok((x, _y)) = <(u32, u32)>::try_from(val.clone()) {
-        return u16::try_from(x).ok();
-    }
-    None
 }
 
 /// Validates a list of DPI stages for G403 HERO (`100..=25600` DPI).
@@ -93,7 +96,9 @@ impl RatbagG403Backend {
 
         for res_path in &res_paths {
             let res_props = get_all_props(&conn, res_path, RATBAG_RESOLUTION_IFACE).await?;
-            let dpi = res_props.get("Resolution").and_then(parse_resolution_value);
+            let dpi = res_props
+                .get("Resolution")
+                .and_then(|v| parse_resolution_value(v));
             let is_active = res_props
                 .get("IsActive")
                 .and_then(|v| bool::try_from(v.clone()).ok())
@@ -133,7 +138,11 @@ impl RatbagG403Backend {
         let mut active_path = None;
         for res_path in &res_paths {
             let res_props = get_all_props(&conn, res_path, RATBAG_RESOLUTION_IFACE).await?;
-            if res_props.get("Resolution").and_then(parse_resolution_value) == Some(dpi) {
+            if res_props
+                .get("Resolution")
+                .and_then(|v| parse_resolution_value(v))
+                == Some(dpi)
+            {
                 call_method(&conn, res_path, RATBAG_RESOLUTION_IFACE, "SetActive", &()).await?;
                 commit_device(&conn, &device_path).await?;
                 return Ok(());
@@ -332,13 +341,29 @@ async fn set_resolution_prop(
     existing: Option<&OwnedValue>,
     dpi: u16,
 ) -> Result<(), PineappleError> {
-    let val = match existing {
-        Some(v) if <(u32, u32)>::try_from(v.clone()).is_ok() => {
-            Value::from((u32::from(dpi), u32::from(dpi)))
+    let is_pair = existing.is_some_and(|v| {
+        let mut cur: &Value<'_> = v;
+        while let Value::Value(inner) = cur {
+            cur = inner;
         }
-        _ => Value::from(u32::from(dpi)),
+        matches!(cur, Value::Structure(_))
+    });
+    let inner = if is_pair {
+        Value::from((u32::from(dpi), u32::from(dpi)))
+    } else {
+        Value::from(u32::from(dpi))
     };
-    set_prop(conn, res_path, RATBAG_RESOLUTION_IFACE, "Resolution", val).await
+    // `org.freedesktop.ratbag1.Resolution.Resolution` has D-Bus signature `v`,
+    // so `Properties.Set` expects a variant wrapping that inner variant.
+    let wrapped = Value::Value(Box::new(inner));
+    set_prop(
+        conn,
+        res_path,
+        RATBAG_RESOLUTION_IFACE,
+        "Resolution",
+        wrapped,
+    )
+    .await
 }
 
 async fn get_all_props(
@@ -408,6 +433,10 @@ mod tests {
     fn parse_resolution_handles_u32_and_pair() {
         let single = OwnedValue::from(800u32);
         assert_eq!(parse_resolution_value(&single), Some(800));
+
+        let nested_single =
+            OwnedValue::try_from(Value::Value(Box::new(Value::from(1200u32)))).unwrap();
+        assert_eq!(parse_resolution_value(&nested_single), Some(1200));
 
         let pair = OwnedValue::try_from(Value::from((1600u32, 1600u32))).unwrap();
         assert_eq!(parse_resolution_value(&pair), Some(1600));
