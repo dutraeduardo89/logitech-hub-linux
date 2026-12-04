@@ -114,6 +114,7 @@ async fn run_g733_poll_loop(
             None => continue,
         };
 
+        let leds_enabled = state.read().await.status.g733.rgb.enabled;
         let poll_res = tokio::task::spawn_blocking(move || {
             let res = active_backend.poll_battery();
             let sidetone = if res.is_ok() {
@@ -132,19 +133,28 @@ async fn run_g733_poll_loop(
 
         match poll_res {
             Ok((mut returned_backend, Ok(raw), sidetone, timeout_min)) => {
-                let battery = engine.record_reading(raw, Instant::now());
+                let (is_connected, battery) =
+                    engine.record_reading(raw, Instant::now(), leds_enabled);
                 let reactive_cfg = {
                     let mut guard = state.write().await;
                     let prev_battery = guard.status.g733.battery.clone();
-                    guard.status.g733.connected = true;
+                    guard.status.g733.connected = is_connected;
                     guard.status.g733.battery = battery.clone();
-                    if let Some(st) = sidetone {
-                        guard.status.g733.sidetone = Some(st);
+                    if is_connected {
+                        if let Some(st) = sidetone {
+                            guard.status.g733.sidetone = Some(st);
+                        }
+                        if let Some(tm) = timeout_min {
+                            guard.status.g733.inactive_timeout_min = Some(tm);
+                        }
+                    } else {
+                        guard.status.g733.sidetone = None;
+                        guard.status.g733.inactive_timeout_min = None;
                     }
-                    if let Some(tm) = timeout_min {
-                        guard.status.g733.inactive_timeout_min = Some(tm);
-                    }
-                    if guard.status.g733.rgb.battery_reactive && prev_battery != battery {
+                    if is_connected
+                        && guard.status.g733.rgb.battery_reactive
+                        && prev_battery != battery
+                    {
                         Some(guard.status.g733.rgb.clone())
                     } else {
                         None
@@ -168,14 +178,18 @@ async fn run_g733_poll_loop(
                 } else {
                     backend = Some(returned_backend);
                 }
-                if let Some(alert) = notifier.evaluate(&battery)
+                if is_connected
+                    && let Some(alert) = notifier.evaluate(&battery)
                     && let Err(err) = send_desktop_notification(&alert).await
                 {
                     warn!(error = %err, "failed to send desktop battery notification");
                 }
-                if !was_connected {
+                if is_connected && !was_connected {
                     info!("Logitech G733 connected");
                     was_connected = true;
+                } else if !is_connected && was_connected {
+                    info!("Logitech G733 offline");
+                    was_connected = false;
                 }
             }
             Ok((returned_backend, Err(err), _, _)) => {
@@ -184,6 +198,8 @@ async fn run_g733_poll_loop(
                 let mut guard = state.write().await;
                 guard.status.g733.connected = false;
                 guard.status.g733.battery = battery;
+                guard.status.g733.sidetone = None;
+                guard.status.g733.inactive_timeout_min = None;
                 if was_connected {
                     info!("Logitech G733 disconnected");
                     was_connected = false;

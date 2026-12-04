@@ -10,7 +10,11 @@ use crate::g733::G733RawBattery;
 const SMOOTHING_WINDOW: usize = 5;
 const MIN_VALID_MV: u16 = 2800;
 const MAX_VALID_MV: u16 = 4500;
+const INVALID_DEBOUNCE: Duration = Duration::from_secs(2);
 const MIN_ESTIMATE_SPAN: Duration = Duration::from_secs(300);
+const FULL_WEIGHT_SPAN_SECS: u64 = 1800;
+const RATED_MINS_LEDS_ON: u32 = 1200; // ~20h
+const RATED_MINS_LEDS_OFF: u32 = 1740; // ~29h
 
 /// G733 Li-Po voltage-to-percentage anchor points `(millivolts, percentage)`.
 const LIPO_CURVE: &[(u16, u8)] = &[
@@ -51,12 +55,15 @@ pub fn voltage_to_percentage(mv: u16) -> u8 {
     0
 }
 
-/// Stateful battery telemetry processor handling transient glitches and drain estimation.
+/// Stateful battery telemetry processor handling power transitions, glitches, and drain estimation.
 #[derive(Debug)]
 pub struct BatteryEngine {
     voltages: VecDeque<u16>,
     drain_history: VecDeque<(Instant, u8)>,
     last_valid: BatteryState,
+    last_charging: ChargingState,
+    consecutive_invalid: u8,
+    first_invalid_at: Option<Instant>,
 }
 
 impl Default for BatteryEngine {
@@ -72,17 +79,48 @@ impl BatteryEngine {
             voltages: VecDeque::with_capacity(SMOOTHING_WINDOW),
             drain_history: VecDeque::new(),
             last_valid: BatteryState::default(),
+            last_charging: ChargingState::Unknown,
+            consecutive_invalid: 0,
+            first_invalid_at: None,
         }
     }
 
-    /// Processes a raw battery reading at timestamp `now` and returns the updated state.
+    /// Processes a raw battery reading at `now` and returns `(is_connected, BatteryState)`.
     ///
-    /// Out-of-range readings (including the G733 power-on `0 mV` quirk) are ignored so the
-    /// last valid battery state is preserved until valid telemetry resumes.
-    pub fn record_reading(&mut self, raw: G733RawBattery, now: Instant) -> BatteryState {
+    /// - Flushes the smoothing buffer immediately when power state transitions (`charging` <-> `discharging`).
+    /// - Debounces transient out-of-range/0 mV glitches for up to 2s; consecutive invalid readings
+    ///   mark the headset offline (`is_connected = false`) and clear stale telemetry.
+    /// - Provides an immediate baseline remaining-time estimate blended with live discharge rate.
+    pub fn record_reading(
+        &mut self,
+        raw: G733RawBattery,
+        now: Instant,
+        leds_enabled: bool,
+    ) -> (bool, BatteryState) {
         if !(MIN_VALID_MV..=MAX_VALID_MV).contains(&raw.voltage_mv) {
-            return self.last_valid.clone();
+            self.consecutive_invalid = self.consecutive_invalid.saturating_add(1);
+            let first = *self.first_invalid_at.get_or_insert(now);
+            if self.consecutive_invalid >= 2
+                || now.saturating_duration_since(first) > INVALID_DEBOUNCE
+            {
+                let cleared = self.on_disconnect();
+                return (false, cleared);
+            }
+            return (
+                self.last_valid.percentage.is_some(),
+                self.last_valid.clone(),
+            );
         }
+
+        self.consecutive_invalid = 0;
+        self.first_invalid_at = None;
+
+        // Flush voltage moving average immediately on charger plug/unplug transitions.
+        if self.last_charging != ChargingState::Unknown && raw.charging != self.last_charging {
+            self.voltages.clear();
+            self.drain_history.clear();
+        }
+        self.last_charging = raw.charging;
 
         if self.voltages.len() == SMOOTHING_WINDOW {
             self.voltages.pop_front();
@@ -99,11 +137,10 @@ impl BatteryEngine {
 
         let estimated_minutes = if raw.charging == ChargingState::Discharging {
             self.drain_history.push_back((now, percentage));
-            // Cap history to 240 samples (~1 hour at 15s intervals).
             if self.drain_history.len() > 240 {
                 self.drain_history.pop_front();
             }
-            self.estimate_remaining_minutes(now, percentage)
+            Some(self.estimate_remaining_minutes(now, percentage, leds_enabled))
         } else {
             self.drain_history.clear();
             None
@@ -115,30 +152,52 @@ impl BatteryEngine {
             charging: raw.charging,
             estimated_minutes,
         };
-        self.last_valid.clone()
+        (true, self.last_valid.clone())
     }
 
-    /// Clears discharge history on disconnect while preserving the last known battery state.
+    /// Clears all cached telemetry and smoothing buffers when the headset powers off or disconnects.
     pub fn on_disconnect(&mut self) -> BatteryState {
+        self.voltages.clear();
         self.drain_history.clear();
-        self.last_valid.clone()
+        self.last_valid = BatteryState::default();
+        self.last_charging = ChargingState::Unknown;
+        self.consecutive_invalid = 0;
+        self.first_invalid_at = None;
+        BatteryState::default()
     }
 
-    fn estimate_remaining_minutes(&self, now: Instant, current_pct: u8) -> Option<u32> {
-        let (first_time, first_pct) = *self.drain_history.front()?;
-        let elapsed = now.checked_duration_since(first_time)?;
+    fn estimate_remaining_minutes(&self, now: Instant, current_pct: u8, leds_enabled: bool) -> u32 {
+        let rated = if leds_enabled {
+            RATED_MINS_LEDS_ON
+        } else {
+            RATED_MINS_LEDS_OFF
+        };
+        let baseline = (rated * u32::from(current_pct)) / 100;
+
+        let Some((first_time, first_pct)) = self.drain_history.front().copied() else {
+            return baseline;
+        };
+        let Some(elapsed) = now.checked_duration_since(first_time) else {
+            return baseline;
+        };
         if elapsed < MIN_ESTIMATE_SPAN || first_pct <= current_pct {
-            return None;
+            return baseline;
         }
 
         let dropped = u64::from(first_pct - current_pct);
         let elapsed_mins = elapsed.as_secs() / 60;
         if elapsed_mins == 0 {
-            return None;
+            return baseline;
         }
 
-        let remaining = (u64::from(current_pct) * elapsed_mins) / dropped;
-        Some(remaining as u32)
+        let measured = ((u64::from(current_pct) * elapsed_mins) / dropped) as u32;
+        let span_secs = elapsed
+            .as_secs()
+            .clamp(MIN_ESTIMATE_SPAN.as_secs(), FULL_WEIGHT_SPAN_SECS);
+        let ramp = (span_secs - MIN_ESTIMATE_SPAN.as_secs()) as f64
+            / (FULL_WEIGHT_SPAN_SECS - MIN_ESTIMATE_SPAN.as_secs()) as f64;
+        let weight = 0.25 + 0.75 * ramp;
+        ((f64::from(measured) * weight) + (f64::from(baseline) * (1.0 - weight))).round() as u32
     }
 }
 
@@ -164,82 +223,85 @@ mod tests {
     }
 
     #[test]
-    fn moving_average_smooths_voltage() {
+    fn charger_transition_flushes_smoothing_buffer() {
         let mut engine = BatteryEngine::new();
         let t0 = Instant::now();
 
-        let s1 = engine.record_reading(raw(3900, ChargingState::Discharging), t0);
-        assert_eq!(s1.voltage_mv, Some(3900));
+        let (conn, chg) = engine.record_reading(raw(4150, ChargingState::Charging), t0, true);
+        assert!(conn);
+        assert_eq!(chg.voltage_mv, Some(4150));
+        assert_eq!(chg.estimated_minutes, None);
 
-        let s2 = engine.record_reading(
-            raw(4000, ChargingState::Discharging),
+        // Unplugging must flush 4150 mV immediately so 3920 mV is reported without lag.
+        let (conn2, dis) = engine.record_reading(
+            raw(3920, ChargingState::Discharging),
             t0 + Duration::from_secs(15),
+            true,
         );
-        assert_eq!(s2.voltage_mv, Some(3950));
+        assert!(conn2);
+        assert_eq!(dis.voltage_mv, Some(3920));
+        assert_eq!(dis.percentage, Some(70));
+        assert_eq!(dis.estimated_minutes, Some(840)); // 70% of 1200m
     }
 
     #[test]
-    fn rejects_zero_and_out_of_range_voltages_and_recovers() {
+    fn transient_zero_debounces_then_marks_offline_on_consecutive_invalid() {
         let mut engine = BatteryEngine::new();
         let t0 = Instant::now();
 
-        let valid = engine.record_reading(raw(3920, ChargingState::Discharging), t0);
-        assert_eq!(valid.voltage_mv, Some(3920));
+        let (conn, valid) = engine.record_reading(raw(3920, ChargingState::Discharging), t0, true);
+        assert!(conn);
         assert_eq!(valid.percentage, Some(70));
 
-        // G733 power-on 0 mV quirk must preserve last valid reading.
-        let after_zero = engine.record_reading(
+        // Single 0 mV within 2s preserves last valid reading.
+        let (conn_glitch, after_one) = engine.record_reading(
             raw(0, ChargingState::Discharging),
-            t0 + Duration::from_secs(15),
+            t0 + Duration::from_secs(1),
+            true,
         );
-        assert_eq!(after_zero, valid);
+        assert!(conn_glitch);
+        assert_eq!(after_one, valid);
 
-        let after_high = engine.record_reading(
-            raw(6000, ChargingState::Discharging),
-            t0 + Duration::from_secs(30),
+        // Consecutive 0 mV marks headset offline and clears stale state.
+        let (conn_off, cleared) = engine.record_reading(
+            raw(0, ChargingState::Discharging),
+            t0 + Duration::from_secs(16),
+            true,
         );
-        assert_eq!(after_high, valid);
+        assert!(!conn_off);
+        assert_eq!(cleared, BatteryState::default());
 
-        // Recovers when valid readings resume.
-        let recovered = engine.record_reading(
+        // Recovers cleanly when valid readings return.
+        let (conn_back, back) = engine.record_reading(
             raw(3920, ChargingState::Discharging),
-            t0 + Duration::from_secs(45),
+            t0 + Duration::from_secs(30),
+            true,
         );
-        assert_eq!(recovered.voltage_mv, Some(3920));
+        assert!(conn_back);
+        assert_eq!(back.percentage, Some(70));
     }
 
     #[test]
-    fn drain_estimate_requires_sufficient_span_and_resets_on_charge_or_disconnect() {
+    fn baseline_and_blended_runtime_estimates() {
         let mut engine = BatteryEngine::new();
         let t0 = Instant::now();
 
-        let s1 = engine.record_reading(raw(3990, ChargingState::Discharging), t0);
+        // LEDs off -> 29h (1740m) * 80% = 1392m.
+        let (_, s1) = engine.record_reading(raw(3990, ChargingState::Discharging), t0, false);
         assert_eq!(s1.percentage, Some(80));
-        assert_eq!(s1.estimated_minutes, None);
+        assert_eq!(s1.estimated_minutes, Some(1392));
 
-        // 10 minutes later, dropped from 80% (3990 mV) to 70% (3850..3920 smoothed).
-        // Feed 5 readings of 3920 mV at t0 + 600s so window averages to 3920 mV (70%).
+        // 30 minutes later at 70%: measured = 70 * 30 / 10 = 210m, full weight (1.0) at 30 min.
         let mut last = s1;
         for i in 1..=5 {
-            last = engine.record_reading(
+            let (_, st) = engine.record_reading(
                 raw(3920, ChargingState::Discharging),
-                t0 + Duration::from_secs(600 + i),
+                t0 + Duration::from_secs(1800 + i),
+                false,
             );
+            last = st;
         }
         assert_eq!(last.percentage, Some(70));
-        // 10% drop in 10 min -> 70% remaining => ~70 minutes.
-        assert_eq!(last.estimated_minutes, Some(70));
-
-        // Charging clears drain history.
-        let charging = engine.record_reading(
-            raw(3950, ChargingState::Charging),
-            t0 + Duration::from_secs(620),
-        );
-        assert_eq!(charging.estimated_minutes, None);
-
-        // Disconnect clears drain history while preserving last valid state.
-        let disconnected = engine.on_disconnect();
-        assert_eq!(disconnected.voltage_mv, charging.voltage_mv);
-        assert_eq!(disconnected.estimated_minutes, None);
+        assert_eq!(last.estimated_minutes, Some(210));
     }
 }
