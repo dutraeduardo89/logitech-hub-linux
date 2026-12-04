@@ -18,10 +18,8 @@ Logitech Hub Linux is architected to **auto-detect and support Logitech hardware
 All hardware access is centralized in `logihub-daemon` (~1.5–5 MB RSS), exposing a versioned JSON-over-Unix-Socket IPC API (`$XDG_RUNTIME_DIR/logitech-hub-linux.sock`) to the CLI, tray, and desktop GUI.
 
 Binaries:
-- `logihub-daemon`: Tokio-based hardware service, battery engine, PipeWire audio controller, D-Bus notifications, and IPC server.
-- `logihub` (alias `logitech-hub`): beginner-friendly terminal interface.
-- `logihub-tray`: lightweight StatusNotifierItem system tray (`ksni`).
-- `logihub-gui`: G HUB-inspired desktop app (`iced`).
+- `logihub` (alias `logitech-hub`): unified CLI, background hardware service (`logihub daemon`), and StatusNotifierItem tray (`logihub tray`).
+- `logihub-gui`: authentic G HUB-inspired desktop app (`iced`) with SVG device views and live IPC push updates.
 
 Configuration is persisted in `~/.config/logitech-hub-linux/config.toml`.
 
@@ -55,6 +53,8 @@ logihub audio mic-mute
 logihub led g733 --effect breathing --color "#FFAA00" --speed 6
 logihub dpi 800
 logihub profile load gaming
+logihub profile export gaming gaming.toml
+logihub profile import gaming.toml
 ```
 
 ## Service Management
