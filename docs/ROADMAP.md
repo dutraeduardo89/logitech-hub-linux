@@ -10,7 +10,7 @@
 - [x] `pineapple-cli` IPC client & battery/status commands (`feat/cli`)
 
 ## Phase 2 — G403, OpenRGB, Notifications & Profiles
-- [ ] `ratbagd` D-Bus integration via `zbus` (`feat/g403-ratbag-dbus`)
+- [x] `ratbagd` D-Bus integration via `zbus` (`feat/g403-ratbag-dbus`)
 - [ ] OpenRGB SDK TCP client & battery-reactive effects (`feat/openrgb-leds`)
 - [ ] D-Bus desktop battery notifications (`feat/notifications`)
 - [ ] Persistent profile switching & validation (`feat/profiles`)

@@ -53,6 +53,21 @@ pub enum IpcCommand {
         /// Target DPI value.
         dpi: u16,
     },
+    /// Configure G403 DPI stages.
+    SetG403DpiStages {
+        /// Ordered DPI stages.
+        stages: Vec<u16>,
+    },
+    /// Set G403 USB polling rate in Hz.
+    SetG403PollingRate {
+        /// Target polling rate in Hz.
+        rate_hz: u16,
+    },
+    /// Switch G403 onboard profile by index.
+    SetG403Profile {
+        /// Zero-based onboard profile index.
+        index: u8,
+    },
     /// Apply RGB configuration to a named device (`g733` or `g403`).
     SetRgb {
         /// Target device identifier.

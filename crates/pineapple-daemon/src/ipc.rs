@@ -14,6 +14,7 @@ use tokio::sync::{RwLock, watch};
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
+use crate::g403::RatbagG403Backend;
 use crate::state::DaemonState;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -159,10 +160,64 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
             }
             IpcResponse::ok(IpcPayload::Ack)
         }
-        IpcCommand::SetG403Dpi { .. } | IpcCommand::SetRgb { .. } => {
+        IpcCommand::SetG403Dpi { dpi } => {
+            handle_g403_op(state, async move {
+                RatbagG403Backend::new().set_active_dpi(dpi).await
+            })
+            .await
+        }
+        IpcCommand::SetG403DpiStages { stages } => {
+            handle_g403_op(state, async move {
+                RatbagG403Backend::new().set_dpi_stages(&stages).await
+            })
+            .await
+        }
+        IpcCommand::SetG403PollingRate { rate_hz } => {
+            handle_g403_op(state, async move {
+                RatbagG403Backend::new().set_polling_rate(rate_hz).await
+            })
+            .await
+        }
+        IpcCommand::SetG403Profile { index } => {
+            handle_g403_op(state, async move {
+                RatbagG403Backend::new().set_onboard_profile(index).await
+            })
+            .await
+        }
+        IpcCommand::SetRgb { .. } => {
             IpcResponse::err("not_implemented", "feature scheduled for Phase 2")
         }
     }
+}
+
+async fn handle_g403_op<F>(state: &Arc<RwLock<DaemonState>>, op: F) -> IpcResponse
+where
+    F: std::future::Future<Output = Result<(), PineappleError>>,
+{
+    match op.await {
+        Ok(()) => {
+            if let Ok(mut refreshed) = RatbagG403Backend::new().read_state().await {
+                let mut guard = state.write().await;
+                refreshed.rgb = guard.status.g403.rgb.clone();
+                guard.status.g403 = refreshed;
+            }
+            IpcResponse::ok(IpcPayload::Ack)
+        }
+        Err(err) => error_to_ipc(err),
+    }
+}
+
+fn error_to_ipc(err: PineappleError) -> IpcResponse {
+    let code = match &err {
+        PineappleError::DeviceNotFound(_) => "device_offline",
+        PineappleError::Unsupported(_) => "unsupported",
+        PineappleError::Hardware(_) => "hardware_error",
+        PineappleError::Config(_) => "config_error",
+        PineappleError::Io(_) => "io_error",
+        PineappleError::Serialization(_) => "serialization_error",
+        PineappleError::Ipc(_) => "ipc_error",
+    };
+    IpcResponse::err(code, err.to_string())
 }
 
 #[cfg(test)]

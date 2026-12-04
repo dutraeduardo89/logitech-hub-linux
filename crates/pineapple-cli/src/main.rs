@@ -64,6 +64,15 @@ enum G733Action {
 enum G403Action {
     /// Set active DPI stage.
     Dpi { dpi: u16 },
+    /// Configure DPI stages (e.g. `400 800 1600 3200`).
+    Stages {
+        #[arg(required = true, num_args = 1..=5)]
+        stages: Vec<u16>,
+    },
+    /// Set USB polling rate in Hz (125, 250, 500, 1000).
+    Rate { hz: u16 },
+    /// Switch onboard profile by index.
+    Profile { index: u8 },
 }
 
 #[derive(Debug, Subcommand)]
@@ -117,6 +126,15 @@ fn build_ipc_command(command: Command) -> Result<IpcCommand, String> {
         Command::G403 {
             action: G403Action::Dpi { dpi },
         } => Ok(IpcCommand::SetG403Dpi { dpi }),
+        Command::G403 {
+            action: G403Action::Stages { stages },
+        } => Ok(IpcCommand::SetG403DpiStages { stages }),
+        Command::G403 {
+            action: G403Action::Rate { hz },
+        } => Ok(IpcCommand::SetG403PollingRate { rate_hz: hz }),
+        Command::G403 {
+            action: G403Action::Profile { index },
+        } => Ok(IpcCommand::SetG403Profile { index }),
         Command::Profile {
             action: ProfileAction::List,
         } => Ok(IpcCommand::ListProfiles),
@@ -184,6 +202,21 @@ fn print_payload(payload: &IpcPayload) {
             );
             if let Some(dpi) = status.g403.active_dpi {
                 println!("G403 DPI: {dpi}");
+            }
+            if !status.g403.dpi_stages.is_empty() {
+                let stages: Vec<String> = status
+                    .g403
+                    .dpi_stages
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                println!("G403 DPI stages: {}", stages.join(", "));
+            }
+            if let Some(rate) = status.g403.polling_rate_hz {
+                println!("G403 Polling rate: {rate} Hz");
+            }
+            if let Some(profile) = status.g403.active_profile {
+                println!("G403 Onboard profile: {profile}");
             }
         }
     }
