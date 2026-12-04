@@ -13,10 +13,10 @@ Pineapple Hub uses a Cargo workspace with a centralized background daemon (`pine
 
 Crates:
 - `pineapple-core`: shared domain models, TOML config (`~/.config/pineapple-hub/config.toml`), errors, and IPC protocol.
-- `pineapple-daemon`: Tokio-based hardware service, battery engine, notifications, and IPC server.
+- `pineapple-daemon`: Tokio-based hardware service, battery engine, `ratbagd` D-Bus, OpenRGB client, notifications, and IPC server.
 - `pineapple-cli`: terminal interface (`clap`).
-- `pineapple-tray`: lightweight system tray (`ksni`, planned).
-- `pineapple-gui`: desktop dashboard (`iced`, planned).
+- `pineapple-tray`: lightweight StatusNotifierItem system tray (`ksni`).
+- `pineapple-gui`: accessible desktop dashboard (`iced`).
 
 ## Dependencies
 
@@ -27,21 +27,29 @@ sudo apt install libhidapi-dev libudev-dev ratbagd openrgb
 
 Optional fallback for G733 audio/battery: `headsetcontrol`.
 
-## Build & Test
+## Build & Install
 
+Build and test from source:
 ```bash
 cargo check --workspace
 cargo test --workspace
 cargo build --release --workspace
 ```
 
-## CLI Usage (Planned / In Progress)
+Or run the install script to build release binaries into `~/.local/bin/` and install the user systemd unit:
+```bash
+./scripts/install.sh
+```
+
+## CLI Usage
 
 ```bash
 pineapple status
 pineapple g733 battery
 pineapple g733 led --effect breathing --color "#FFAA00" --speed 6
 pineapple g403 dpi 800
+pineapple g403 stages 400 800 1600 3200
+pineapple g403 rate 1000
 pineapple profile load gaming
 ```
 
