@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use pineapple_core::error::PineappleError;
-use pineapple_core::models::{G403State, RgbConfig, RgbEffect};
+use pineapple_core::models::{ButtonMapping, G403State, RgbConfig, RgbEffect};
 use zbus::Connection;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
@@ -16,7 +16,11 @@ const RATBAG_DEVICE_IFACE: &str = "org.freedesktop.ratbag1.Device";
 const RATBAG_PROFILE_IFACE: &str = "org.freedesktop.ratbag1.Profile";
 const RATBAG_RESOLUTION_IFACE: &str = "org.freedesktop.ratbag1.Resolution";
 const RATBAG_LED_IFACE: &str = "org.freedesktop.ratbag1.Led";
+const RATBAG_BUTTON_IFACE: &str = "org.freedesktop.ratbag1.Button";
 const DBUS_PROPS_IFACE: &str = "org.freedesktop.DBus.Properties";
+
+const SPECIAL_RESOLUTION_CYCLE_UP: u32 = (1 << 30) | 7;
+const SPECIAL_RESOLUTION_CYCLE_DOWN: u32 = (1 << 30) | 8;
 
 /// USB vendor/product prefix reported by `ratbagd` for Logitech G403 HERO.
 pub const G403_MODEL_PREFIX: &str = "usb:046d:c08f";
@@ -114,6 +118,23 @@ impl RatbagG403Backend {
             }
         }
 
+        let btn_paths = get_object_paths(&profile_props, "Buttons");
+        let mut buttons = Vec::with_capacity(btn_paths.len());
+        for btn_path in &btn_paths {
+            if let Ok(btn_props) = get_all_props(&conn, btn_path, RATBAG_BUTTON_IFACE).await {
+                let index = btn_props
+                    .get("Index")
+                    .and_then(|v| u32::try_from(v.clone()).ok())
+                    .and_then(|i| u8::try_from(i).ok())
+                    .unwrap_or(buttons.len() as u8);
+                let action = btn_props
+                    .get("Mapping")
+                    .map(|v| decode_button_mapping(v))
+                    .unwrap_or_else(|| "unknown".to_string());
+                buttons.push(ButtonMapping { index, action });
+            }
+        }
+
         Ok(G403State {
             connected: true,
             dpi_stages,
@@ -121,6 +142,7 @@ impl RatbagG403Backend {
             polling_rate_hz,
             active_profile,
             rgb: Default::default(),
+            buttons,
         })
     }
 
@@ -305,6 +327,84 @@ impl RatbagG403Backend {
         }
 
         commit_device(&conn, &device_path).await
+    }
+
+    /// Remaps a G403 HERO button by zero-based index (`button 1`..`button 5`,
+    /// `dpi_cycle_up`, `dpi_cycle_down`, `disabled`).
+    pub async fn set_button_mapping(&self, index: u8, action: &str) -> Result<(), PineappleError> {
+        let (action_type, code) = encode_button_mapping(action)?;
+        let conn = system_bus().await?;
+        let device_path = find_g403_device(&conn).await?;
+        let profile_path = find_active_profile(&conn, &device_path).await?;
+        let profile_props = get_all_props(&conn, &profile_path, RATBAG_PROFILE_IFACE).await?;
+        let btn_paths = get_object_paths(&profile_props, "Buttons");
+
+        for btn_path in &btn_paths {
+            let props = get_all_props(&conn, btn_path, RATBAG_BUTTON_IFACE).await?;
+            if props
+                .get("Index")
+                .and_then(|v| u32::try_from(v.clone()).ok())
+                == Some(u32::from(index))
+            {
+                let mapping = Value::from((action_type, Value::from(code)));
+                set_prop(&conn, btn_path, RATBAG_BUTTON_IFACE, "Mapping", mapping).await?;
+                return commit_device(&conn, &device_path).await;
+            }
+        }
+
+        Err(PineappleError::Unsupported(format!(
+            "button index {index} not found on G403"
+        )))
+    }
+}
+
+/// Decodes a `ratbagd` `Button.Mapping` `(uv)` D-Bus value into a readable action string.
+pub fn decode_button_mapping(val: &Value<'_>) -> String {
+    let Value::Structure(s) = val else {
+        return "unknown".to_string();
+    };
+    let fields = s.fields();
+    let Some(Value::U32(kind)) = fields.first() else {
+        return "unknown".to_string();
+    };
+    let inner_u32 = fields.get(1).and_then(|v| match v {
+        Value::Value(inner) => match inner.as_ref() {
+            Value::U32(n) => Some(*n),
+            _ => None,
+        },
+        Value::U32(n) => Some(*n),
+        _ => None,
+    });
+
+    match (*kind, inner_u32) {
+        (0, _) => "disabled".to_string(),
+        (1, Some(btn)) => format!("button {btn}"),
+        (2, Some(SPECIAL_RESOLUTION_CYCLE_UP)) => "dpi_cycle_up".to_string(),
+        (2, Some(SPECIAL_RESOLUTION_CYCLE_DOWN)) => "dpi_cycle_down".to_string(),
+        (2, Some(code)) => format!("special:{code}"),
+        (3, _) => "macro".to_string(),
+        _ => "unknown".to_string(),
+    }
+}
+
+/// Encodes an action string into `(action_type, code)` for `ratbagd` `Button.Mapping`.
+pub fn encode_button_mapping(action: &str) -> Result<(u32, u32), PineappleError> {
+    let norm = action.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "disabled" | "none" => Ok((0, 0)),
+        "dpi_cycle_up" | "resolution-cycle-up" => Ok((2, SPECIAL_RESOLUTION_CYCLE_UP)),
+        "dpi_cycle_down" | "resolution-cycle-down" => Ok((2, SPECIAL_RESOLUTION_CYCLE_DOWN)),
+        _ => {
+            if let Some(rest) = norm.strip_prefix("button ")
+                && let Ok(num) = rest.trim().parse::<u32>()
+                && (1..=16).contains(&num)
+            {
+                return Ok((1, num));
+            }
+            Err(PineappleError::Unsupported(format!(
+                "unsupported button action '{action}' (expected: button 1..5, dpi_cycle_up, dpi_cycle_down, disabled)"
+            )))
+        }
     }
 }
 
@@ -575,5 +675,21 @@ mod tests {
         );
         assert_eq!(speed_to_duration_ms(1), 10000);
         assert_eq!(speed_to_duration_ms(10), 1000);
+    }
+
+    #[test]
+    fn button_mapping_encode_and_decode() {
+        assert_eq!(encode_button_mapping("button 1").unwrap(), (1, 1));
+        assert_eq!(
+            encode_button_mapping("dpi_cycle_up").unwrap(),
+            (2, SPECIAL_RESOLUTION_CYCLE_UP)
+        );
+        assert_eq!(encode_button_mapping("disabled").unwrap(), (0, 0));
+        assert!(encode_button_mapping("invalid_action").is_err());
+
+        let v = Value::from((2u32, Value::from(SPECIAL_RESOLUTION_CYCLE_UP)));
+        assert_eq!(decode_button_mapping(&v), "dpi_cycle_up");
+        let b = Value::from((1u32, Value::from(4u32)));
+        assert_eq!(decode_button_mapping(&b), "button 4");
     }
 }
