@@ -19,6 +19,13 @@
 - [x] `pineapple-tray` with `ksni` (`feat/tray`)
 - [x] `pineapple-gui` with `iced` (`feat/desktop-gui`)
 
+## Phase 4 (v0.2.0) — Logitech Hub Linux, Audio Parity & G HUB UI
+- [x] G733 power-transition flush, offline debounce, and baseline runtime estimation (`fix/g733-state-and-battery`)
+- [x] PipeWire audio/mic control (`wpctl`), G403 button remapping, and milestone notifications (`feat/audio-and-full-parity`)
+- [x] Rebrand to Logitech Hub Linux, modular device traits, MIT `LICENSE`, `CONTRIBUTING.md` (`feat/rebrand-and-opensource`)
+- [x] Redesigned `logihub` CLI UX and rich help (`feat/cli-ux-and-help`)
+- [x] G HUB-inspired `iced` GUI, SVG icon, `.desktop` launcher, and v0.2.0 installer (`feat/ghub-inspired-gui-and-desktop-build`)
+
 ## Testing Status
 - `pineapple-core`: 6 unit tests (config load/save/corruption fallback, IPC JSON round-trips).
 - `pineapple-daemon`: 17 unit/integration tests (IPC server, battery smoothing/curve/drain, G403 validation, OpenRGB mock server, notification hysteresis, profile apply).
