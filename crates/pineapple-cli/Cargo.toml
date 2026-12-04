@@ -1,0 +1,9 @@
+[package]
+name = "pineapple-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pineapple-core = { path = "../pineapple-core" }
+clap.workspace = true
