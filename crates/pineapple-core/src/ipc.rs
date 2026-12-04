@@ -1,9 +1,13 @@
-//! Versioned JSON-over-Unix-Socket IPC protocol definitions.
+//! Versioned JSON-over-Unix-Socket IPC protocol definitions and client helper.
 
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::PineappleError;
 use crate::models::{BatteryState, DeviceStatus, RgbConfig};
 
 /// Current IPC wire protocol version.
@@ -137,6 +141,48 @@ pub struct IpcError {
     pub code: String,
     /// Human-readable error message.
     pub message: String,
+}
+
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Sends a single JSON-line `IpcRequest` to `socket_path` and returns the decoded `IpcResponse`.
+pub fn send_ipc_request(
+    socket_path: &Path,
+    request: &IpcRequest,
+) -> Result<IpcResponse, PineappleError> {
+    if !socket_path.exists() {
+        return Err(PineappleError::Ipc(format!(
+            "daemon socket not found at {} (is pineapple-daemon running?)",
+            socket_path.display()
+        )));
+    }
+
+    let mut stream = UnixStream::connect(socket_path).map_err(|err| {
+        PineappleError::Ipc(format!(
+            "failed to connect to daemon at {}: {err}",
+            socket_path.display()
+        ))
+    })?;
+
+    stream.set_read_timeout(Some(CLIENT_TIMEOUT))?;
+    stream.set_write_timeout(Some(CLIENT_TIMEOUT))?;
+
+    let mut payload = serde_json::to_string(request)
+        .map_err(|err| PineappleError::Serialization(err.to_string()))?;
+    payload.push('\n');
+    stream.write_all(payload.as_bytes())?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let read = reader.read_line(&mut line)?;
+    if read == 0 {
+        return Err(PineappleError::Ipc(
+            "daemon closed the connection without responding".to_string(),
+        ));
+    }
+
+    serde_json::from_str::<IpcResponse>(line.trim_end())
+        .map_err(|err| PineappleError::Serialization(format!("invalid daemon response: {err}")))
 }
 
 #[cfg(test)]

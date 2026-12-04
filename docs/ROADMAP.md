@@ -16,7 +16,7 @@
 - [x] Persistent profile switching & validation (`feat/profiles`)
 
 ## Phase 3 — System Tray & Desktop GUI
-- [ ] `pineapple-tray` with `ksni` (`feat/tray`)
+- [x] `pineapple-tray` with `ksni` (`feat/tray`)
 - [ ] `pineapple-gui` with `iced` (`feat/desktop-gui`)
 
 ## Testing Status
