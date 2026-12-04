@@ -179,12 +179,25 @@ enum ProfileAction {
     List,
     /// Load and apply a named profile across all devices.
     Load { name: String },
+    /// Export a named profile to a TOML file.
+    Export {
+        /// Profile name.
+        name: String,
+        /// Output `.toml` file path.
+        file: PathBuf,
+    },
+    /// Import a profile from a TOML file.
+    Import {
+        /// Input `.toml` file path.
+        file: PathBuf,
+    },
 }
 
 enum LocalOrIpc {
     Ipc(IpcCommand),
     ListOutputs,
     ListInputs,
+    ExportTo(PathBuf, IpcCommand),
 }
 
 fn parse_effect(raw: &str) -> Result<RgbEffect, String> {
@@ -289,6 +302,21 @@ fn resolve_command(command: Command) -> Result<LocalOrIpc, String> {
         Command::Profile {
             action: ProfileAction::Load { name },
         } => IpcCommand::LoadProfile { name },
+        Command::Profile {
+            action: ProfileAction::Export { name, file },
+        } => {
+            return Ok(LocalOrIpc::ExportTo(
+                file,
+                IpcCommand::ExportProfile { name },
+            ));
+        }
+        Command::Profile {
+            action: ProfileAction::Import { file },
+        } => {
+            let toml_data = std::fs::read_to_string(&file)
+                .map_err(|err| format!("failed to read {}: {err}", file.display()))?;
+            IpcCommand::ImportProfile { toml_data }
+        }
         Command::Daemon | Command::Tray => {
             unreachable!("handled before IPC resolution")
         }
@@ -330,6 +358,7 @@ fn print_payload(payload: &IpcPayload) {
                 println!("{name}");
             }
         }
+        IpcPayload::ProfileToml(toml_text) => println!("{toml_text}"),
         IpcPayload::Battery(battery) => print_battery(battery),
         IpcPayload::Status(status) => {
             println!("Active profile: {}", status.active_profile);
@@ -425,10 +454,11 @@ fn main() {
         }
     };
 
-    let (ipc_command, list_mode) = match resolved {
-        LocalOrIpc::Ipc(cmd) => (cmd, None),
-        LocalOrIpc::ListOutputs => (IpcCommand::GetStatus, Some(true)),
-        LocalOrIpc::ListInputs => (IpcCommand::GetStatus, Some(false)),
+    let (ipc_command, list_mode, export_path) = match resolved {
+        LocalOrIpc::Ipc(cmd) => (cmd, None, None),
+        LocalOrIpc::ListOutputs => (IpcCommand::GetStatus, Some(true), None),
+        LocalOrIpc::ListInputs => (IpcCommand::GetStatus, Some(false), None),
+        LocalOrIpc::ExportTo(path, cmd) => (cmd, None, Some(path)),
     };
 
     let response = match client::send_request(&socket_path, &IpcRequest::new(ipc_command)) {
@@ -454,21 +484,28 @@ fn main() {
         return;
     }
 
-    match (response.result, list_mode) {
-        (Ok(IpcPayload::Status(status)), Some(true)) => {
+    match (response.result, list_mode, export_path) {
+        (Ok(IpcPayload::ProfileToml(toml_text)), _, Some(path)) => {
+            if let Err(err) = std::fs::write(&path, toml_text) {
+                eprintln!("error: failed to write {}: {err}", path.display());
+                process::exit(1);
+            }
+            println!("exported profile to {}", path.display());
+        }
+        (Ok(IpcPayload::Status(status)), Some(true), _) => {
             for node in status.audio.outputs {
                 let mark = if node.is_default { "*" } else { " " };
                 println!("{mark} {:>3}  {}", node.id, node.name);
             }
         }
-        (Ok(IpcPayload::Status(status)), Some(false)) => {
+        (Ok(IpcPayload::Status(status)), Some(false), _) => {
             for node in status.audio.inputs {
                 let mark = if node.is_default { "*" } else { " " };
                 println!("{mark} {:>3}  {}", node.id, node.name);
             }
         }
-        (Ok(payload), _) => print_payload(&payload),
-        (Err(err), _) => {
+        (Ok(payload), _, _) => print_payload(&payload),
+        (Err(err), _, _) => {
             eprintln!("error [{}]: {}", err.code, err.message);
             process::exit(1);
         }

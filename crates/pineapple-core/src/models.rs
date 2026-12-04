@@ -233,6 +233,9 @@ pub struct Profile {
     pub headset: HeadsetSettings,
     /// Mouse configuration for this profile.
     pub mouse: MouseSettings,
+    /// Optional EasyEffects EQ preset to load when this profile activates.
+    #[serde(default)]
+    pub easyeffects_preset: Option<String>,
 }
 
 /// Hardware category for an auto-detected Logitech peripheral.
@@ -302,6 +305,9 @@ pub struct DeviceStatus {
     /// Auto-detected connected Logitech peripherals.
     #[serde(default)]
     pub devices: Vec<DetectedDevice>,
+    /// Process name that triggered an automatic profile switch, if any.
+    #[serde(default)]
+    pub active_auto_app: Option<String>,
     /// Currently active profile name.
     pub active_profile: String,
 }

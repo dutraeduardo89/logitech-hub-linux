@@ -140,6 +140,16 @@ pub enum IpcCommand {
     },
     /// Subscribe to real-time `DeviceStatus` push events over the Unix socket.
     Subscribe,
+    /// Export a named profile as TOML.
+    ExportProfile {
+        /// Profile name to export.
+        name: String,
+    },
+    /// Import and save a TOML profile definition.
+    ImportProfile {
+        /// TOML-serialized `Profile` text.
+        toml_data: String,
+    },
 }
 
 /// Top-level IPC response envelope returned by `pineapple-daemon`.
@@ -184,6 +194,8 @@ pub enum IpcPayload {
     Battery(BatteryState),
     /// Available profile names.
     Profiles(Vec<String>),
+    /// Exported TOML profile payload.
+    ProfileToml(String),
     /// Generic command acknowledgement.
     Ack,
 }

@@ -251,6 +251,37 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
             state.read().await.publish_status();
             IpcResponse::ok(IpcPayload::Ack)
         }
+        IpcCommand::ExportProfile { name } => {
+            let guard = state.read().await;
+            let Some(profile) = guard.config.profiles.get(&name) else {
+                return IpcResponse::err(
+                    "profile_not_found",
+                    format!("profile '{name}' does not exist"),
+                );
+            };
+            match toml::to_string_pretty(profile) {
+                Ok(text) => IpcResponse::ok(IpcPayload::ProfileToml(text)),
+                Err(err) => IpcResponse::err("serialization_error", err.to_string()),
+            }
+        }
+        IpcCommand::ImportProfile { toml_data } => {
+            let profile: pineapple_core::models::Profile = match toml::from_str(&toml_data) {
+                Ok(p) => p,
+                Err(err) => {
+                    return IpcResponse::err(
+                        "invalid_profile",
+                        format!("invalid profile TOML: {err}"),
+                    );
+                }
+            };
+            let mut guard = state.write().await;
+            guard.config.profiles.insert(profile.name.clone(), profile);
+            if let Err(err) = guard.config.save_to_path(&guard.config_path) {
+                warn!(error = %err, "failed to persist imported profile");
+            }
+            guard.publish_status();
+            IpcResponse::ok(IpcPayload::Ack)
+        }
         IpcCommand::Subscribe => {
             // Handled in `handle_connection`.
             IpcResponse::ok(IpcPayload::Ack)

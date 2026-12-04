@@ -1,7 +1,9 @@
 //! Background hardware service for Pineapple Hub.
 
+mod app_watcher;
 mod audio;
 mod battery;
+mod calibration;
 mod devices;
 mod g403;
 mod g733;
@@ -26,8 +28,10 @@ use tokio::sync::{RwLock, mpsc, watch};
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
+use crate::app_watcher::{AppAutoSwitcher, AutoSwitchAction, list_running_comms};
 use crate::audio::WpctlAudioBackend;
 use crate::battery::{BatteryEngine, DeviceLifecycle};
+use crate::calibration::{BatteryCalibrationStore, default_calibration_path};
 use crate::g403::RatbagG403Backend;
 use crate::g733::{G733Backend, HidapiG733Backend};
 use crate::hotplug::{HotplugEvent, run_ratbag_monitor, spawn_udev_monitor};
@@ -106,8 +110,9 @@ pub async fn run_daemon() {
     let audio_task = tokio::spawn(run_audio_poll_loop(
         Arc::clone(&state),
         poll_interval,
-        shutdown_rx,
+        shutdown_rx.clone(),
     ));
+    let app_task = tokio::spawn(run_app_watcher_loop(Arc::clone(&state), shutdown_rx));
 
     wait_for_shutdown_signal().await;
     info!("shutdown signal received");
@@ -130,6 +135,9 @@ pub async fn run_daemon() {
     if let Err(err) = audio_task.await {
         error!(error = %err, "Audio polling task panicked");
     }
+    if let Err(err) = app_task.await {
+        error!(error = %err, "App watcher task panicked");
+    }
     info!("logihub-daemon stopped cleanly");
 }
 
@@ -141,6 +149,8 @@ async fn run_g733_poll_loop(
 ) {
     let mut backend = Some(HidapiG733Backend::new());
     let mut engine = BatteryEngine::new();
+    let cal_path = default_calibration_path();
+    let mut cal_store = BatteryCalibrationStore::load_from_path(&cal_path);
     let mut lifecycle = DeviceLifecycle::default();
     let mut notifier = NotificationTracker::new();
     let mut ticker = tokio::time::interval(poll_interval);
@@ -186,7 +196,22 @@ async fn run_g733_poll_loop(
         match poll_res {
             Ok((mut returned_backend, Ok(raw), sidetone, timeout_min)) => {
                 let now = Instant::now();
-                let (is_connected, battery) = engine.record_reading(raw, now, leds_enabled);
+                let cal_key = if leds_enabled {
+                    "g733_leds_on"
+                } else {
+                    "g733_leds_off"
+                };
+                let calibrated_total = cal_store.calibrated_total_minutes(cal_key);
+                let (is_connected, battery) = engine.record_reading_with_calibration(
+                    raw,
+                    now,
+                    leds_enabled,
+                    calibrated_total,
+                );
+                if is_connected && let Some(obs_rate) = engine.observed_minutes_per_percent(now) {
+                    cal_store.record_sample(cal_key, obs_rate);
+                    cal_store.save_to_path(&cal_path);
+                }
                 let should_sync = if is_connected {
                     lifecycle.on_activity(now)
                 } else {
@@ -392,6 +417,66 @@ async fn run_audio_poll_loop(
             }
             Err(err) => {
                 error!(error = %err, "audio polling task panicked");
+            }
+        }
+    }
+}
+
+async fn run_app_watcher_loop(
+    state: Arc<RwLock<DaemonState>>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut switcher = AppAutoSwitcher::new();
+    let mut ticker = tokio::time::interval(Duration::from_secs(3));
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {}
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+                continue;
+            }
+        }
+
+        let (rules, current_profile) = {
+            let guard = state.read().await;
+            (
+                guard.config.app_rules.clone(),
+                guard.config.active_profile.clone(),
+            )
+        };
+        if rules.is_empty() {
+            continue;
+        }
+
+        let comms = tokio::task::spawn_blocking(list_running_comms)
+            .await
+            .unwrap_or_default();
+        let action = switcher.evaluate(&rules, &comms, &current_profile);
+
+        let target = match action {
+            AutoSwitchAction::SwitchTo { app, profile } => Some((Some(app), profile)),
+            AutoSwitchAction::RevertTo { profile } => Some((None, profile)),
+            AutoSwitchAction::None => None,
+        };
+
+        if let Some((auto_app, profile_name)) = target {
+            let profile_opt = {
+                let mut guard = state.write().await;
+                if let Some(p) = guard.config.profiles.get(&profile_name).cloned() {
+                    guard.config.active_profile = profile_name.clone();
+                    guard.status.active_profile = profile_name;
+                    guard.status.active_auto_app = auto_app;
+                    Some(p)
+                } else {
+                    None
+                }
+            };
+            if let Some(prof) = profile_opt {
+                info!(profile = %prof.name, "auto-switching profile for active app");
+                let _ = apply_profile(&prof, &state).await;
+                state.read().await.publish_status();
             }
         }
     }

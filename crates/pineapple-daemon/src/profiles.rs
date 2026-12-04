@@ -69,6 +69,33 @@ pub async fn apply_profile(profile: &Profile, state: &Arc<RwLock<DaemonState>>) 
         Err(err) => warnings.push(format!("G733 task error: {err}")),
     }
 
+    // 3. Optional EasyEffects EQ preset.
+    if let Some(ref preset) = profile.easyeffects_preset
+        && !preset.trim().is_empty()
+    {
+        let preset_name = preset.clone();
+        let ee_res = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("easyeffects")
+                .args(["-l", &preset_name])
+                .output()
+        })
+        .await;
+        match ee_res {
+            Ok(Ok(out)) if !out.status.success() => {
+                warnings.push(format!(
+                    "EasyEffects preset '{}' failed: {}",
+                    preset,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            Ok(Err(err)) => {
+                warnings.push(format!("EasyEffects unavailable: {err}"));
+            }
+            Err(err) => warnings.push(format!("EasyEffects task error: {err}")),
+            _ => {}
+        }
+    }
+
     warnings
 }
 
