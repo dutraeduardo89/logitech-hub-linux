@@ -138,6 +138,8 @@ pub enum IpcCommand {
         /// New notification preferences.
         settings: NotificationSettings,
     },
+    /// Subscribe to real-time `DeviceStatus` push events over the Unix socket.
+    Subscribe,
 }
 
 /// Top-level IPC response envelope returned by `pineapple-daemon`.
@@ -235,6 +237,59 @@ pub fn send_ipc_request(
 
     serde_json::from_str::<IpcResponse>(line.trim_end())
         .map_err(|err| PineappleError::Serialization(format!("invalid daemon response: {err}")))
+}
+
+/// Connects to `socket_path`, sends `IpcCommand::Subscribe`, and invokes `on_status` for every
+/// pushed `DeviceStatus` snapshot until `on_status` returns `false` or the stream ends.
+pub fn subscribe_ipc_events(
+    socket_path: &Path,
+    mut on_status: impl FnMut(DeviceStatus) -> bool,
+) -> Result<(), PineappleError> {
+    if !socket_path.exists() {
+        return Err(PineappleError::Ipc(format!(
+            "daemon socket not found at {}",
+            socket_path.display()
+        )));
+    }
+
+    let mut stream = UnixStream::connect(socket_path).map_err(|err| {
+        PineappleError::Ipc(format!(
+            "failed to connect to daemon at {}: {err}",
+            socket_path.display()
+        ))
+    })?;
+
+    stream.set_write_timeout(Some(CLIENT_TIMEOUT))?;
+    let mut req = serde_json::to_string(&IpcRequest::new(IpcCommand::Subscribe))
+        .map_err(|err| PineappleError::Serialization(err.to_string()))?;
+    req.push('\n');
+    stream.write_all(req.as_bytes())?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader.read_line(&mut line)?;
+        if read == 0 {
+            return Ok(());
+        }
+        let resp = serde_json::from_str::<IpcResponse>(line.trim_end())
+            .map_err(|err| PineappleError::Serialization(format!("invalid push event: {err}")))?;
+        match resp.result {
+            Ok(IpcPayload::Status(status)) => {
+                if !on_status(*status) {
+                    return Ok(());
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                return Err(PineappleError::Ipc(format!(
+                    "{}: {}",
+                    err.code, err.message
+                )));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
