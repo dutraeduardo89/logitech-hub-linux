@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use pineapple_core::config::{AppConfig, default_config_path};
 use pineapple_core::error::PineappleError;
 use pineapple_core::ipc::default_socket_path;
-use pineapple_core::models::BatteryState;
+use pineapple_core::models::{BatteryState, RgbConfig, RgbEffect};
 use tokio::sync::{RwLock, mpsc, watch};
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -240,10 +240,17 @@ async fn run_g733_poll_loop(
                             scan_connected_devices(&guard.status.g733, &guard.status.g403);
                         guard.publish_status();
                     }
-                    let reactive = if is_connected
-                        && guard.status.g733.rgb.battery_reactive
-                        && prev.battery != battery
-                    {
+                    let active_profile_rgb = guard
+                        .config
+                        .profiles
+                        .get(&guard.config.active_profile)
+                        .map(|p| &p.headset.rgb);
+                    let reactive = if should_apply_battery_reactive(
+                        is_connected,
+                        active_profile_rgb,
+                        &guard.status.g733.rgb,
+                        prev.battery != battery,
+                    ) {
                         Some(guard.status.g733.rgb.clone())
                     } else {
                         None
@@ -359,13 +366,31 @@ async fn run_g403_poll_loop(
 
         match backend.read_state().await {
             Ok(mut g403_state) => {
-                let mut guard = state.write().await;
-                g403_state.rgb = guard.status.g403.rgb.clone();
-                if guard.status.g403 != g403_state {
-                    guard.status.g403 = g403_state;
-                    guard.status.devices =
-                        scan_connected_devices(&guard.status.g733, &guard.status.g403);
-                    guard.publish_status();
+                let reapply_rgb = {
+                    let mut guard = state.write().await;
+                    let target_rgb = guard
+                        .config
+                        .profiles
+                        .get(&guard.config.active_profile)
+                        .map(|p| p.mouse.rgb.clone())
+                        .unwrap_or_else(|| guard.status.g403.rgb.clone());
+                    g403_state.rgb = target_rgb.clone();
+                    if guard.status.g403 != g403_state {
+                        guard.status.g403 = g403_state;
+                        guard.status.devices =
+                            scan_connected_devices(&guard.status.g733, &guard.status.g403);
+                        guard.publish_status();
+                    }
+                    if !was_connected {
+                        Some(target_rgb)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(rgb_cfg) = reapply_rgb
+                    && let Err(err) = backend.set_leds(&rgb_cfg).await
+                {
+                    debug!(error = %err, "G403 reconnect LED resync skipped");
                 }
                 if !was_connected {
                     info!("Logitech G403 HERO connected via ratbagd");
@@ -509,5 +534,72 @@ async fn wait_for_shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+fn should_apply_battery_reactive(
+    is_connected: bool,
+    active_profile_rgb: Option<&RgbConfig>,
+    status_rgb: &RgbConfig,
+    battery_changed: bool,
+) -> bool {
+    is_connected
+        && battery_changed
+        && status_rgb.effect == RgbEffect::BatteryReactive
+        && active_profile_rgb.is_none_or(|r| r.effect == RgbEffect::BatteryReactive)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn battery_reactive_guard_blocks_manual_effects() {
+        let reactive = RgbConfig {
+            enabled: true,
+            effect: RgbEffect::BatteryReactive,
+            color_hex: "#00FF00".into(),
+            speed: 5,
+            battery_reactive: true,
+        };
+        assert!(should_apply_battery_reactive(
+            true,
+            Some(&reactive),
+            &reactive,
+            true
+        ));
+        assert!(!should_apply_battery_reactive(
+            true,
+            Some(&reactive),
+            &reactive,
+            false
+        ));
+
+        for effect in [
+            RgbEffect::Fixed,
+            RgbEffect::Breathing,
+            RgbEffect::Cycle,
+            RgbEffect::Off,
+        ] {
+            let manual_with_stale_flag = RgbConfig {
+                enabled: effect != RgbEffect::Off,
+                effect,
+                color_hex: "#00B8FC".into(),
+                speed: 5,
+                battery_reactive: true,
+            };
+            assert!(!should_apply_battery_reactive(
+                true,
+                Some(&manual_with_stale_flag),
+                &manual_with_stale_flag,
+                true
+            ));
+            assert!(!should_apply_battery_reactive(
+                true,
+                Some(&manual_with_stale_flag),
+                &reactive,
+                true
+            ));
+        }
     }
 }

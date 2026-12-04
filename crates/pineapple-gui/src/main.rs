@@ -17,7 +17,7 @@ use pineapple_core::ipc::{
 };
 use pineapple_core::models::{
     ChargingState, ConnectionKind, DetectedDevice, DeviceCategory, DeviceStatus,
-    NotificationSettings, RgbConfig,
+    NotificationSettings, RgbConfig, RgbEffect,
 };
 
 use crate::helpers::{
@@ -351,6 +351,8 @@ impl LogitechHubApp {
             }
             Message::G733EffectChanged(opt) => {
                 self.g733_rgb.effect = opt.0;
+                self.g733_rgb.battery_reactive = opt.0 == RgbEffect::BatteryReactive;
+                self.g733_rgb.enabled = opt.0 != RgbEffect::Off;
                 Task::none()
             }
             Message::G733ColorChanged(hex) => {
@@ -403,6 +405,8 @@ impl LogitechHubApp {
             }
             Message::G403EffectChanged(opt) => {
                 self.g403_rgb.effect = opt.0;
+                self.g403_rgb.battery_reactive = opt.0 == RgbEffect::BatteryReactive;
+                self.g403_rgb.enabled = opt.0 != RgbEffect::Off;
                 Task::none()
             }
             Message::G403ColorChanged(hex) => {

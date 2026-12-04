@@ -5,7 +5,7 @@ use pineapple_core::error::PineappleError;
 use pineapple_core::models::{BatteryState, ChargingState, RgbConfig, RgbEffect};
 use tracing::{debug, warn};
 
-use crate::rgb::{battery_reactive_rgb, parse_hex_color};
+use crate::rgb::{battery_reactive_rgb, normalize_rgb_config, parse_hex_color};
 
 /// Logitech USB vendor ID.
 pub const LOGITECH_VID: u16 = 0x046d;
@@ -103,6 +103,8 @@ pub fn build_g733_led_params(
         }
     }
 
+    // Request onboard/persistent storage for firmware versions that support it.
+    params[12] = 0x01;
     params
 }
 
@@ -168,12 +170,13 @@ impl HidapiG733Backend {
         config: &RgbConfig,
         battery: Option<&BatteryState>,
     ) -> Result<(), PineappleError> {
-        let effective = if config.effect == RgbEffect::BatteryReactive || config.battery_reactive {
+        let normalized = normalize_rgb_config(config.clone());
+        let effective = if normalized.effect == RgbEffect::BatteryReactive {
             battery
-                .map(|b| battery_reactive_rgb(b, config))
-                .unwrap_or_else(|| config.clone())
+                .map(|b| battery_reactive_rgb(b, &normalized))
+                .unwrap_or(normalized)
         } else {
-            config.clone()
+            normalized
         };
 
         let effect = if !effective.enabled {
@@ -195,8 +198,11 @@ impl HidapiG733Backend {
         let zones = count_resp[4].clamp(1, 2);
 
         for zone in 0..zones {
-            let params = build_g733_led_params(zone, effect, rgb, effective.speed);
-            self.hidpp_request(idx, RGB_SET_EFFECT_FN, &params)?;
+            let mut params = build_g733_led_params(zone, effect, rgb, effective.speed);
+            if self.hidpp_request(idx, RGB_SET_EFFECT_FN, &params).is_err() {
+                params[12] = 0x00;
+                self.hidpp_request(idx, RGB_SET_EFFECT_FN, &params)?;
+            }
         }
         Ok(())
     }
@@ -366,5 +372,7 @@ mod tests {
         assert_eq!(cycle[0..2], [1, 0x03]);
         assert_eq!(u16::from_be_bytes([cycle[7], cycle[8]]), 1000);
         assert_eq!(cycle[9], 0x64);
+        assert_eq!(cycle[12], 0x01);
+        assert_eq!(fixed[12], 0x01);
     }
 }
