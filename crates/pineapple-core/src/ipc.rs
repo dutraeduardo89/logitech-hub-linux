@@ -52,6 +52,16 @@ pub enum IpcCommand {
     GetStatus,
     /// Query G733 battery telemetry.
     GetG733Battery,
+    /// Set G733 sidetone level (0-100).
+    SetG733Sidetone {
+        /// Sidetone level.
+        level: u8,
+    },
+    /// Set G733 inactivity auto-off timeout in minutes (0 disables).
+    SetG733InactiveTimeout {
+        /// Timeout in minutes.
+        minutes: u8,
+    },
     /// Set G403 active DPI.
     SetG403Dpi {
         /// Target DPI value.
