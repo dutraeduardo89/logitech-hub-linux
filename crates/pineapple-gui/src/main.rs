@@ -653,8 +653,6 @@ impl LogitechHubApp {
                 .spacing(8)
                 .align_x(Alignment::Center),
             )
-            .width(Length::Fill)
-            .height(Length::Fill)
             .center_x(Length::Fill)
             .center_y(Length::Fill)
             .into();
@@ -742,10 +740,8 @@ impl LogitechHubApp {
             .spacing(8)
             .align_y(Alignment::Center),
             container(art)
-                .width(Length::Fill)
-                .height(Length::Fixed(160.0))
                 .center_x(Length::Fill)
-                .center_y(Length::Fill),
+                .center_y(Length::Fixed(160.0)),
             row![
                 Space::with_width(Length::Fill),
                 button(text("Configure").size(13))
@@ -1084,7 +1080,8 @@ impl LogitechHubApp {
 
     fn view_g733_power_panel(&self) -> Element<'_, Message> {
         let g733 = &self.status.g733;
-        let pct = g733.battery.percentage.unwrap_or(0) as f32;
+        let pct_u8 = g733.battery.percentage.unwrap_or(0).min(100);
+        let pct = f32::from(pct_u8);
         let mv = g733
             .battery
             .voltage_mv
@@ -1115,7 +1112,7 @@ impl LogitechHubApp {
             text("Power & Battery").size(18).color(theme::TEXT_PRIMARY),
             horizontal_rule(1),
             row![
-                text(format!("{}%", pct as u8))
+                text(format!("{pct_u8}%"))
                     .size(28)
                     .color(theme::ACCENT_CYAN),
                 Space::with_width(Length::Fill),
@@ -1126,7 +1123,17 @@ impl LogitechHubApp {
                 .align_x(Alignment::End),
             ]
             .align_y(Alignment::Center),
-            progress_bar(0.0..=100.0, pct).height(Length::Fixed(8.0)),
+            progress_bar(0.0..=100.0, pct)
+                .height(Length::Fixed(8.0))
+                .style(move |_t: &Theme| progress_bar::Style {
+                    background: iced::Background::Color(theme::BG_ELEVATED),
+                    bar: iced::Background::Color(theme::ACCENT_CYAN),
+                    border: iced::Border {
+                        color: theme::BORDER_SUBTLE,
+                        width: 0.0,
+                        radius: if pct >= 5.0 { 4.0 } else { 0.0 }.into(),
+                    },
+                }),
             horizontal_rule(1),
             text("Inactive Auto-Off Timeout")
                 .size(13)
@@ -1214,8 +1221,6 @@ impl LogitechHubApp {
             .spacing(20)
             .align_x(Alignment::Center),
         )
-        .width(Length::Fill)
-        .height(Length::Fill)
         .center_x(Length::Fill)
         .center_y(Length::Fill)
         .style(theme::canvas_style)
