@@ -13,7 +13,7 @@
 - [x] `ratbagd` D-Bus integration via `zbus` (`feat/g403-ratbag-dbus`)
 - [x] OpenRGB SDK TCP client & battery-reactive effects (`feat/openrgb-leds`)
 - [x] D-Bus desktop battery notifications (`feat/notifications`)
-- [ ] Persistent profile switching & validation (`feat/profiles`)
+- [x] Persistent profile switching & validation (`feat/profiles`)
 
 ## Phase 3 — System Tray & Desktop GUI
 - [ ] `pineapple-tray` with `ksni` (`feat/tray`)

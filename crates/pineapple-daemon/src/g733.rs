@@ -16,8 +16,11 @@ pub const HIDPP_USAGE_PAGE: u16 = 0xff43;
 
 const HIDPP_LONG_REPORT_ID: u8 = 0x11;
 const HIDPP_RECEIVER_INDEX: u8 = 0xff;
+const G733_SIDETONE_FEATURE_INDEX: u8 = 0x07;
+const G733_SIDETONE_WRITE_FN: u8 = 0x1a;
 const G733_BATTERY_FEATURE_INDEX: u8 = 0x08;
 const G733_BATTERY_READ_FN: u8 = 0x0a;
+const G733_INACTIVE_TIMEOUT_FN: u8 = 0x2a;
 const READ_TIMEOUT_MS: i32 = 1000;
 const MAX_READ_ATTEMPTS: usize = 5;
 
@@ -46,6 +49,40 @@ impl HidapiG733Backend {
     /// Creates a disconnected backend that opens the HID++ interface lazily on first poll.
     pub fn new() -> Self {
         Self { device: None }
+    }
+
+    /// Sets the G733 sidetone level (`0..=100`).
+    pub fn set_sidetone(&mut self, level: u8) -> Result<(), PineappleError> {
+        let mut req = [0u8; 20];
+        req[0] = HIDPP_LONG_REPORT_ID;
+        req[1] = HIDPP_RECEIVER_INDEX;
+        req[2] = G733_SIDETONE_FEATURE_INDEX;
+        req[3] = G733_SIDETONE_WRITE_FN;
+        req[4] = level.min(100);
+        self.write_report(&req)
+    }
+
+    /// Sets the G733 inactivity auto-power-off timeout in minutes (`0` disables).
+    pub fn set_inactive_timeout(&mut self, minutes: u8) -> Result<(), PineappleError> {
+        let mut req = [0u8; 20];
+        req[0] = HIDPP_LONG_REPORT_ID;
+        req[1] = HIDPP_RECEIVER_INDEX;
+        req[2] = G733_BATTERY_FEATURE_INDEX;
+        req[3] = G733_INACTIVE_TIMEOUT_FN;
+        req[4] = minutes;
+        self.write_report(&req)
+    }
+
+    fn write_report(&mut self, req: &[u8; 20]) -> Result<(), PineappleError> {
+        let device = self.ensure_connected()?;
+        if let Err(err) = device.write(req) {
+            warn!(error = %err, "G733 HID++ write failed; resetting HID handle");
+            self.device = None;
+            return Err(PineappleError::Hardware(format!(
+                "HID++ write failed: {err}"
+            )));
+        }
+        Ok(())
     }
 
     fn ensure_connected(&mut self) -> Result<&HidDevice, PineappleError> {

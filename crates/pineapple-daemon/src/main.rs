@@ -6,6 +6,7 @@ mod g733;
 mod ipc;
 mod notifications;
 mod openrgb;
+mod profiles;
 mod state;
 
 use std::sync::Arc;
