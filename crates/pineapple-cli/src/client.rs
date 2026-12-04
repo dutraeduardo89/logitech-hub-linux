@@ -1,56 +1,12 @@
 //! Blocking Unix socket IPC client for `pineapple-cli`.
 
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::Duration;
 
-use pineapple_core::ipc::{IpcRequest, IpcResponse};
-
-const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
+use pineapple_core::ipc::{IpcRequest, IpcResponse, send_ipc_request};
 
 /// Sends a single JSON-line `IpcRequest` to `socket_path` and returns the decoded `IpcResponse`.
 pub fn send_request(socket_path: &Path, request: &IpcRequest) -> Result<IpcResponse, String> {
-    if !socket_path.exists() {
-        return Err(format!(
-            "daemon socket not found at {} (is pineapple-daemon running?)",
-            socket_path.display()
-        ));
-    }
-
-    let mut stream = UnixStream::connect(socket_path).map_err(|err| {
-        format!(
-            "failed to connect to daemon at {}: {err}",
-            socket_path.display()
-        )
-    })?;
-
-    stream
-        .set_read_timeout(Some(CLIENT_TIMEOUT))
-        .map_err(|err| format!("failed to set read timeout: {err}"))?;
-    stream
-        .set_write_timeout(Some(CLIENT_TIMEOUT))
-        .map_err(|err| format!("failed to set write timeout: {err}"))?;
-
-    let mut payload =
-        serde_json::to_string(request).map_err(|err| format!("failed to encode request: {err}"))?;
-    payload.push('\n');
-
-    stream
-        .write_all(payload.as_bytes())
-        .map_err(|err| format!("failed to send request: {err}"))?;
-
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    let read = reader
-        .read_line(&mut line)
-        .map_err(|err| format!("failed to read daemon response: {err}"))?;
-    if read == 0 {
-        return Err("daemon closed the connection without responding".to_string());
-    }
-
-    serde_json::from_str::<IpcResponse>(line.trim_end())
-        .map_err(|err| format!("invalid response from daemon: {err}"))
+    send_ipc_request(socket_path, request).map_err(|err| err.to_string())
 }
 
 #[cfg(test)]
@@ -58,6 +14,7 @@ mod tests {
     use super::*;
     use pineapple_core::ipc::{IpcCommand, IpcPayload};
     use std::fs;
+    use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
     use std::thread;
