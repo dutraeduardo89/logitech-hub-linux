@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 pineapple-core = { path = "../pineapple-core" }
+iced.workspace = true

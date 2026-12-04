@@ -15,6 +15,7 @@ use tokio::time::timeout;
 use tracing::{debug, warn};
 
 use crate::g403::RatbagG403Backend;
+use crate::g733::HidapiG733Backend;
 use crate::openrgb::OpenRgbClient;
 use crate::profiles::apply_profile;
 use crate::state::DaemonState;
@@ -140,6 +141,34 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
         IpcCommand::GetG733Battery => {
             let guard = state.read().await;
             IpcResponse::ok(IpcPayload::Battery(guard.status.g733.battery.clone()))
+        }
+        IpcCommand::SetG733Sidetone { level } => {
+            let clamped = level.min(100);
+            let res =
+                tokio::task::spawn_blocking(move || HidapiG733Backend::new().set_sidetone(clamped))
+                    .await;
+            match res {
+                Ok(Ok(())) => {
+                    state.write().await.status.g733.sidetone = Some(clamped);
+                    IpcResponse::ok(IpcPayload::Ack)
+                }
+                Ok(Err(err)) => error_to_ipc(err),
+                Err(err) => IpcResponse::err("hardware_error", err.to_string()),
+            }
+        }
+        IpcCommand::SetG733InactiveTimeout { minutes } => {
+            let res = tokio::task::spawn_blocking(move || {
+                HidapiG733Backend::new().set_inactive_timeout(minutes)
+            })
+            .await;
+            match res {
+                Ok(Ok(())) => {
+                    state.write().await.status.g733.inactive_timeout_min = Some(minutes);
+                    IpcResponse::ok(IpcPayload::Ack)
+                }
+                Ok(Err(err)) => error_to_ipc(err),
+                Err(err) => IpcResponse::err("hardware_error", err.to_string()),
+            }
         }
         IpcCommand::ListProfiles => {
             let guard = state.read().await;

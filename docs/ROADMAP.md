@@ -17,7 +17,7 @@
 
 ## Phase 3 — System Tray & Desktop GUI
 - [x] `pineapple-tray` with `ksni` (`feat/tray`)
-- [ ] `pineapple-gui` with `iced` (`feat/desktop-gui`)
+- [x] `pineapple-gui` with `iced` (`feat/desktop-gui`)
 
 ## Testing Status
 - `pineapple-core`: unit tests for config load/save/corruption fallback and IPC JSON round-trips.
