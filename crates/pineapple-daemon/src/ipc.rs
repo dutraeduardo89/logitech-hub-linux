@@ -16,6 +16,7 @@ use tracing::{debug, warn};
 
 use crate::g403::RatbagG403Backend;
 use crate::openrgb::OpenRgbClient;
+use crate::profiles::apply_profile;
 use crate::state::DaemonState;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -146,18 +147,25 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
             IpcResponse::ok(IpcPayload::Profiles(names))
         }
         IpcCommand::LoadProfile { name } => {
-            let mut guard = state.write().await;
-            if !guard.config.profiles.contains_key(&name) {
-                return IpcResponse::err(
-                    "profile_not_found",
-                    format!("profile '{name}' does not exist"),
-                );
-            }
-            guard.config.active_profile = name.clone();
-            guard.status.active_profile = name;
-            let save_res = guard.config.save_to_path(&guard.config_path);
-            if let Err(err) = save_res {
-                warn!(error = %err, "failed to persist active profile");
+            let profile = {
+                let mut guard = state.write().await;
+                let Some(profile) = guard.config.profiles.get(&name).cloned() else {
+                    return IpcResponse::err(
+                        "profile_not_found",
+                        format!("profile '{name}' does not exist"),
+                    );
+                };
+                guard.config.active_profile = name.clone();
+                guard.status.active_profile = name;
+                if let Err(err) = guard.config.save_to_path(&guard.config_path) {
+                    warn!(error = %err, "failed to persist active profile");
+                }
+                profile
+            };
+
+            let warnings = apply_profile(&profile, state).await;
+            for w in warnings {
+                warn!(warning = %w, "non-fatal backend warning while applying profile");
             }
             IpcResponse::ok(IpcPayload::Ack)
         }

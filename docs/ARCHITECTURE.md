@@ -21,7 +21,7 @@ All hardware communication is centralized in `pineapple-daemon`. Clients (`pinea
 ```text
 CLI / Tray / GUI  ──(JSON over /run/user/$UID/pineapple-hub.sock)──>  pineapple-daemon
                                                                          ├── hidapi (G733 HID++ 2.0)
-                                                                         ├── zbus   (ratbagd D-Bus)
+                                                                         ├── zbus   (ratbagd + Desktop Notifications)
                                                                          └── TCP    (OpenRGB 127.0.0.1:6742)
 ```
 
