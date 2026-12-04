@@ -2,6 +2,7 @@
 
 mod audio;
 mod battery;
+mod devices;
 mod g403;
 mod g733;
 mod ipc;

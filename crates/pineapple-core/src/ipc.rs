@@ -13,14 +13,14 @@ use crate::models::{BatteryState, DeviceStatus, NotificationSettings, RgbConfig}
 /// Current IPC wire protocol version.
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
 
-/// Returns the default Unix domain socket path (`/run/user/$UID/pineapple-hub.sock`).
+/// Returns the default Unix domain socket path (`/run/user/$UID/logitech-hub-linux.sock`).
 pub fn default_socket_path() -> PathBuf {
     if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR")
         && !runtime_dir.is_empty()
     {
-        return PathBuf::from(runtime_dir).join("pineapple-hub.sock");
+        return PathBuf::from(runtime_dir).join("logitech-hub-linux.sock");
     }
-    PathBuf::from("/tmp/pineapple-hub.sock")
+    PathBuf::from("/tmp/logitech-hub-linux.sock")
 }
 
 /// Top-level IPC request envelope sent from clients to `pineapple-daemon`.
