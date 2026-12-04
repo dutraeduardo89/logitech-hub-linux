@@ -1,16 +1,22 @@
 //! Background hardware service for Pineapple Hub.
 
+mod battery;
+mod g733;
 mod ipc;
 mod state;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use pineapple_core::config::{AppConfig, default_config_path};
+use pineapple_core::error::PineappleError;
 use pineapple_core::ipc::default_socket_path;
 use tokio::sync::{RwLock, watch};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
+use crate::battery::BatteryEngine;
+use crate::g733::{G733Backend, HidapiG733Backend};
 use crate::ipc::run_ipc_server;
 use crate::state::DaemonState;
 
@@ -28,9 +34,11 @@ async fn main() {
         warn!("{msg}");
     }
 
+    let poll_interval = Duration::from_secs(config.poll_interval_secs.max(1));
     let socket_path = default_socket_path();
     info!(
         active_profile = %config.active_profile,
+        poll_interval_secs = poll_interval.as_secs(),
         socket = %socket_path.display(),
         "starting pineapple-daemon"
     );
@@ -38,16 +46,95 @@ async fn main() {
     let state = Arc::new(RwLock::new(DaemonState::new(config, config_path)));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let ipc_task = tokio::spawn(run_ipc_server(socket_path, state, shutdown_rx));
+    let ipc_task = tokio::spawn(run_ipc_server(
+        socket_path,
+        Arc::clone(&state),
+        shutdown_rx.clone(),
+    ));
+    let g733_task = tokio::spawn(run_g733_poll_loop(
+        Arc::clone(&state),
+        poll_interval,
+        shutdown_rx,
+    ));
 
     wait_for_shutdown_signal().await;
     info!("shutdown signal received");
     let _ = shutdown_tx.send(true);
 
     match ipc_task.await {
-        Ok(Ok(())) => info!("pineapple-daemon stopped cleanly"),
+        Ok(Ok(())) => info!("IPC server stopped cleanly"),
         Ok(Err(err)) => error!(error = %err, "IPC server exited with error"),
         Err(err) => error!(error = %err, "IPC task panicked"),
+    }
+
+    if let Err(err) = g733_task.await {
+        error!(error = %err, "G733 polling task panicked");
+    }
+    info!("pineapple-daemon stopped cleanly");
+}
+
+async fn run_g733_poll_loop(
+    state: Arc<RwLock<DaemonState>>,
+    poll_interval: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut backend = Some(HidapiG733Backend::new());
+    let mut engine = BatteryEngine::new();
+    let mut ticker = tokio::time::interval(poll_interval);
+    let mut was_connected = false;
+
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {}
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+                continue;
+            }
+        }
+
+        let mut active_backend = match backend.take() {
+            Some(b) => b,
+            None => continue,
+        };
+
+        let poll_res = tokio::task::spawn_blocking(move || {
+            let res = active_backend.poll_battery();
+            (active_backend, res)
+        })
+        .await;
+
+        match poll_res {
+            Ok((returned_backend, Ok(raw))) => {
+                backend = Some(returned_backend);
+                let battery = engine.record_reading(raw, Instant::now());
+                let mut guard = state.write().await;
+                guard.status.g733.connected = true;
+                guard.status.g733.battery = battery;
+                if !was_connected {
+                    info!("Logitech G733 connected");
+                    was_connected = true;
+                }
+            }
+            Ok((returned_backend, Err(err))) => {
+                backend = Some(returned_backend);
+                let battery = engine.on_disconnect();
+                let mut guard = state.write().await;
+                guard.status.g733.connected = false;
+                guard.status.g733.battery = battery;
+                if was_connected {
+                    info!("Logitech G733 disconnected");
+                    was_connected = false;
+                } else if !matches!(err, PineappleError::DeviceNotFound(_)) {
+                    debug!(error = %err, "G733 poll failed");
+                }
+            }
+            Err(err) => {
+                error!(error = %err, "G733 blocking poll task failed");
+                backend = Some(HidapiG733Backend::new());
+            }
+        }
     }
 }
 

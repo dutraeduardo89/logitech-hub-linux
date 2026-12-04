@@ -5,8 +5,8 @@
 - [x] Cargo workspace structure & crate stubs (`feat/workspace-setup`)
 - [x] `pineapple-core` models, TOML config, error types, IPC protocol
 - [x] udev rules (`assets/70-pineapple-hub.rules`) & systemd user unit (`systemd/pineapple-hub.service`)
-- [ ] `pineapple-daemon` Unix socket IPC server (`feat/ipc-protocol`)
-- [ ] G733 HID++ 2.0 battery engine, smoothing, discharge estimation (`feat/g733-battery-engine`)
+- [x] `pineapple-daemon` Unix socket IPC server (`feat/ipc-protocol`)
+- [x] G733 HID++ 2.0 battery engine, smoothing, discharge estimation (`feat/g733-battery-engine`)
 - [ ] `pineapple-cli` IPC client & battery/status commands (`feat/cli`)
 
 ## Phase 2 — G403, OpenRGB, Notifications & Profiles

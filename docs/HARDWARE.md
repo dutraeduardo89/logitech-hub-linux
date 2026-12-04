@@ -17,7 +17,7 @@
 ## Logitech G733 Quirks
 
 - Immediately after power-on, the headset may report `0 mV` battery voltage transiently.
-- The Smart Battery Engine (Phase 1) will reject invalid readings, preserve the last valid state, and apply a moving-average filter before estimating percentage and remaining time.
+- `BatteryEngine` rejects readings outside `2800..=4500 mV`, preserves the last valid state, applies a 5-sample moving average, maps voltage via a piecewise-linear Li-Po curve (`3500 mV` -> `0%`, `4180 mV` -> `100%`), and requires at least 5 minutes of discharge history before reporting remaining time.
 
 ## udev Rules
 
