@@ -7,7 +7,7 @@ use pineapple_core::models::{ButtonMapping, G403State, RgbConfig, RgbEffect};
 use zbus::Connection;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
-use crate::openrgb::parse_hex_color;
+use crate::rgb::parse_hex_color;
 
 const RATBAG_BUS: &str = "org.freedesktop.ratbag1";
 const RATBAG_MANAGER_PATH: &str = "/org/freedesktop/ratbag1";

@@ -75,6 +75,10 @@ enum Command {
         #[command(subcommand)]
         action: ProfileAction,
     },
+    /// Run the background hardware daemon (`logihub daemon`).
+    Daemon,
+    /// Run the system tray indicator (`logihub tray`).
+    Tray,
 }
 
 #[derive(Debug, Subcommand)]
@@ -285,6 +289,9 @@ fn resolve_command(command: Command) -> Result<LocalOrIpc, String> {
         Command::Profile {
             action: ProfileAction::Load { name },
         } => IpcCommand::LoadProfile { name },
+        Command::Daemon | Command::Tray => {
+            unreachable!("handled before IPC resolution")
+        }
     };
     Ok(LocalOrIpc::Ipc(ipc))
 }
@@ -398,6 +405,17 @@ fn print_payload(payload: &IpcPayload) {
 
 fn main() {
     let cli = Cli::parse();
+    match cli.command {
+        Command::Daemon => {
+            pineapple_daemon::run_daemon();
+            return;
+        }
+        Command::Tray => {
+            pineapple_tray::run_tray();
+            return;
+        }
+        _ => {}
+    }
     let socket_path = cli.socket.unwrap_or_else(default_socket_path);
     let resolved = match resolve_command(cli.command) {
         Ok(cmd) => cmd,

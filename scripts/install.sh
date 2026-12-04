@@ -10,13 +10,12 @@ ICONS_DIR="${HOME}/.local/share/icons/hicolor/scalable/apps"
 cd "${ROOT_DIR}"
 
 echo "Building Logitech Hub Linux release binaries..."
-cargo build --release --workspace
+cargo build --release -p pineapple-cli -p pineapple-gui
 
 mkdir -p "${BIN_DIR}" "${SYSTEMD_USER_DIR}" "${APPS_DIR}" "${ICONS_DIR}"
 
-for bin in logihub-daemon logihub logihub-tray logihub-gui; do
-    install -m 0755 "target/release/${bin}" "${BIN_DIR}/${bin}"
-done
+install -m 0755 "target/release/logihub" "${BIN_DIR}/logihub"
+install -m 0755 "target/release/logihub-gui" "${BIN_DIR}/logihub-gui"
 ln -sf "${BIN_DIR}/logihub" "${BIN_DIR}/logitech-hub"
 
 install -m 0644 "assets/logitech-hub-linux.svg" "${ICONS_DIR}/logitech-hub-linux.svg"
@@ -33,10 +32,8 @@ fi
 cat <<EOF
 
 Installed binaries to ${BIN_DIR}:
-  - logihub-daemon
-  - logihub (symlinked as logitech-hub)
-  - logihub-tray
-  - logihub-gui
+  - logihub (unified CLI + daemon + tray, symlinked as logitech-hub)
+  - logihub-gui (desktop app)
 
 Installed desktop launcher & icon:
   - ${APPS_DIR}/logitech-hub-linux.desktop
@@ -54,6 +51,6 @@ Next steps:
    systemctl --user enable --now logitech-hub-linux.service
 
 3. Launch the tray or desktop app:
-   logihub-tray &
+   logihub tray &
    logihub-gui
 EOF
