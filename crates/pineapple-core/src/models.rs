@@ -235,6 +235,57 @@ pub struct Profile {
     pub mouse: MouseSettings,
 }
 
+/// Hardware category for an auto-detected Logitech peripheral.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceCategory {
+    /// Wireless or USB gaming headset.
+    Headset,
+    /// Gaming mouse.
+    Mouse,
+    /// Gaming keyboard.
+    Keyboard,
+    /// Webcam or streaming camera.
+    Webcam,
+    /// Uncategorized Logitech peripheral.
+    #[default]
+    Other,
+}
+
+/// Physical or wireless transport type shown in the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionKind {
+    /// Logitech LIGHTSPEED wireless receiver.
+    Lightspeed,
+    /// Wired USB connection.
+    #[default]
+    Usb,
+}
+
+/// Auto-detected Logitech device entry surfaced in `DeviceStatus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedDevice {
+    /// Stable device key (e.g. `"g733"`, `"g403"`, or `"usb-046d-c08b"`).
+    pub id: String,
+    /// Human-readable product name.
+    pub name: String,
+    /// USB Vendor ID hex (`046d`).
+    pub vid: String,
+    /// USB Product ID hex.
+    pub pid: String,
+    /// Device category.
+    pub category: DeviceCategory,
+    /// Connection badge (`LIGHTSPEED` or `USB`).
+    pub connection: ConnectionKind,
+    /// Asset key used by the GUI to select a product image.
+    pub image_key: String,
+    /// Whether the device is actively online (false for sleeping wireless headsets).
+    pub online: bool,
+    /// Supported capability tags (`battery`, `rgb`, `dpi`, `buttons`, `sidetone`, `timeout`, `audio`).
+    pub capabilities: Vec<String>,
+}
+
 /// Aggregate hardware and profile status returned by the daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct DeviceStatus {
@@ -248,6 +299,9 @@ pub struct DeviceStatus {
     /// Active notification preferences.
     #[serde(default)]
     pub notifications: NotificationSettings,
+    /// Auto-detected connected Logitech peripherals.
+    #[serde(default)]
+    pub devices: Vec<DetectedDevice>,
     /// Currently active profile name.
     pub active_profile: String,
 }

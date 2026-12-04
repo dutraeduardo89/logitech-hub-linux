@@ -1,0 +1,103 @@
+# Declarative Logitech device registry for Logitech Hub Linux.
+# Official live hardware verification: G733 LIGHTSPEED (046d:0ab5) and G403 HERO (046d:c08f).
+# Community contributions for additional 046d:* models are welcome!
+
+[[device]]
+vid = "046d"
+pid = "0ab5"
+id = "g733"
+name = "Logitech G733 LIGHTSPEED"
+category = "headset"
+connection = "lightspeed"
+image_key = "g733"
+capabilities = ["battery", "rgb", "sidetone", "timeout", "audio"]
+
+[[device]]
+vid = "046d"
+pid = "c08f"
+id = "g403"
+name = "Logitech G403 HERO"
+category = "mouse"
+connection = "usb"
+image_key = "g403"
+capabilities = ["dpi", "buttons", "rgb"]
+
+[[device]]
+vid = "046d"
+pid = "c08b"
+id = "g502-hero"
+name = "Logitech G502 HERO"
+category = "mouse"
+connection = "usb"
+image_key = "generic-mouse"
+capabilities = ["dpi", "buttons", "rgb"]
+
+[[device]]
+vid = "046d"
+pid = "c539"
+id = "g502-lightspeed"
+name = "Logitech G502 LIGHTSPEED"
+category = "mouse"
+connection = "lightspeed"
+image_key = "generic-mouse"
+capabilities = ["battery", "dpi", "buttons", "rgb"]
+
+[[device]]
+vid = "046d"
+pid = "c53f"
+id = "g305"
+name = "Logitech G305 LIGHTSPEED"
+category = "mouse"
+connection = "lightspeed"
+image_key = "generic-mouse"
+capabilities = ["battery", "dpi", "buttons"]
+
+[[device]]
+vid = "046d"
+pid = "c547"
+id = "gpro-superlight"
+name = "Logitech G PRO X SUPERLIGHT"
+category = "mouse"
+connection = "lightspeed"
+image_key = "generic-mouse"
+capabilities = ["battery", "dpi", "buttons"]
+
+[[device]]
+vid = "046d"
+pid = "0aba"
+id = "gpro-x-headset"
+name = "Logitech G PRO X Wireless"
+category = "headset"
+connection = "lightspeed"
+image_key = "generic-headset"
+capabilities = ["battery", "sidetone", "timeout", "audio"]
+
+[[device]]
+vid = "046d"
+pid = "0ac4"
+id = "g535"
+name = "Logitech G535 LIGHTSPEED"
+category = "headset"
+connection = "lightspeed"
+image_key = "generic-headset"
+capabilities = ["battery", "sidetone", "timeout", "audio"]
+
+[[device]]
+vid = "046d"
+pid = "c541"
+id = "g915"
+name = "Logitech G915 LIGHTSPEED"
+category = "keyboard"
+connection = "lightspeed"
+image_key = "generic-keyboard"
+capabilities = ["battery", "rgb"]
+
+[[device]]
+vid = "046d"
+pid = "c092"
+id = "g203"
+name = "Logitech G203 LIGHTSYNC"
+category = "mouse"
+connection = "usb"
+image_key = "generic-mouse"
+capabilities = ["dpi", "buttons", "rgb"]
