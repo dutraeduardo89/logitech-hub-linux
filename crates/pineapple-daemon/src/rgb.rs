@@ -3,6 +3,13 @@
 use pineapple_core::error::PineappleError;
 use pineapple_core::models::{BatteryState, ChargingState, RgbConfig, RgbEffect};
 
+/// Normalizes `enabled` and `battery_reactive` flags to match `cfg.effect`.
+pub fn normalize_rgb_config(mut cfg: RgbConfig) -> RgbConfig {
+    cfg.battery_reactive = cfg.effect == RgbEffect::BatteryReactive;
+    cfg.enabled = cfg.effect != RgbEffect::Off;
+    cfg
+}
+
 /// Parses `#RRGGBB` or `RRGGBB` into `(r, g, b)` bytes.
 pub fn parse_hex_color(hex: &str) -> Result<(u8, u8, u8), PineappleError> {
     let trimmed = hex.trim().strip_prefix('#').unwrap_or(hex.trim());

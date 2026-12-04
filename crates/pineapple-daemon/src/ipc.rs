@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use pineapple_core::error::PineappleError;
 use pineapple_core::ipc::{IPC_PROTOCOL_VERSION, IpcCommand, IpcPayload, IpcRequest, IpcResponse};
+use pineapple_core::models::RgbConfig;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{RwLock, watch};
@@ -18,6 +19,7 @@ use crate::audio::WpctlAudioBackend;
 use crate::g403::RatbagG403Backend;
 use crate::g733::HidapiG733Backend;
 use crate::profiles::apply_profile;
+use crate::rgb::normalize_rgb_config;
 use crate::state::DaemonState;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -365,31 +367,29 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
         }
         IpcCommand::SetRgb { device, config } => {
             let key = device.to_ascii_lowercase();
+            let normalized = normalize_rgb_config(config);
             match key.as_str() {
                 "g733" => {
                     let battery = state.read().await.status.g733.battery.clone();
-                    let cfg_clone = config.clone();
+                    let cfg_clone = normalized.clone();
                     let res = tokio::task::spawn_blocking(move || {
                         HidapiG733Backend::new().set_rgb(&cfg_clone, Some(&battery))
                     })
                     .await;
                     match res {
                         Ok(Ok(())) => {
-                            let guard = state.write().await;
-                            let mut guard = guard;
-                            guard.status.g733.rgb = config;
-                            guard.publish_status();
+                            let mut guard = state.write().await;
+                            persist_rgb_in_state(&mut guard, "g733", normalized);
                             IpcResponse::ok(IpcPayload::Ack)
                         }
                         Ok(Err(err)) => error_to_ipc(err),
                         Err(err) => IpcResponse::err("hardware_error", err.to_string()),
                     }
                 }
-                "g403" => match RatbagG403Backend::new().set_leds(&config).await {
+                "g403" => match RatbagG403Backend::new().set_leds(&normalized).await {
                     Ok(()) => {
                         let mut guard = state.write().await;
-                        guard.status.g403.rgb = config;
-                        guard.publish_status();
+                        persist_rgb_in_state(&mut guard, "g403", normalized);
                         IpcResponse::ok(IpcPayload::Ack)
                     }
                     Err(err) => error_to_ipc(err),
@@ -401,6 +401,29 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
             }
         }
     }
+}
+
+pub(crate) fn persist_rgb_in_state(guard: &mut DaemonState, device: &str, config: RgbConfig) {
+    let normalized = normalize_rgb_config(config);
+    match device {
+        "g733" => {
+            guard.status.g733.rgb = normalized.clone();
+            if let Some(profile) = guard.config.profiles.get_mut(&guard.config.active_profile) {
+                profile.headset.rgb = normalized;
+            }
+        }
+        "g403" => {
+            guard.status.g403.rgb = normalized.clone();
+            if let Some(profile) = guard.config.profiles.get_mut(&guard.config.active_profile) {
+                profile.mouse.rgb = normalized;
+            }
+        }
+        _ => return,
+    }
+    if let Err(err) = guard.config.save_to_path(&guard.config_path) {
+        warn!(error = %err, "failed to persist RGB config");
+    }
+    guard.publish_status();
 }
 
 async fn handle_audio_op<F>(state: &Arc<RwLock<DaemonState>>, op: F) -> IpcResponse
@@ -638,5 +661,68 @@ mod tests {
             .expect("server clean exit");
         assert!(!socket_path.exists());
         let _ = fs::remove_file(&config_path);
+    }
+
+    #[test]
+    fn set_rgb_persists_to_state_and_config_and_clears_battery_reactive() {
+        use pineapple_core::models::RgbEffect;
+        let dir =
+            std::env::temp_dir().join(format!("pineapple-rgb-persist-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let config_path = dir.join("config.toml");
+
+        let mut config = AppConfig::default();
+        if let Some(p) = config.profiles.get_mut(&config.active_profile) {
+            p.headset.rgb = RgbConfig {
+                enabled: true,
+                effect: RgbEffect::BatteryReactive,
+                color_hex: "#00FF00".into(),
+                speed: 5,
+                battery_reactive: true,
+            };
+        }
+        let mut state = DaemonState::new(config, config_path.clone());
+
+        // Passing stale `battery_reactive: true` with `Fixed` must normalize and persist.
+        persist_rgb_in_state(
+            &mut state,
+            "g733",
+            RgbConfig {
+                enabled: false,
+                effect: RgbEffect::Fixed,
+                color_hex: "#FF00AA".into(),
+                speed: 7,
+                battery_reactive: true,
+            },
+        );
+        persist_rgb_in_state(
+            &mut state,
+            "g403",
+            RgbConfig {
+                enabled: true,
+                effect: RgbEffect::Breathing,
+                color_hex: "#00B8FC".into(),
+                speed: 4,
+                battery_reactive: true,
+            },
+        );
+
+        assert_eq!(state.status.g733.rgb.effect, RgbEffect::Fixed);
+        assert!(state.status.g733.rgb.enabled);
+        assert!(!state.status.g733.rgb.battery_reactive);
+        assert_eq!(state.status.g733.rgb.color_hex, "#FF00AA");
+
+        assert_eq!(state.status.g403.rgb.effect, RgbEffect::Breathing);
+        assert!(!state.status.g403.rgb.battery_reactive);
+
+        let reloaded = AppConfig::load_from_path(&config_path).0;
+        let prof = reloaded.profiles.get(&reloaded.active_profile).unwrap();
+        assert_eq!(prof.headset.rgb.effect, RgbEffect::Fixed);
+        assert_eq!(prof.headset.rgb.color_hex, "#FF00AA");
+        assert!(!prof.headset.rgb.battery_reactive);
+        assert_eq!(prof.mouse.rgb.effect, RgbEffect::Breathing);
+        assert_eq!(prof.mouse.rgb.color_hex, "#00B8FC");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
