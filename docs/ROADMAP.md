@@ -26,9 +26,16 @@
 - [x] Redesigned `logihub` CLI UX and rich help (`feat/cli-ux-and-help`)
 - [x] G HUB-inspired `iced` GUI, SVG icon, `.desktop` launcher, and v0.2.0 installer (`feat/ghub-inspired-gui-and-desktop-build`)
 
+## Phase 5 (v0.3.0) — Event-Driven Sync, Universal Detection, Compact Binary & Authentic G HUB UI
+- [x] Event-driven udev hotplug, HID++ state machine, and real-time IPC push (`fix/event-driven-sync-and-hotplug`)
+- [x] Universal Logitech (`046d:*`) `assets/devices.toml` registry and sysfs scanner (`feat/universal-logitech-registry`)
+- [x] Unified `logihub` binary (`daemon` + `tray` + CLI), `opt-level="z"` LTO release profile, optional `openrgb` feature (`refactor/compact-binary-and-release-opt`)
+- [x] App-based auto-profile switching (`/proc/*/comm`), EasyEffects presets, TOML profile import/export, and persistent battery calibration (`feat/power-user-features`)
+- [x] Authentic G HUB dark UI with embedded SVG device renders, button callouts, and live IPC push subscription (`feat/ghub-authentic-ui-and-assets`)
+
 ## Testing Status
 - `pineapple-core`: 6 unit tests (config load/save/corruption fallback, IPC JSON round-trips).
-- `pineapple-daemon`: 17 unit/integration tests (IPC server, battery smoothing/curve/drain, G403 validation, OpenRGB mock server, notification hysteresis, profile apply).
+- `pineapple-daemon`: 26 unit/integration tests (IPC server, battery smoothing/curve/drain/calibration, G403 validation, app auto-switcher, registry, notification hysteresis, profile apply).
 - `pineapple-cli`: 2 unit tests (IPC client round-trip, missing socket error).
 - `pineapple-tray`: 2 unit tests (tray label, G733/G403 menu lines, icon state).
 - `pineapple-gui`: 2 unit tests (DPI CSV parser, remaining time formatting).
