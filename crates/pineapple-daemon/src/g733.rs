@@ -35,8 +35,8 @@ const BATTERY_GET_VOLTAGE_FN: u8 = 0x0a;
 const TIMEOUT_GET_FN: u8 = 0x1a;
 const TIMEOUT_SET_FN: u8 = 0x2a;
 
-const READ_TIMEOUT_MS: i32 = 1000;
-const MAX_READ_ATTEMPTS: usize = 5;
+const READ_TIMEOUT_MS: i32 = 350;
+const MAX_READ_ATTEMPTS: usize = 2;
 
 /// Raw battery telemetry frame decoded from a G733 HID++ 2.0 response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,41 +126,45 @@ impl HidapiG733Backend {
 
     /// Reads the current G733 sidetone level (`0..=100`).
     pub fn get_sidetone(&mut self) -> Result<u8, PineappleError> {
-        self.ensure_connected()?;
-        let idx = self.features.sidetone.ok_or_else(|| {
-            PineappleError::Unsupported("G733 sidetone feature (0x8300) not discovered".into())
-        })?;
-        let resp = self.hidpp_request(idx, SIDETONE_GET_FN, &[])?;
+        let resp = self.request_with_rediscovery(
+            |f| f.sidetone,
+            "G733 sidetone feature (0x8300) not discovered",
+            SIDETONE_GET_FN,
+            &[],
+        )?;
         Ok(resp[4])
     }
 
     /// Sets the G733 sidetone level (`0..=100`).
     pub fn set_sidetone(&mut self, level: u8) -> Result<(), PineappleError> {
-        self.ensure_connected()?;
-        let idx = self.features.sidetone.ok_or_else(|| {
-            PineappleError::Unsupported("G733 sidetone feature (0x8300) not discovered".into())
-        })?;
-        self.hidpp_request(idx, SIDETONE_SET_FN, &[level.min(100)])?;
+        self.request_with_rediscovery(
+            |f| f.sidetone,
+            "G733 sidetone feature (0x8300) not discovered",
+            SIDETONE_SET_FN,
+            &[level.min(100)],
+        )?;
         Ok(())
     }
 
     /// Reads the current G733 inactivity auto-power-off timeout in minutes.
     pub fn get_inactive_timeout(&mut self) -> Result<u8, PineappleError> {
-        self.ensure_connected()?;
-        let idx = self.features.battery.ok_or_else(|| {
-            PineappleError::Unsupported("G733 timeout feature (0x1f20) not discovered".into())
-        })?;
-        let resp = self.hidpp_request(idx, TIMEOUT_GET_FN, &[])?;
+        let resp = self.request_with_rediscovery(
+            |f| f.battery,
+            "G733 timeout feature (0x1f20) not discovered",
+            TIMEOUT_GET_FN,
+            &[],
+        )?;
         Ok(resp[4])
     }
 
     /// Sets the G733 inactivity auto-power-off timeout in minutes (`0` disables).
     pub fn set_inactive_timeout(&mut self, minutes: u8) -> Result<(), PineappleError> {
-        self.ensure_connected()?;
-        let idx = self.features.battery.ok_or_else(|| {
-            PineappleError::Unsupported("G733 timeout feature (0x1f20) not discovered".into())
-        })?;
-        self.hidpp_request(idx, TIMEOUT_SET_FN, &[minutes])?;
+        self.request_with_rediscovery(
+            |f| f.battery,
+            "G733 timeout feature (0x1f20) not discovered",
+            TIMEOUT_SET_FN,
+            &[minutes],
+        )?;
         Ok(())
     }
 
@@ -190,21 +194,73 @@ impl HidapiG733Backend {
             parse_hex_color(&effective.color_hex)?
         };
 
-        self.ensure_connected()?;
-        let idx = self.features.rgb.ok_or_else(|| {
-            PineappleError::Unsupported("G733 RGB feature (0x8070) not discovered".into())
-        })?;
-        let count_resp = self.hidpp_request(idx, RGB_GET_COUNT_FN, &[])?;
+        let count_resp = self.request_with_rediscovery(
+            |f| f.rgb,
+            "G733 RGB feature (0x8070) not discovered",
+            RGB_GET_COUNT_FN,
+            &[],
+        )?;
         let zones = count_resp[4].clamp(1, 2);
 
         for zone in 0..zones {
             let mut params = build_g733_led_params(zone, effect, rgb, effective.speed);
-            if self.hidpp_request(idx, RGB_SET_EFFECT_FN, &params).is_err() {
+            if self
+                .request_with_rediscovery(
+                    |f| f.rgb,
+                    "G733 RGB feature (0x8070) not discovered",
+                    RGB_SET_EFFECT_FN,
+                    &params,
+                )
+                .is_err()
+            {
                 params[12] = 0x00;
-                self.hidpp_request(idx, RGB_SET_EFFECT_FN, &params)?;
+                self.request_with_rediscovery(
+                    |f| f.rgb,
+                    "G733 RGB feature (0x8070) not discovered",
+                    RGB_SET_EFFECT_FN,
+                    &params,
+                )?;
             }
         }
         Ok(())
+    }
+
+    fn request_with_rediscovery<F>(
+        &mut self,
+        get_idx: F,
+        missing_msg: &str,
+        fn_sw: u8,
+        params: &[u8],
+    ) -> Result<[u8; 20], PineappleError>
+    where
+        F: Fn(&G733Features) -> Option<u8>,
+    {
+        self.ensure_connected()?;
+        let idx = match get_idx(&self.features) {
+            Some(i) => i,
+            None => {
+                self.rediscover_features()?;
+                get_idx(&self.features)
+                    .ok_or_else(|| PineappleError::Unsupported(missing_msg.to_string()))?
+            }
+        };
+
+        match self.hidpp_request(idx, fn_sw, params) {
+            Ok(resp) => Ok(resp),
+            Err(err) if is_hidpp_error_05(&err) => {
+                warn!("G733 returned HID++ 0x05; triggering immediate Root (0x0000) rediscovery");
+                self.rediscover_features()?;
+                let new_idx = get_idx(&self.features)
+                    .ok_or_else(|| PineappleError::Unsupported(missing_msg.to_string()))?;
+                self.hidpp_request(new_idx, fn_sw, params)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn rediscover_features(&mut self) -> Result<(), PineappleError> {
+        self.reset_connection();
+        self.ensure_connected()
     }
 
     fn ensure_connected(&mut self) -> Result<(), PineappleError> {
@@ -302,9 +358,12 @@ impl HidapiG733Backend {
                 && (buf[2] == feature_idx || buf[2] == HIDPP_ERROR_FEATURE)
             {
                 if buf[2] == HIDPP_ERROR_FEATURE {
+                    let code = buf[5];
+                    if code == 0x05 {
+                        self.reset_connection();
+                    }
                     return Err(PineappleError::Hardware(format!(
-                        "G733 HID++ error code 0x{:02x} for feature 0x{feature_idx:02x}",
-                        buf[5]
+                        "G733 HID++ error code 0x{code:02x} for feature 0x{feature_idx:02x}"
                     )));
                 }
                 return Ok(buf);
@@ -326,11 +385,12 @@ impl HidapiG733Backend {
 
 impl G733Backend for HidapiG733Backend {
     fn poll_battery(&mut self) -> Result<G733RawBattery, PineappleError> {
-        self.ensure_connected()?;
-        let idx = self.features.battery.ok_or_else(|| {
-            PineappleError::Unsupported("G733 battery feature (0x1f20) not discovered".into())
-        })?;
-        let buf = self.hidpp_request(idx, BATTERY_GET_VOLTAGE_FN, &[])?;
+        let buf = self.request_with_rediscovery(
+            |f| f.battery,
+            "G733 battery feature (0x1f20) not discovered",
+            BATTERY_GET_VOLTAGE_FN,
+            &[],
+        )?;
         let voltage_mv = u16::from_be_bytes([buf[4], buf[5]]);
         let charging = match buf[6] {
             0x01 => ChargingState::Discharging,
@@ -343,6 +403,10 @@ impl G733Backend for HidapiG733Backend {
             charging,
         })
     }
+}
+
+fn is_hidpp_error_05(err: &PineappleError) -> bool {
+    matches!(err, PineappleError::Hardware(msg) if msg.contains("error code 0x05"))
 }
 
 #[cfg(test)]

@@ -7,10 +7,11 @@ use pineapple_core::models::{BatteryState, ChargingState};
 
 use crate::g733::G733RawBattery;
 
-const SMOOTHING_WINDOW: usize = 5;
+const SMOOTHING_WINDOW: usize = 14;
+/// Consecutive failed HID++ probes or invalid frames required before marking the headset offline.
+pub const OFFLINE_FAILURE_THRESHOLD: u8 = 3;
 const MIN_VALID_MV: u16 = 2800;
 const MAX_VALID_MV: u16 = 4500;
-const INVALID_DEBOUNCE: Duration = Duration::from_secs(2);
 const CONNECT_DEBOUNCE: Duration = Duration::from_secs(2);
 const MIN_ESTIMATE_SPAN: Duration = Duration::from_secs(300);
 const FULL_WEIGHT_SPAN_SECS: u64 = 1800;
@@ -120,7 +121,6 @@ pub struct BatteryEngine {
     last_valid: BatteryState,
     last_charging: ChargingState,
     consecutive_invalid: u8,
-    first_invalid_at: Option<Instant>,
 }
 
 impl Default for BatteryEngine {
@@ -138,7 +138,6 @@ impl BatteryEngine {
             last_valid: BatteryState::default(),
             last_charging: ChargingState::Unknown,
             consecutive_invalid: 0,
-            first_invalid_at: None,
         }
     }
 
@@ -167,27 +166,16 @@ impl BatteryEngine {
         calibrated_rated_mins: Option<u32>,
     ) -> (bool, BatteryState) {
         if !(MIN_VALID_MV..=MAX_VALID_MV).contains(&raw.voltage_mv) {
-            self.consecutive_invalid = self.consecutive_invalid.saturating_add(1);
-            let first = *self.first_invalid_at.get_or_insert(now);
-            if self.consecutive_invalid >= 2
-                || now.saturating_duration_since(first) > INVALID_DEBOUNCE
-            {
-                let cleared = self.on_disconnect();
-                return (false, cleared);
-            }
-            return (
-                self.last_valid.percentage.is_some(),
-                self.last_valid.clone(),
-            );
+            return self.record_probe_failure();
         }
 
         self.consecutive_invalid = 0;
-        self.first_invalid_at = None;
 
-        // Flush voltage moving average immediately on charger plug/unplug transitions.
+        // Flush voltage moving average and monotonic floor immediately on charger plug/unplug transitions.
         if self.last_charging != ChargingState::Unknown && raw.charging != self.last_charging {
             self.voltages.clear();
             self.drain_history.clear();
+            self.last_valid.percentage = None;
         }
         self.last_charging = raw.charging;
 
@@ -198,13 +186,23 @@ impl BatteryEngine {
 
         let sum: u32 = self.voltages.iter().map(|&v| u32::from(v)).sum();
         let smoothed_mv = (sum / self.voltages.len() as u32) as u16;
-        let percentage = if raw.charging == ChargingState::Full {
+        let is_charging_or_full =
+            matches!(raw.charging, ChargingState::Charging | ChargingState::Full);
+        let raw_pct = if raw.charging == ChargingState::Full {
             100
         } else {
             voltage_to_percentage(smoothed_mv)
         };
+        // Enforce monotonic discharging so voltage bounce never makes displayed % jump upward.
+        let percentage = if !is_charging_or_full {
+            self.last_valid
+                .percentage
+                .map_or(raw_pct, |prev| raw_pct.min(prev))
+        } else {
+            raw_pct
+        };
 
-        let estimated_minutes = if raw.charging == ChargingState::Discharging {
+        let estimated_minutes = if !is_charging_or_full {
             self.drain_history.push_back((now, percentage));
             if self.drain_history.len() > 240 {
                 self.drain_history.pop_front();
@@ -229,6 +227,21 @@ impl BatteryEngine {
         (true, self.last_valid.clone())
     }
 
+    /// Records a failed HID++ probe or invalid reading.
+    ///
+    /// Requires `OFFLINE_FAILURE_THRESHOLD` (3) consecutive failures before marking the headset offline.
+    pub fn record_probe_failure(&mut self) -> (bool, BatteryState) {
+        self.consecutive_invalid = self.consecutive_invalid.saturating_add(1);
+        if self.consecutive_invalid >= OFFLINE_FAILURE_THRESHOLD {
+            let cleared = self.on_disconnect();
+            return (false, cleared);
+        }
+        (
+            self.last_valid.percentage.is_some(),
+            self.last_valid.clone(),
+        )
+    }
+
     /// Clears all cached telemetry and smoothing buffers when the headset powers off or disconnects.
     pub fn on_disconnect(&mut self) -> BatteryState {
         self.voltages.clear();
@@ -236,7 +249,6 @@ impl BatteryEngine {
         self.last_valid = BatteryState::default();
         self.last_charging = ChargingState::Unknown;
         self.consecutive_invalid = 0;
-        self.first_invalid_at = None;
         BatteryState::default()
     }
 
@@ -346,19 +358,27 @@ mod tests {
         assert!(conn);
         assert_eq!(valid.percentage, Some(70));
 
-        // Single 0 mV within 2s preserves last valid reading.
-        let (conn_glitch, after_one) = engine.record_reading(
+        // 1st and 2nd invalid 0 mV readings preserve last valid state (3-failure threshold).
+        let (conn_glitch_1, after_one) = engine.record_reading(
             raw(0, ChargingState::Discharging),
             t0 + Duration::from_secs(1),
             true,
         );
-        assert!(conn_glitch);
+        assert!(conn_glitch_1);
         assert_eq!(after_one, valid);
 
-        // Consecutive 0 mV marks headset offline and clears stale state.
-        let (conn_off, cleared) = engine.record_reading(
+        let (conn_glitch_2, after_two) = engine.record_reading(
             raw(0, ChargingState::Discharging),
             t0 + Duration::from_secs(16),
+            true,
+        );
+        assert!(conn_glitch_2);
+        assert_eq!(after_two, valid);
+
+        // 3rd consecutive 0 mV marks headset offline and clears stale state.
+        let (conn_off, cleared) = engine.record_reading(
+            raw(0, ChargingState::Discharging),
+            t0 + Duration::from_secs(31),
             true,
         );
         assert!(!conn_off);
@@ -384,9 +404,9 @@ mod tests {
         assert_eq!(s1.percentage, Some(80));
         assert_eq!(s1.estimated_minutes, Some(1392));
 
-        // 30 minutes later at 70%: measured = 70 * 30 / 10 = 210m, full weight (1.0) at 30 min.
+        // 30 minutes later at 70%: fill smoothing window so smoothed_mv settles to 3920 mV.
         let mut last = s1;
-        for i in 1..=5 {
+        for i in 1..=(SMOOTHING_WINDOW as u64) {
             let (_, st) = engine.record_reading(
                 raw(3920, ChargingState::Discharging),
                 t0 + Duration::from_secs(1800 + i),
@@ -396,6 +416,57 @@ mod tests {
         }
         assert_eq!(last.percentage, Some(70));
         assert_eq!(last.estimated_minutes, Some(210));
+    }
+
+    #[test]
+    fn three_consecutive_probe_failures_required_for_offline() {
+        let mut engine = BatteryEngine::new();
+        let t0 = Instant::now();
+
+        let (conn, valid) = engine.record_reading(raw(3920, ChargingState::Discharging), t0, true);
+        assert!(conn);
+
+        let (c1, s1) = engine.record_probe_failure();
+        assert!(c1);
+        assert_eq!(s1, valid);
+
+        let (c2, s2) = engine.record_probe_failure();
+        assert!(c2);
+        assert_eq!(s2, valid);
+
+        // 3rd consecutive failure transitions offline and clears cached telemetry.
+        let (c3, s3) = engine.record_probe_failure();
+        assert!(!c3);
+        assert_eq!(s3, BatteryState::default());
+    }
+
+    #[test]
+    fn monotonic_discharging_prevents_upward_bounce_and_sets_immediate_runtime() {
+        let mut engine = BatteryEngine::new();
+        let t0 = Instant::now();
+
+        // First valid reading (even with Unknown charging state) yields immediate baseline runtime.
+        let (conn, s1) = engine.record_reading(raw(3920, ChargingState::Unknown), t0, true);
+        assert!(conn);
+        assert_eq!(s1.percentage, Some(70));
+        assert_eq!(s1.estimated_minutes, Some(840)); // 70% of ~20h (1200m)
+
+        // Higher voltage bounce during discharge must NOT increase displayed percentage.
+        let (_, s2) = engine.record_reading(
+            raw(4050, ChargingState::Discharging),
+            t0 + Duration::from_secs(15),
+            true,
+        );
+        assert!(s2.percentage.unwrap() <= 70);
+
+        // Switching to Charging flushes monotonic cap and allows percentage to rise.
+        let (_, s3) = engine.record_reading(
+            raw(4070, ChargingState::Charging),
+            t0 + Duration::from_secs(30),
+            true,
+        );
+        assert_eq!(s3.percentage, Some(90));
+        assert_eq!(s3.estimated_minutes, None);
     }
 
     #[test]

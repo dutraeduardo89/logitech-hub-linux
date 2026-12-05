@@ -37,8 +37,8 @@ use crate::g733::{G733Backend, HidapiG733Backend};
 use crate::hotplug::{HotplugEvent, run_ratbag_monitor, spawn_udev_monitor};
 use crate::ipc::run_ipc_server;
 use crate::notifications::{NotificationTracker, send_desktop_notification};
-use crate::profiles::apply_profile;
-use crate::registry::scan_connected_devices;
+use crate::profiles::{apply_g733_profile, apply_profile};
+use crate::registry::{is_usb_device_present, scan_connected_devices};
 use crate::state::DaemonState;
 
 /// Starts the Logitech Hub Linux background hardware daemon until `SIGINT`/`SIGTERM`.
@@ -153,23 +153,32 @@ async fn run_g733_poll_loop(
     let mut cal_store = BatteryCalibrationStore::load_from_path(&cal_path);
     let mut lifecycle = DeviceLifecycle::default();
     let mut notifier = NotificationTracker::new();
-    let mut ticker = tokio::time::interval(poll_interval);
     let mut was_connected = false;
+    let mut first_tick = true;
 
     loop {
-        tokio::select! {
-            _ = ticker.tick() => {}
-            Some(()) = hotplug_rx.recv() => {
-                debug!("G733 loop woken by udev hotplug");
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    break;
+        if !first_tick {
+            let probe_delay =
+                if lifecycle != DeviceLifecycle::Online && is_usb_device_present("046d", "0ab5") {
+                    Duration::from_millis(2500)
+                } else {
+                    poll_interval
+                };
+            tokio::select! {
+                _ = tokio::time::sleep(probe_delay) => {}
+                Some(()) = hotplug_rx.recv() => {
+                    debug!("G733 loop woken by udev hotplug");
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                 }
-                continue;
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                    continue;
+                }
             }
         }
+        first_tick = false;
 
         let mut active_backend = match backend.take() {
             Some(b) => b,
@@ -287,8 +296,8 @@ async fn run_g733_poll_loop(
                 }
 
                 if let Some(prof) = active_profile_to_sync {
-                    info!(profile = %prof.name, "G733 synced; reapplying active profile");
-                    let _ = apply_profile(&prof, &state).await;
+                    info!(profile = %prof.name, "G733 synced; reapplying G733 profile settings only");
+                    let _ = apply_g733_profile(&prof, &state).await;
                     lifecycle.mark_synced();
                     state.read().await.publish_status();
                 }
@@ -311,25 +320,29 @@ async fn run_g733_poll_loop(
             }
             Ok((returned_backend, Err(err), _, _)) => {
                 backend = Some(returned_backend);
-                lifecycle.on_disconnect();
-                let battery = engine.on_disconnect();
-                let mut guard = state.write().await;
-                let changed = guard.status.g733.connected
-                    || guard.status.g733.battery != BatteryState::default();
-                guard.status.g733.connected = false;
-                guard.status.g733.battery = battery;
-                guard.status.g733.sidetone = None;
-                guard.status.g733.inactive_timeout_min = None;
-                if changed {
-                    guard.status.devices =
-                        scan_connected_devices(&guard.status.g733, &guard.status.g403);
-                    guard.publish_status();
-                }
-                if was_connected {
-                    info!("Logitech G733 disconnected");
-                    was_connected = false;
-                } else if !matches!(err, PineappleError::DeviceNotFound(_)) {
-                    debug!(error = %err, "G733 poll failed");
+                let (still_connected, battery) = engine.record_probe_failure();
+                if !still_connected {
+                    lifecycle.on_disconnect();
+                    let mut guard = state.write().await;
+                    let changed = guard.status.g733.connected
+                        || guard.status.g733.battery != BatteryState::default();
+                    guard.status.g733.connected = false;
+                    guard.status.g733.battery = battery;
+                    guard.status.g733.sidetone = None;
+                    guard.status.g733.inactive_timeout_min = None;
+                    if changed {
+                        guard.status.devices =
+                            scan_connected_devices(&guard.status.g733, &guard.status.g403);
+                        guard.publish_status();
+                    }
+                    if was_connected {
+                        info!("Logitech G733 disconnected after 3 consecutive failed probes");
+                        was_connected = false;
+                    } else if !matches!(err, PineappleError::DeviceNotFound(_)) {
+                        debug!(error = %err, "G733 poll failed");
+                    }
+                } else {
+                    debug!(error = %err, "transient G733 probe failure; keeping online state");
                 }
             }
             Err(err) => {
@@ -489,7 +502,10 @@ async fn run_app_watcher_loop(
         if let Some((auto_app, profile_name)) = target {
             let profile_opt = {
                 let mut guard = state.write().await;
-                if let Some(p) = guard.config.profiles.get(&profile_name).cloned() {
+                if guard.config.active_profile == profile_name {
+                    guard.status.active_auto_app = auto_app;
+                    None
+                } else if let Some(p) = guard.config.profiles.get(&profile_name).cloned() {
                     guard.config.active_profile = profile_name.clone();
                     guard.status.active_profile = profile_name;
                     guard.status.active_auto_app = auto_app;

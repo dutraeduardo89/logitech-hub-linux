@@ -211,6 +211,9 @@ pub struct MouseSettings {
     pub polling_rate_hz: u16,
     /// Mouse RGB lighting preferences.
     pub rgb: RgbConfig,
+    /// Custom button mappings persisted for this profile.
+    #[serde(default)]
+    pub buttons: Vec<ButtonMapping>,
 }
 
 impl Default for MouseSettings {
@@ -220,6 +223,7 @@ impl Default for MouseSettings {
             active_dpi: 800,
             polling_rate_hz: 1000,
             rgb: RgbConfig::default(),
+            buttons: Vec::new(),
         }
     }
 }

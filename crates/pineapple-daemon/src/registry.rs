@@ -115,6 +115,29 @@ pub fn resolve_usb_device(
     }
 }
 
+/// Returns `true` if a USB device matching `target_vid:target_pid` is currently present in sysfs.
+pub fn is_usb_device_present(target_vid: &str, target_pid: &str) -> bool {
+    let Ok(entries) = fs::read_dir(Path::new("/sys/bus/usb/devices")) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(vid) = fs::read_to_string(path.join("idVendor")) else {
+            continue;
+        };
+        if !vid.trim().eq_ignore_ascii_case(target_vid) {
+            continue;
+        }
+        let Ok(pid) = fs::read_to_string(path.join("idProduct")) else {
+            continue;
+        };
+        if pid.trim().eq_ignore_ascii_case(target_pid) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Scans `/sys/bus/usb/devices` for connected Logitech (`046d:*`) peripherals.
 pub fn scan_connected_devices(g733: &G733State, g403: &G403State) -> Vec<DetectedDevice> {
     let registry = load_registry();
