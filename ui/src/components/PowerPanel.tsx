@@ -1,5 +1,5 @@
-import { BatteryCharging, Clock, Zap } from "lucide-react";
-import { formatRemainingTime, type G733State } from "../types";
+import { BatteryCharging, Clock, Info, Zap } from "lucide-react";
+import { formatBatteryStatus, type G733State } from "../types";
 
 interface PowerPanelProps {
   g733: G733State;
@@ -58,25 +58,33 @@ export function PowerPanel({ g733, onSetTimeout }: PowerPanelProps) {
             <div className="text-[11px] text-[#8A8A96] flex items-center justify-end gap-1">
               <Clock className="w-3 h-3" />
               <span>
-                {!g733.connected
-                  ? "Offline"
-                  : bat.charging === "charging"
-                    ? "Charging"
-                    : bat.charging === "full"
-                      ? "Full"
-                      : formatRemainingTime(bat.estimated_minutes)}
+                {!g733.connected ? "Offline" : formatBatteryStatus(bat)}
               </span>
             </div>
           </div>
         </div>
 
-        {/* Battery Bar */}
+        {/* Battery Bar (animated shimmer while charging) */}
         <div className="w-full h-2 rounded-full bg-[#26262E] overflow-hidden">
           <div
-            className={`h-full transition-all duration-300 ${barColor}`}
+            className={`h-full transition-all duration-300 ${
+              g733.connected && bat.charging === "charging"
+                ? "ghub-charging-bar"
+                : barColor
+            }`}
             style={{ width: `${g733.connected ? pct : 0}%` }}
           />
         </div>
+
+        {!g733.connected && (
+          <div className="pt-1 flex items-start gap-2 text-[11px] text-[#8A8A96]">
+            <Info className="w-3.5 h-3.5 text-[#00B8FC] shrink-0 mt-0.5" />
+            <span>
+              G733 USB-C is charge-only (no USB data). Keep the headset powered
+              on while charging to view live % and time-to-full.
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Inactivity Auto-Off Timeout */}

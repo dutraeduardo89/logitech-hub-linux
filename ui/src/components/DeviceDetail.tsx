@@ -9,7 +9,7 @@ import {
 import {
   deviceImageUrl,
   formatActionLabel,
-  formatRemainingTime,
+  formatBatteryStatus,
   type DetectedDevice,
   type DeviceStatus,
   type RgbConfig,
@@ -157,7 +157,7 @@ export function DeviceDetail(props: DeviceDetailProps) {
       : "#00B8FC";
 
   return (
-    <div className="flex-1 flex min-h-0 overflow-hidden">
+    <div className="flex-1 flex min-h-0 overflow-hidden animate-ghub-view">
       {/* Left 56px Vertical Icon Rail (Icons only — zero broken wrapping text) */}
       <aside className="w-14 shrink-0 bg-[#0C0C10] border-r border-[#1F1F27] flex flex-col items-center py-3 gap-2">
         {railItems.map((item) => {
@@ -169,7 +169,7 @@ export function DeviceDetail(props: DeviceDetailProps) {
               onClick={() => setTab(item.id)}
               title={item.label}
               aria-label={item.label}
-              className={`w-11 h-11 rounded-md flex items-center justify-center transition-colors cursor-pointer ${
+              className={`w-11 h-11 rounded-md flex items-center justify-center transition-all duration-150 cursor-pointer active:scale-[0.95] ${
                 active
                   ? "bg-[#00B8FC] text-[#08080A]"
                   : "text-[#8A8A96] hover:text-white hover:bg-[#18181F]"
@@ -182,7 +182,10 @@ export function DeviceDetail(props: DeviceDetailProps) {
       </aside>
 
       {/* Middle Configuration Panel (~330px) */}
-      <section className="w-[332px] shrink-0 bg-[#121216] border-r border-[#1F1F27] overflow-y-auto p-5">
+      <section
+        key={tab}
+        className="w-[332px] shrink-0 bg-[#121216] border-r border-[#1F1F27] overflow-y-auto p-5 animate-ghub-view"
+      >
         {isMouse && tab === "sensitivity" && (
           <SensitivityPanel
             g403={status.g403}
@@ -349,9 +352,7 @@ export function DeviceDetail(props: DeviceDetailProps) {
                   </span>
                   {status.g733.connected && (
                     <span className="px-3 py-1.5 rounded-md bg-[#141418] border border-[#26262E] text-[#9A9AA6]">
-                      {formatRemainingTime(
-                        status.g733.battery.estimated_minutes
-                      )}
+                      {formatBatteryStatus(status.g733.battery)}
                     </span>
                   )}
                 </>

@@ -348,7 +348,16 @@ fn print_battery(battery: &BatteryState) {
         format_charging(battery.charging)
     );
     if let Some(mins) = battery.estimated_minutes {
-        println!("Estimated remaining: ~{}h {}m", mins / 60, mins % 60);
+        let label = if battery.charging == ChargingState::Charging {
+            "Estimated to full"
+        } else {
+            "Estimated remaining"
+        };
+        if mins >= 60 {
+            println!("{label}: ~{}h {}m", mins / 60, mins % 60);
+        } else {
+            println!("{label}: ~{mins}m");
+        }
     }
 }
 
