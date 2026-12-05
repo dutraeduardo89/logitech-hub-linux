@@ -58,9 +58,13 @@ export function PowerPanel({ g733, onSetTimeout }: PowerPanelProps) {
             <div className="text-[11px] text-[#8A8A96] flex items-center justify-end gap-1">
               <Clock className="w-3 h-3" />
               <span>
-                {g733.connected
-                  ? formatRemainingTime(bat.estimated_minutes)
-                  : "Offline"}
+                {!g733.connected
+                  ? "Offline"
+                  : bat.charging === "charging"
+                    ? "Charging"
+                    : bat.charging === "full"
+                      ? "Full"
+                      : formatRemainingTime(bat.estimated_minutes)}
               </span>
             </div>
           </div>

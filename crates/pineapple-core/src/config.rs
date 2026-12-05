@@ -65,6 +65,7 @@ impl Default for AppConfig {
                         speed: 6,
                         ..RgbConfig::default()
                     },
+                    buttons: Vec::new(),
                 },
                 easyeffects_preset: None,
             },
@@ -92,6 +93,7 @@ impl Default for AppConfig {
                         color_hex: "#3A86FF".to_string(),
                         ..RgbConfig::default()
                     },
+                    buttons: Vec::new(),
                 },
                 easyeffects_preset: None,
             },

@@ -72,15 +72,19 @@ export default function App() {
       cleanup = unlisten;
     });
 
-    const interval = window.setInterval(() => {
-      void refreshSnapshot();
-    }, 15000);
-
     return () => {
       cleanup?.();
-      window.clearInterval(interval);
     };
   }, [refreshSnapshot]);
+
+  // Only poll to reconnect when daemon is offline; online updates arrive via IPC push events.
+  useEffect(() => {
+    if (daemonOnline) return;
+    const interval = window.setInterval(() => {
+      void refreshSnapshot();
+    }, 5000);
+    return () => window.clearInterval(interval);
+  }, [daemonOnline, refreshSnapshot]);
 
   const send = useCallback(
     async (cmd: IpcCommand, successMsg?: string) => {

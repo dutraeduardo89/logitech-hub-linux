@@ -151,6 +151,13 @@ async fn import_profile_from_file(path: String) -> Result<String, String> {
 }
 
 fn main() {
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        // SAFETY: Called at process start on the single main thread before spawning threads or initializing GTK/WebKit.
+        unsafe {
+            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
+    }
+
     tauri::Builder::default()
         .setup(|app| {
             let handle = app.handle().clone();
