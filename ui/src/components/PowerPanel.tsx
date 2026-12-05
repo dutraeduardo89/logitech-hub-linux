@@ -80,8 +80,11 @@ export function PowerPanel({ g733, onSetTimeout }: PowerPanelProps) {
           <div className="pt-1 flex items-start gap-2 text-[11px] text-[#8A8A96]">
             <Info className="w-3.5 h-3.5 text-[#00B8FC] shrink-0 mt-0.5" />
             <span>
-              G733 USB-C is charge-only (no USB data). Keep the headset powered
-              on while charging to view live % and time-to-full.
+              {g733.usb_charging_connected ||
+              bat.charging === "charging" ||
+              bat.charging === "full"
+                ? "Charging over USB-C (046d:0ab6) while powered off. Turn on the headset to adjust audio, lighting, or auto-off settings."
+                : "Headset is powered off. Power on the G733 or plug in USB-C to view live battery telemetry."}
             </span>
           </div>
         )}

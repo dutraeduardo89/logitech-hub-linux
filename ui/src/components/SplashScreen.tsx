@@ -1,3 +1,5 @@
+import logoSplashUrl from "../assets/logo-splash.webp";
+
 interface SplashScreenProps {
   fadingOut: boolean;
   ready: boolean;
@@ -12,7 +14,7 @@ export function SplashScreen({ fadingOut, ready }: SplashScreenProps) {
     >
       <div className="flex flex-col items-center gap-7 animate-ghub-view">
         <img
-          src="/logo-splash.webp"
+          src={logoSplashUrl}
           alt="Logitech Hub Linux"
           draggable={false}
           className="h-24 w-auto object-contain select-none"
@@ -21,9 +23,10 @@ export function SplashScreen({ fadingOut, ready }: SplashScreenProps) {
         <div className="w-60 space-y-3 flex flex-col items-center">
           <div className="w-full h-1 rounded-full bg-[#191921] overflow-hidden">
             <div
-              className={`h-full rounded-full bg-[#00B8FC] transition-all duration-300 ${
+              className={`h-full rounded-full transition-all duration-300 ${
                 ready ? "w-full" : "animate-ghub-splash-bar"
               }`}
+              style={{ backgroundColor: "var(--ghub-accent)" }}
             />
           </div>
           <span className="text-[11px] font-medium tracking-[0.2em] uppercase text-[#8A8A96]">

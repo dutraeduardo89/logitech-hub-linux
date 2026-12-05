@@ -13,5 +13,6 @@ export default defineConfig({
     target: "es2021",
     outDir: "dist",
     emptyOutDir: true,
+    assetsInlineLimit: 98304,
   },
 });

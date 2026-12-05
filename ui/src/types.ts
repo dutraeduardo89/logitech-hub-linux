@@ -1,4 +1,22 @@
+import g403Img from "./assets/devices/g403.webp";
+import g733Img from "./assets/devices/g733.webp";
+import genericHeadsetImg from "./assets/devices/generic-headset.svg";
+import genericKeyboardImg from "./assets/devices/generic-keyboard.svg";
+import genericMouseImg from "./assets/devices/generic-mouse.svg";
+
 export type ChargingState = "discharging" | "charging" | "full" | "unknown";
+
+export type UiDensity = "comfortable" | "compact";
+
+export interface UiPreferences {
+  accent: string;
+  density: UiDensity;
+}
+
+export const DEFAULT_UI_PREFERENCES: UiPreferences = {
+  accent: "#00B8FC",
+  density: "comfortable",
+};
 
 export type RgbEffect =
   | "fixed"
@@ -29,10 +47,14 @@ export interface RgbConfig {
   color_hex: string;
   speed: number;
   battery_reactive: boolean;
+  brightness?: number;
+  sync_zones?: boolean;
+  secondary_color_hex?: string | null;
 }
 
 export interface G733State {
   connected: boolean;
+  usb_charging_connected?: boolean;
   battery: BatteryState;
   sidetone: number | null;
   inactive_timeout_min: number | null;
@@ -129,15 +151,17 @@ export type IpcCommand =
 export function deviceImageUrl(imageKey: string): string {
   switch (imageKey) {
     case "g403":
-      return "/devices/g403.webp";
+      return g403Img;
     case "g733":
-      return "/devices/g733.webp";
+    case "g733-usb":
+    case "0ab6":
+      return g733Img;
     case "generic-headset":
-      return "/devices/generic-headset.svg";
+      return genericHeadsetImg;
     case "generic-keyboard":
-      return "/devices/generic-keyboard.svg";
+      return genericKeyboardImg;
     default:
-      return "/devices/generic-mouse.svg";
+      return genericMouseImg;
   }
 }
 
@@ -189,6 +213,7 @@ export function formatActionLabel(action: string): string {
 export const DEFAULT_DEVICE_STATUS: DeviceStatus = {
   g733: {
     connected: false,
+    usb_charging_connected: false,
     battery: {
       percentage: null,
       voltage_mv: null,
@@ -203,6 +228,9 @@ export const DEFAULT_DEVICE_STATUS: DeviceStatus = {
       color_hex: "#00B8FC",
       speed: 5,
       battery_reactive: false,
+      brightness: 100,
+      sync_zones: true,
+      secondary_color_hex: null,
     },
   },
   g403: {
@@ -217,6 +245,9 @@ export const DEFAULT_DEVICE_STATUS: DeviceStatus = {
       color_hex: "#00B8FC",
       speed: 5,
       battery_reactive: false,
+      brightness: 100,
+      sync_zones: true,
+      secondary_color_hex: null,
     },
     buttons: [
       { index: 0, action: "button 1" },

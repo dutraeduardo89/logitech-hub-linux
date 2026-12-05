@@ -44,6 +44,20 @@ export async function importProfileFromFile(path: string): Promise<string> {
   return invoke<string>("import_profile_from_file", { path });
 }
 
+export async function getStartupStatus(): Promise<boolean> {
+  if (!isTauri()) {
+    return false;
+  }
+  return invoke<boolean>("get_startup_status");
+}
+
+export async function setStartupEnabled(enabled: boolean): Promise<boolean> {
+  if (!isTauri()) {
+    return enabled;
+  }
+  return invoke<boolean>("set_startup_enabled", { enabled });
+}
+
 export async function subscribePushEvents(
   onStatus: (status: DeviceStatus) => void,
   onConnection: (online: boolean) => void

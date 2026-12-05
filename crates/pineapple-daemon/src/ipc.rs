@@ -841,6 +841,7 @@ mod tests {
                 color_hex: "#00FF00".into(),
                 speed: 5,
                 battery_reactive: true,
+                ..RgbConfig::default()
             };
         }
         let mut state = DaemonState::new(config, config_path.clone());
@@ -855,6 +856,7 @@ mod tests {
                 color_hex: "#FF00AA".into(),
                 speed: 7,
                 battery_reactive: true,
+                ..RgbConfig::default()
             },
         );
         persist_rgb_in_state(
@@ -866,6 +868,7 @@ mod tests {
                 color_hex: "#00B8FC".into(),
                 speed: 4,
                 battery_reactive: true,
+                ..RgbConfig::default()
             },
         );
 

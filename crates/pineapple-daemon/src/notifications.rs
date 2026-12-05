@@ -10,7 +10,7 @@ use zbus::zvariant::Value;
 const NOTIFY_BUS: &str = "org.freedesktop.Notifications";
 const NOTIFY_PATH: &str = "/org/freedesktop/Notifications";
 const NOTIFY_IFACE: &str = "org.freedesktop.Notifications";
-const HYSTERESIS_PCT: u8 = 8;
+const HYSTERESIS_PCT: u8 = 5;
 
 /// Battery threshold or power-state alert to present to the desktop user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,11 +26,12 @@ pub enum BatteryAlert {
     },
 }
 
-/// Hysteresis state machine preventing repeated notifications in the same threshold band.
+/// Hysteresis state machine preventing false startup/reconnect alerts and repeated notifications.
 #[derive(Debug, Default)]
 pub struct NotificationTracker {
     triggered_milestones: HashSet<u8>,
     sent_full: bool,
+    last_pct: Option<u8>,
     last_charging: Option<ChargingState>,
 }
 
@@ -40,23 +41,27 @@ impl NotificationTracker {
         Self::default()
     }
 
+    /// Clears the active session percentage anchor on full disconnect while preserving
+    /// milestone/full latches so waking or reconnecting never re-fires prior thresholds.
+    pub fn on_disconnect(&mut self) {
+        self.last_pct = None;
+    }
+
     /// Evaluates `battery` against `settings` and returns any alerts to display.
     pub fn evaluate(
         &mut self,
         battery: &BatteryState,
         settings: &NotificationSettings,
     ) -> Vec<BatteryAlert> {
-        if !settings.enabled {
+        if !settings.enabled || battery.charging == ChargingState::Unknown {
             return Vec::new();
         }
 
         let mut alerts = Vec::new();
-        let Some(pct) = battery.percentage else {
-            return alerts;
-        };
+        let prev_charging = self.last_charging;
 
-        // Detect charger plug / unplug transitions.
-        if let Some(prev) = self.last_charging
+        // Detect real charger plug / unplug transitions (never fire on initial seed).
+        if let Some(prev) = prev_charging
             && prev != battery.charging
             && settings.notify_power_events
         {
@@ -70,53 +75,90 @@ impl NotificationTracker {
                 _ => {}
             }
         }
-        if battery.charging != ChargingState::Unknown {
-            self.last_charging = Some(battery.charging);
+        self.last_charging = Some(battery.charging);
+
+        let Some(pct) = battery.percentage else {
+            return alerts;
+        };
+
+        // Initial percentage seed on daemon startup or reconnect: pre-latch all thresholds
+        // already at or above `pct` so we NEVER fire stale milestone notifications on startup.
+        let Some(prev_pct) = self.last_pct else {
+            self.last_pct = Some(pct);
+            for &m in &settings.thresholds {
+                if pct <= m {
+                    self.triggered_milestones.insert(m);
+                }
+            }
+            if battery.charging == ChargingState::Full
+                || (battery.charging == ChargingState::Charging && pct >= 100)
+            {
+                if prev_charging.is_none() {
+                    // Already full at daemon startup: latch silently.
+                    self.sent_full = true;
+                } else if settings.notify_full && !self.sent_full {
+                    self.sent_full = true;
+                    alerts.push(BatteryAlert::Full);
+                }
+            }
+            return alerts;
+        };
+
+        // Release a latched milestone ONLY when battery has genuinely recovered above
+        // `threshold + HYSTERESIS_PCT` (e.g. >= 55% to re-arm 50%), or reached 100% Full.
+        if battery.charging == ChargingState::Full || pct >= 100 {
+            self.triggered_milestones.clear();
+        } else {
+            self.triggered_milestones
+                .retain(|&m| pct < m.saturating_add(HYSTERESIS_PCT));
         }
 
         match battery.charging {
             ChargingState::Full => {
-                self.triggered_milestones.clear();
                 if settings.notify_full && !self.sent_full {
                     self.sent_full = true;
                     alerts.push(BatteryAlert::Full);
                 }
             }
             ChargingState::Charging => {
-                self.triggered_milestones.clear();
                 if settings.notify_full && pct >= 100 && !self.sent_full {
                     self.sent_full = true;
                     alerts.push(BatteryAlert::Full);
-                } else if pct < 95 {
-                    self.sent_full = false;
                 }
             }
             ChargingState::Discharging => {
-                self.sent_full = false;
-                // Clear latches for milestones once battery is >= threshold + 5%.
-                self.triggered_milestones
-                    .retain(|&m| pct <= m.saturating_add(HYSTERESIS_PCT));
+                if pct <= 95 {
+                    self.sent_full = false;
+                }
 
-                // Pick the lowest crossed, un-triggered milestone so a jump from 100% -> 10%
-                // emits one alert rather than spamming every higher threshold at once.
+                // Only fire when the smoothed percentage actively crosses `m` downward
+                // (`prev_pct > m && pct <= m`) and `m` has not fired in this discharge cycle.
                 let mut crossed: Vec<u8> = settings
                     .thresholds
                     .iter()
                     .copied()
-                    .filter(|&m| pct <= m && !self.triggered_milestones.contains(&m))
+                    .filter(|&m| {
+                        prev_pct > m && pct <= m && !self.triggered_milestones.contains(&m)
+                    })
                     .collect();
                 crossed.sort_unstable();
 
-                if let Some(&lowest) = crossed.first() {
-                    for m in crossed {
+                // Latch every threshold at or above current percentage so out-of-order alerts
+                // cannot occur.
+                for &m in &settings.thresholds {
+                    if pct <= m {
                         self.triggered_milestones.insert(m);
                     }
+                }
+
+                if let Some(&lowest) = crossed.first() {
                     alerts.push(BatteryAlert::Milestone(lowest));
                 }
             }
             ChargingState::Unknown => {}
         }
 
+        self.last_pct = Some(pct);
         alerts
     }
 }
@@ -201,10 +243,52 @@ mod tests {
     }
 
     #[test]
+    fn startup_and_reconnect_never_fire_stale_milestones() {
+        let mut tracker = NotificationTracker::new();
+        let cfg = NotificationSettings::default(); // [75, 50, 25, 10, 5]
+
+        // Startup at 52% must emit ZERO alerts (pre-latches 75%).
+        assert!(
+            tracker
+                .evaluate(&state(52, ChargingState::Discharging), &cfg)
+                .is_empty()
+        );
+        // Active downward crossing 51% -> 50% fires Milestone(50) exactly once.
+        assert!(
+            tracker
+                .evaluate(&state(51, ChargingState::Discharging), &cfg)
+                .is_empty()
+        );
+        assert_eq!(
+            tracker.evaluate(&state(50, ChargingState::Discharging), &cfg),
+            vec![BatteryAlert::Milestone(50)]
+        );
+        assert!(
+            tracker
+                .evaluate(&state(49, ChargingState::Discharging), &cfg)
+                .is_empty()
+        );
+
+        // Wireless disconnect + reconnect at 48% must NOT fire 50% or 75%.
+        tracker.on_disconnect();
+        assert!(
+            tracker
+                .evaluate(&state(48, ChargingState::Discharging), &cfg)
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn milestone_alerts_suppress_repeats_and_respect_hysteresis() {
         let mut tracker = NotificationTracker::new();
         let cfg = NotificationSettings::default(); // [75, 50, 25, 10, 5]
 
+        // Seed above 75% first, then actively cross downward.
+        assert!(
+            tracker
+                .evaluate(&state(76, ChargingState::Discharging), &cfg)
+                .is_empty()
+        );
         assert_eq!(
             tracker.evaluate(&state(75, ChargingState::Discharging), &cfg),
             vec![BatteryAlert::Milestone(75)]
@@ -218,6 +302,30 @@ mod tests {
             tracker.evaluate(&state(50, ChargingState::Discharging), &cfg),
             vec![BatteryAlert::Milestone(50)]
         );
+        // Brief charge from 50% -> 52% (< 55% hysteresis) and unplug must NOT re-fire 50%.
+        assert_eq!(
+            tracker.evaluate(&state(52, ChargingState::Charging), &cfg),
+            vec![BatteryAlert::PowerStateChanged { charging: true }]
+        );
+        assert_eq!(
+            tracker.evaluate(&state(52, ChargingState::Discharging), &cfg),
+            vec![BatteryAlert::PowerStateChanged { charging: false }]
+        );
+        assert!(
+            tracker
+                .evaluate(&state(50, ChargingState::Discharging), &cfg)
+                .is_empty()
+        );
+
+        // Recharging to 55% (50 + 5 hysteresis) re-arms 50%.
+        let _ = tracker.evaluate(&state(55, ChargingState::Charging), &cfg);
+        let _ = tracker.evaluate(&state(55, ChargingState::Discharging), &cfg);
+        assert_eq!(
+            tracker.evaluate(&state(50, ChargingState::Discharging), &cfg),
+            vec![BatteryAlert::Milestone(50)]
+        );
+
+        // Jumping down to 10% emits only the lowest crossed milestone (10), then 5%.
         assert_eq!(
             tracker.evaluate(&state(10, ChargingState::Discharging), &cfg),
             vec![BatteryAlert::Milestone(10)]
@@ -225,23 +333,6 @@ mod tests {
         assert_eq!(
             tracker.evaluate(&state(5, ChargingState::Discharging), &cfg),
             vec![BatteryAlert::Milestone(5)]
-        );
-
-        // Rising slightly to 9% does not clear 5% latch (hysteresis +5% => >10%).
-        assert!(
-            tracker
-                .evaluate(&state(9, ChargingState::Discharging), &cfg)
-                .is_empty()
-        );
-        // Rising above 80% clears all latches.
-        assert!(
-            tracker
-                .evaluate(&state(85, ChargingState::Discharging), &cfg)
-                .is_empty()
-        );
-        assert_eq!(
-            tracker.evaluate(&state(75, ChargingState::Discharging), &cfg),
-            vec![BatteryAlert::Milestone(75)]
         );
     }
 
@@ -263,9 +354,33 @@ mod tests {
             tracker.evaluate(&state(100, ChargingState::Full), &cfg),
             vec![BatteryAlert::Full]
         );
+        // Top-off bounce 99% -> 100% while still plugged in must not re-fire Full.
+        assert!(
+            tracker
+                .evaluate(&state(99, ChargingState::Charging), &cfg)
+                .is_empty()
+        );
+        assert!(
+            tracker
+                .evaluate(&state(100, ChargingState::Full), &cfg)
+                .is_empty()
+        );
         assert_eq!(
             tracker.evaluate(&state(99, ChargingState::Discharging), &cfg),
             vec![BatteryAlert::PowerStateChanged { charging: false }]
+        );
+        // Re-plugging above 95% still suppresses duplicate Full; discharging <= 95% re-arms it.
+        assert_eq!(
+            tracker.evaluate(&state(94, ChargingState::Discharging), &cfg),
+            vec![]
+        );
+        assert_eq!(
+            tracker.evaluate(&state(94, ChargingState::Charging), &cfg),
+            vec![BatteryAlert::PowerStateChanged { charging: true }]
+        );
+        assert_eq!(
+            tracker.evaluate(&state(100, ChargingState::Full), &cfg),
+            vec![BatteryAlert::Full]
         );
     }
 }

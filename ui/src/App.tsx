@@ -14,12 +14,33 @@ import {
 } from "./ipc";
 import {
   DEFAULT_DEVICE_STATUS,
+  DEFAULT_UI_PREFERENCES,
   type DetectedDevice,
   type DeviceStatus,
   type IpcCommand,
   type NotificationSettings,
   type RgbConfig,
+  type UiPreferences,
 } from "./types";
+
+const UI_PREFS_STORAGE_KEY = "logihub.uiPrefs.v1";
+
+function loadUiPrefs(): UiPreferences {
+  try {
+    const raw = window.localStorage.getItem(UI_PREFS_STORAGE_KEY);
+    if (!raw) return DEFAULT_UI_PREFERENCES;
+    const parsed = JSON.parse(raw) as Partial<UiPreferences>;
+    return {
+      accent:
+        typeof parsed.accent === "string" && /^#[0-9A-Fa-f]{6}$/.test(parsed.accent)
+          ? parsed.accent
+          : DEFAULT_UI_PREFERENCES.accent,
+      density: parsed.density === "compact" ? "compact" : "comfortable",
+    };
+  } catch {
+    return DEFAULT_UI_PREFERENCES;
+  }
+}
 
 export default function App() {
   const [daemonOnline, setDaemonOnline] = useState(false);
@@ -30,12 +51,22 @@ export default function App() {
     "work",
   ]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
-  const [showOffline, setShowOffline] = useState(false);
+  const [uiPrefs, setUiPrefs] = useState<UiPreferences>(loadUiPrefs);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [initialLoaded, setInitialLoaded] = useState(false);
   const [splashFading, setSplashFading] = useState(false);
   const [splashVisible, setSplashVisible] = useState(true);
+
+  // Sync theme accent CSS custom property & persist UI preferences.
+  useEffect(() => {
+    document.documentElement.style.setProperty("--ghub-accent", uiPrefs.accent);
+    try {
+      window.localStorage.setItem(UI_PREFS_STORAGE_KEY, JSON.stringify(uiPrefs));
+    } catch {
+      // ignore storage errors
+    }
+  }, [uiPrefs]);
 
   const refreshSnapshot = useCallback(async () => {
     try {
@@ -186,16 +217,33 @@ export default function App() {
     return null;
   }, [selectedDeviceId, status]);
 
+  // Smoothly return to Home if the currently viewed device powers off / goes inactive.
+  useEffect(() => {
+    if (selectedDevice && !selectedDevice.online) {
+      setSelectedDeviceId(null);
+      setToast(
+        `${selectedDevice.name.replace(/^Logitech\s+/i, "")} powered off — returned to Home`
+      );
+    }
+  }, [selectedDevice]);
+
   const handleQuickToggleLed = (dev: DetectedDevice) => {
     if (dev.id !== "g733" && dev.id !== "g403") return;
     const current = dev.id === "g733" ? status.g733.rgb : status.g403.rgb;
-    const isOn = current.enabled && current.effect !== "off";
+    const isOn =
+      current.enabled &&
+      current.effect !== "off" &&
+      (current.brightness ?? 100) > 0;
     const next: RgbConfig = isOn
       ? { ...current, enabled: false, effect: "off", battery_reactive: false }
       : {
           ...current,
           enabled: true,
-          effect: "fixed",
+          effect: current.effect === "off" ? "fixed" : current.effect,
+          brightness:
+            current.brightness && current.brightness > 0
+              ? current.brightness
+              : 100,
           battery_reactive: false,
         };
     void send(
@@ -215,12 +263,10 @@ export default function App() {
         activeProfile={status.active_profile}
         activeAutoApp={status.active_auto_app}
         profiles={profiles}
-        showOffline={showOffline}
         onBack={() => setSelectedDeviceId(null)}
         onLoadProfile={(name) =>
           void send({ type: "load_profile", name }, `Loaded profile: ${name}`)
         }
-        onToggleShowOffline={() => setShowOffline((v) => !v)}
         onOpenSettings={() => setSettingsOpen(true)}
       />
 
@@ -323,10 +369,14 @@ export default function App() {
       ) : (
         <HomeGrid
           status={status}
-          showOffline={showOffline}
+          density={uiPrefs.density}
           onSelectDevice={(dev) => setSelectedDeviceId(dev.id)}
+          onBlockedInactiveClick={(dev) =>
+            setToast(
+              `Turn on ${dev.name.replace(/^Logitech\s+/i, "")} to configure`
+            )
+          }
           onQuickToggleLed={handleQuickToggleLed}
-          onToggleShowOffline={() => setShowOffline((v) => !v)}
         />
       )}
 
@@ -344,9 +394,9 @@ export default function App() {
         open={settingsOpen}
         activeProfile={status.active_profile}
         notifications={status.notifications}
-        showOffline={showOffline}
+        uiPrefs={uiPrefs}
         onClose={() => setSettingsOpen(false)}
-        onToggleShowOffline={() => setShowOffline((v) => !v)}
+        onChangeUiPrefs={setUiPrefs}
         onSaveNotifications={(settings: NotificationSettings) => {
           void send(
             { type: "update_notification_settings", settings },
@@ -368,12 +418,14 @@ export default function App() {
             .catch((e) => setToast(`Import error: ${String(e)}`));
         }}
         onResetDefaults={() => {
+          setUiPrefs(DEFAULT_UI_PREFERENCES);
           void send(
             { type: "reset_defaults" },
             "Reset all settings & connected hardware to factory defaults"
           );
           setSettingsOpen(false);
         }}
+        onNotifyToast={setToast}
       />
     </div>
   );

@@ -23,7 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use pineapple_core::config::{AppConfig, default_config_path};
 use pineapple_core::error::PineappleError;
 use pineapple_core::ipc::default_socket_path;
-use pineapple_core::models::{BatteryState, RgbConfig, RgbEffect};
+use pineapple_core::models::{ChargingState, RgbConfig, RgbEffect};
 use tokio::sync::{RwLock, mpsc, watch};
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -166,7 +166,8 @@ async fn run_g733_poll_loop(
             let probe_delay = if engine.pending_failures() > 0 {
                 // Fast-verify burst: confirm power-off within ~1.2-1.6s instead of 45s.
                 Duration::from_millis(600)
-            } else if lifecycle != DeviceLifecycle::Online && is_usb_device_present("046d", "0ab5")
+            } else if lifecycle != DeviceLifecycle::Online
+                && (is_usb_device_present("046d", "0ab5") || is_usb_device_present("046d", "0ab6"))
             {
                 Duration::from_millis(2500)
             } else {
@@ -211,7 +212,64 @@ async fn run_g733_poll_loop(
         .await;
 
         match poll_res {
-            Ok((mut returned_backend, Ok(raw), sidetone, timeout_min)) => {
+            Ok((mut returned_backend, Ok(mut raw), sidetone, timeout_min)) => {
+                let usb_0ab6_present = is_usb_device_present("046d", "0ab6");
+                if usb_0ab6_present
+                    && matches!(
+                        raw.charging,
+                        ChargingState::Discharging | ChargingState::Unknown
+                    )
+                {
+                    raw.charging = if raw.voltage_mv >= 4195 {
+                        ChargingState::Full
+                    } else {
+                        ChargingState::Charging
+                    };
+                }
+
+                // Confirm unexpected wireless Charging <-> Discharging flips once after 350ms
+                // to filter single-frame HID++/USB enumeration glitches before notifying.
+                let prev_charging_state = state.read().await.status.g733.battery.charging;
+                let charging_flipped = prev_charging_state != ChargingState::Unknown
+                    && raw.charging != ChargingState::Unknown
+                    && matches!(
+                        prev_charging_state,
+                        ChargingState::Charging | ChargingState::Full
+                    ) != matches!(raw.charging, ChargingState::Charging | ChargingState::Full);
+                if charging_flipped {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    let confirm_usb = is_usb_device_present("046d", "0ab6");
+                    let confirm_res = tokio::task::spawn_blocking(move || {
+                        let res = returned_backend.poll_battery();
+                        (returned_backend, res)
+                    })
+                    .await;
+                    match confirm_res {
+                        Ok((b, Ok(mut second_raw))) => {
+                            returned_backend = b;
+                            if confirm_usb
+                                && matches!(
+                                    second_raw.charging,
+                                    ChargingState::Discharging | ChargingState::Unknown
+                                )
+                            {
+                                second_raw.charging = if second_raw.voltage_mv >= 4195 {
+                                    ChargingState::Full
+                                } else {
+                                    ChargingState::Charging
+                                };
+                            }
+                            raw = second_raw;
+                        }
+                        Ok((b, Err(_))) => {
+                            returned_backend = b;
+                        }
+                        Err(_) => {
+                            returned_backend = HidapiG733Backend::new();
+                        }
+                    }
+                }
+
                 let now = Instant::now();
                 let cal_key = if leds_enabled {
                     "g733_leds_on"
@@ -251,6 +309,7 @@ async fn run_g733_poll_loop(
                     let mut guard = state.write().await;
                     let prev = guard.status.g733.clone();
                     guard.status.g733.connected = is_connected;
+                    guard.status.g733.usb_charging_connected = usb_0ab6_present;
                     guard.status.g733.battery = battery.clone();
                     if is_connected {
                         if let Some(st) = sidetone {
@@ -339,26 +398,85 @@ async fn run_g733_poll_loop(
             }
             Ok((returned_backend, Err(err), _, _)) => {
                 backend = Some(returned_backend);
-                let (still_connected, battery) = engine.record_probe_failure();
+                let (still_connected, cleared_battery) = engine.record_probe_failure();
                 if !still_connected {
                     lifecycle.on_disconnect();
-                    if let Some(seed) = cal_store.recent_battery_seed(unix_epoch_secs(), 1800) {
-                        engine.seed_persisted_percentage(seed);
-                    }
+                    let usb_0ab6_present = is_usb_device_present("046d", "0ab6");
+                    let next_battery =
+                        if usb_0ab6_present {
+                            let wired_raw =
+                                tokio::task::spawn_blocking(crate::g733::poll_wired_g733_battery)
+                                    .await
+                                    .ok()
+                                    .flatten();
+                            if let Some(mut wraw) = wired_raw {
+                                if matches!(
+                                    wraw.charging,
+                                    ChargingState::Discharging | ChargingState::Unknown
+                                ) {
+                                    wraw.charging = if wraw.voltage_mv >= 4195 {
+                                        ChargingState::Full
+                                    } else {
+                                        ChargingState::Charging
+                                    };
+                                }
+                                let now = Instant::now();
+                                let (_, bat) = engine.record_reading_with_calibration(
+                                    wraw,
+                                    now,
+                                    false,
+                                    cal_store.calibrated_total_minutes("g733_leds_off"),
+                                );
+                                if let Some(pct) = bat.percentage
+                                    && cal_store.record_stable_battery(pct, unix_epoch_secs())
+                                {
+                                    cal_store.save_to_path(&cal_path);
+                                }
+                                bat
+                            } else {
+                                let fallback_pct =
+                                    state.read().await.status.g733.battery.percentage.or_else(
+                                        || cal_store.recent_battery_seed(unix_epoch_secs(), 86_400),
+                                    );
+                                engine.fallback_charging_state(fallback_pct)
+                            }
+                        } else {
+                            if let Some(seed) =
+                                cal_store.recent_battery_seed(unix_epoch_secs(), 1800)
+                            {
+                                engine.seed_persisted_percentage(seed);
+                            }
+                            notifier.on_disconnect();
+                            cleared_battery
+                        };
+
                     let mut guard = state.write().await;
-                    let changed = guard.status.g733.connected
-                        || guard.status.g733.battery != BatteryState::default();
+                    let prev = guard.status.g733.clone();
                     guard.status.g733.connected = false;
-                    guard.status.g733.battery = battery;
+                    guard.status.g733.usb_charging_connected = usb_0ab6_present;
+                    guard.status.g733.battery = next_battery.clone();
                     guard.status.g733.sidetone = None;
                     guard.status.g733.inactive_timeout_min = None;
-                    if changed {
-                        guard.status.devices =
-                            scan_connected_devices(&guard.status.g733, &guard.status.g403);
+                    let new_devices =
+                        scan_connected_devices(&guard.status.g733, &guard.status.g403);
+                    if guard.status.g733 != prev || guard.status.devices != new_devices {
+                        guard.status.devices = new_devices;
                         guard.publish_status();
                     }
+                    drop(guard);
+
+                    if usb_0ab6_present {
+                        let notif_settings = state.read().await.config.notifications.clone();
+                        for alert in notifier.evaluate(&next_battery, &notif_settings) {
+                            if let Err(nerr) = send_desktop_notification(&alert).await {
+                                warn!(error = %nerr, "failed to send wired charging notification");
+                            }
+                        }
+                    }
                     if was_connected {
-                        info!("Logitech G733 disconnected after 3 consecutive failed probes");
+                        info!(
+                            "Logitech G733 wireless link offline after 3 consecutive failed probes"
+                        );
                         was_connected = false;
                     } else if !matches!(err, PineappleError::DeviceNotFound(_)) {
                         debug!(error = %err, "G733 poll failed");
@@ -606,6 +724,7 @@ mod tests {
             color_hex: "#00FF00".into(),
             speed: 5,
             battery_reactive: true,
+            ..RgbConfig::default()
         };
         assert!(should_apply_battery_reactive(
             true,
@@ -632,6 +751,7 @@ mod tests {
                 color_hex: "#00B8FC".into(),
                 speed: 5,
                 battery_reactive: true,
+                ..RgbConfig::default()
             };
             assert!(!should_apply_battery_reactive(
                 true,

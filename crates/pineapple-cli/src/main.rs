@@ -231,6 +231,7 @@ fn build_rgb_command(
             color_hex: color.unwrap_or(defaults.color_hex),
             speed: speed.clamp(1, 10),
             battery_reactive: parsed_effect == RgbEffect::BatteryReactive,
+            ..defaults
         },
     })
 }
