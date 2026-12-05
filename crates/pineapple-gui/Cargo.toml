@@ -15,5 +15,5 @@ tauri-build = { version = "2", features = [] }
 pineapple-core = { path = "../pineapple-core" }
 serde.workspace = true
 serde_json.workspace = true
-tauri = { version = "2", features = ["custom-protocol"] }
+tauri = { version = "2", features = ["custom-protocol", "image-png"] }
 tokio.workspace = true

@@ -171,7 +171,7 @@ export function DeviceDetail(props: DeviceDetailProps) {
               aria-label={item.label}
               className={`w-11 h-11 rounded-md flex items-center justify-center transition-colors cursor-pointer ${
                 active
-                  ? "bg-[#00B8FC] text-[#08080A] shadow-[0_0_16px_rgba(0,184,252,0.35)]"
+                  ? "bg-[#00B8FC] text-[#08080A]"
                   : "text-[#8A8A96] hover:text-white hover:bg-[#18181F]"
               }`}
             >
@@ -233,13 +233,12 @@ export function DeviceDetail(props: DeviceDetailProps) {
       </section>
 
       {/* Right Device Showcase */}
-      <main className="flex-1 bg-[#08080A] relative flex flex-col items-center justify-center p-6 overflow-hidden">
-        {/* Ambient RGB Glow */}
-        <div
-          className="pointer-events-none absolute w-80 h-80 rounded-full blur-[110px] opacity-15 transition-colors duration-500"
-          style={{ backgroundColor: glowColor }}
-        />
-
+      <main
+        className="flex-1 bg-[#08080A] relative flex flex-col items-center justify-center p-6 overflow-hidden"
+        style={{
+          backgroundImage: `radial-gradient(circle at center, ${glowColor}1F 0%, transparent 55%)`,
+        }}
+      >
         {isMouse && tab === "assignments" ? (
           /* G403 HERO Interactive Callout Showcase */
           <div className="relative w-full max-w-[640px] h-[460px] flex items-center justify-center">
@@ -247,7 +246,7 @@ export function DeviceDetail(props: DeviceDetailProps) {
               src={deviceImageUrl(device.image_key)}
               alt={device.name}
               draggable={false}
-              className="h-[400px] w-auto object-contain select-none drop-shadow-[0_20px_36px_rgba(0,0,0,0.85)]"
+              className="h-[400px] w-auto object-contain select-none"
             />
 
             {/* Crisp Leader Lines SVG */}
@@ -328,7 +327,7 @@ export function DeviceDetail(props: DeviceDetailProps) {
               src={deviceImageUrl(device.image_key)}
               alt={device.name}
               draggable={false}
-              className="max-h-[400px] max-w-[420px] object-contain select-none drop-shadow-[0_24px_40px_rgba(0,0,0,0.85)]"
+              className="max-h-[400px] max-w-[420px] object-contain select-none"
             />
             <div className="flex items-center gap-3 text-xs">
               {isMouse ? (
