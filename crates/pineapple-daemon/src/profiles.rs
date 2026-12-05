@@ -197,6 +197,7 @@ mod tests {
                 color_hex: "#FF0055".into(),
                 speed: 5,
                 battery_reactive: false,
+                ..RgbConfig::default()
             };
         }
 

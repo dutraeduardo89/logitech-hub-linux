@@ -221,4 +221,49 @@ mod tests {
 
         let _ = fs::remove_file(&path);
     }
+
+    #[test]
+    fn legacy_rgb_toml_deserializes_with_default_brightness_and_sync() {
+        let path = temp_file("legacy_rgb");
+        let legacy_toml = r##"
+active_profile = "default"
+poll_interval_secs = 15
+
+[profiles.default]
+name = "default"
+
+[profiles.default.headset]
+sidetone = 20
+inactive_timeout_min = 15
+
+[profiles.default.headset.rgb]
+enabled = true
+effect = "fixed"
+color_hex = "#00B8FC"
+speed = 5
+battery_reactive = false
+
+[profiles.default.mouse]
+dpi_stages = [400, 800, 1600, 3200]
+active_dpi = 800
+polling_rate_hz = 1000
+
+[profiles.default.mouse.rgb]
+enabled = true
+effect = "fixed"
+color_hex = "#00B8FC"
+speed = 5
+battery_reactive = false
+"##;
+        fs::write(&path, legacy_toml).expect("write legacy config");
+        let (loaded, warning) = AppConfig::load_from_path(&path);
+        assert!(warning.is_none(), "unexpected warning: {warning:?}");
+        let prof = loaded.profiles.get("default").expect("default profile");
+        assert_eq!(prof.headset.rgb.brightness, 100);
+        assert!(prof.headset.rgb.sync_zones);
+        assert_eq!(prof.headset.rgb.secondary_color_hex, None);
+        assert_eq!(prof.mouse.rgb.brightness, 100);
+        assert!(prof.mouse.rgb.sync_zones);
+        let _ = fs::remove_file(&path);
+    }
 }

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { Link2, Unlink2 } from "lucide-react";
 import type { RgbConfig, RgbEffect } from "../types";
 
 interface LightsyncPanelProps {
@@ -23,6 +24,20 @@ const PRESETS = [
   { name: "Violet", hex: "#A855F7" },
   { name: "Pure White", hex: "#FFFFFF" },
 ];
+
+function speedToRateMs(speed: number): number {
+  const clamped = Math.max(1, Math.min(10, Math.round(speed)));
+  return 11000 - clamped * 1000;
+}
+
+function normalizeDraft(cfg: RgbConfig): RgbConfig {
+  return {
+    ...cfg,
+    brightness: cfg.brightness ?? 100,
+    sync_zones: cfg.sync_zones ?? true,
+    secondary_color_hex: cfg.secondary_color_hex ?? null,
+  };
+}
 
 function hexToHsv(hex: string): { h: number; s: number; v: number } {
   const clean = hex.replace("#", "").padEnd(6, "0");
@@ -68,24 +83,53 @@ export function LightsyncPanel({
   config,
   onApply,
 }: LightsyncPanelProps) {
-  const [draft, setDraft] = useState<RgbConfig>(config);
+  const [draft, setDraft] = useState<RgbConfig>(() => normalizeDraft(config));
+  const [activeZone, setActiveZone] = useState<0 | 1>(0);
   const [hsv, setHsv] = useState(() => hexToHsv(config.color_hex));
   const svBoxRef = useRef<HTMLDivElement>(null);
   const draggingRef = useRef(false);
 
+  const zoneLabels: [string, string] =
+    deviceId === "g403" ? ["PRIMARY", "LOGO"] : ["FRONT", "UPPER"];
+
+  const syncZones = draft.sync_zones ?? true;
+  const brightness = draft.brightness ?? 100;
+  const primaryHex = draft.color_hex;
+  const secondaryHex = draft.secondary_color_hex || draft.color_hex;
+  const editingHex = !syncZones && activeZone === 1 ? secondaryHex : primaryHex;
+
   useEffect(() => {
-    setDraft(config);
-    setHsv(hexToHsv(config.color_hex));
-  }, [config]);
+    const next = normalizeDraft(config);
+    setDraft(next);
+    const hex =
+      !(next.sync_zones ?? true) && activeZone === 1
+        ? next.secondary_color_hex || next.color_hex
+        : next.color_hex;
+    setHsv(hexToHsv(hex));
+  }, [config, activeZone]);
 
   const emit = (next: RgbConfig) => {
+    const bright = Math.max(0, Math.min(100, next.brightness ?? 100));
     const normalized: RgbConfig = {
       ...next,
-      enabled: next.effect !== "off",
+      brightness: bright,
+      sync_zones: next.sync_zones ?? true,
+      secondary_color_hex:
+        next.sync_zones ?? true
+          ? null
+          : next.secondary_color_hex || next.color_hex,
+      enabled: next.effect !== "off" && bright > 0,
       battery_reactive: next.effect === "battery_reactive",
     };
     setDraft(normalized);
     onApply(normalized);
+  };
+
+  const withZoneColor = (base: RgbConfig, hex: string): RgbConfig => {
+    if (!(base.sync_zones ?? true) && activeZone === 1) {
+      return { ...base, secondary_color_hex: hex };
+    }
+    return { ...base, color_hex: hex };
   };
 
   const updateSvFromPointer = (clientX: number, clientY: number) => {
@@ -97,20 +141,33 @@ export function LightsyncPanel({
     const nextHsv = { h: hsv.h, s, v };
     setHsv(nextHsv);
     const hex = hsvToHex(nextHsv.h, nextHsv.s, nextHsv.v);
-    setDraft((prev) => ({ ...prev, color_hex: hex }));
+    setDraft((prev) => withZoneColor(prev, hex));
   };
 
   const handleHexInput = (val: string) => {
-    const formatted = val.startsWith("#") ? val : `#${val}`;
-    setDraft((prev) => ({ ...prev, color_hex: formatted.toUpperCase() }));
+    const formatted = (val.startsWith("#") ? val : `#${val}`).toUpperCase();
+    setDraft((prev) => withZoneColor(prev, formatted));
     if (/^#[0-9A-Fa-f]{6}$/.test(formatted)) {
       setHsv(hexToHsv(formatted));
     }
   };
 
+  const toggleSyncZones = () => {
+    const nextSync = !syncZones;
+    if (nextSync) {
+      setActiveZone(0);
+    }
+    emit({
+      ...draft,
+      sync_zones: nextSync,
+      secondary_color_hex: nextSync ? null : secondaryHex,
+    });
+  };
+
   const showColorPicker =
     draft.effect === "fixed" || draft.effect === "breathing";
-  const showSpeed = draft.effect === "breathing" || draft.effect === "cycle";
+  const showRate = draft.effect === "breathing" || draft.effect === "cycle";
+  const showBrightness = draft.effect !== "off";
 
   return (
     <div className="space-y-5">
@@ -120,17 +177,88 @@ export function LightsyncPanel({
         </h2>
         <p className="text-xs text-[#9A9AA6] mt-0.5">
           {deviceId === "g403"
-            ? "Logo & scroll wheel lighting via ratbagd"
-            : "Dual-zone front light bars via HID++ 2.0"}
+            ? "Primary wheel & logo lighting via ratbagd"
+            : "Dual-zone front & upper light bars via HID++ 2.0"}
         </p>
       </div>
 
-      {/* Effect Dropdown */}
+      {/* Zone Controls + Sync Lighting Zones Toggle */}
+      <div className="p-3 rounded-lg bg-[#17171E] border border-[#24242E] space-y-2.5">
+        <div className="flex items-center justify-between">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-[#C4C4CE] flex items-center gap-1.5">
+            {syncZones ? (
+              <Link2 className="w-3.5 h-3.5 text-[#00B8FC]" />
+            ) : (
+              <Unlink2 className="w-3.5 h-3.5 text-[#9A9AA6]" />
+            )}
+            <span>Sync Lighting Zones</span>
+          </span>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={syncZones}
+            aria-label="Sync Lighting Zones"
+            onClick={toggleSyncZones}
+            style={
+              syncZones ? { backgroundColor: "var(--ghub-accent)" } : undefined
+            }
+            className={`w-10 h-5 rounded-full transition-colors p-0.5 cursor-pointer ${
+              syncZones ? "" : "bg-[#2A2A34]"
+            }`}
+          >
+            <span
+              className={`block w-4 h-4 rounded-full bg-white transition-transform ${
+                syncZones ? "translate-x-5" : "translate-x-0"
+              }`}
+            />
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 gap-1.5">
+          {([0, 1] as const).map((zoneIdx) => {
+            const selected = syncZones || activeZone === zoneIdx;
+            const zoneColor = zoneIdx === 0 ? primaryHex : secondaryHex;
+            return (
+              <button
+                key={zoneLabels[zoneIdx]}
+                type="button"
+                disabled={syncZones}
+                onClick={() => {
+                  setActiveZone(zoneIdx);
+                  setHsv(hexToHsv(zoneColor));
+                }}
+                className={`h-8 px-2.5 rounded-md border text-[11px] font-bold tracking-wider uppercase flex items-center justify-between transition-colors ${
+                  syncZones
+                    ? "bg-[#1D1D26] border-[#2C2C38] text-[#9A9AA6] cursor-default"
+                    : selected
+                      ? "bg-[#00B8FC]/15 border-[#00B8FC] text-white cursor-pointer"
+                      : "bg-[#14141A] border-[#262630] text-[#8A8A96] hover:text-white cursor-pointer"
+                }`}
+              >
+                <span>{zoneLabels[zoneIdx]}</span>
+                <span
+                  className="w-3 h-3 rounded-full border border-white/25 shrink-0"
+                  style={{
+                    backgroundColor:
+                      draft.effect === "off" ? "#2A2A34" : zoneColor,
+                  }}
+                />
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Effect Selector */}
       <div className="space-y-1.5">
-        <label className="text-[11px] font-semibold uppercase tracking-wider text-[#9A9AA6]">
+        <label
+          htmlFor="lightsync-effect"
+          className="text-[11px] font-semibold uppercase tracking-wider text-[#9A9AA6]"
+        >
           Effect
         </label>
         <select
+          id="lightsync-effect"
           value={draft.effect}
           onChange={(e) => {
             const effect = e.target.value as RgbEffect;
@@ -150,28 +278,32 @@ export function LightsyncPanel({
       {showColorPicker && (
         <div className="space-y-3">
           <div className="flex items-center justify-between">
-            <label className="text-[11px] font-semibold uppercase tracking-wider text-[#9A9AA6]">
-              Color
+            <label
+              htmlFor="lightsync-hex"
+              className="text-[11px] font-semibold uppercase tracking-wider text-[#9A9AA6]"
+            >
+              Color {!syncZones ? `(${zoneLabels[activeZone]})` : ""}
             </label>
             <div className="flex items-center gap-2">
               <span
                 className="w-4 h-4 rounded-sm border border-white/20"
-                style={{ backgroundColor: draft.color_hex }}
+                style={{ backgroundColor: editingHex }}
               />
               <input
+                id="lightsync-hex"
                 type="text"
-                value={draft.color_hex}
+                value={editingHex}
                 maxLength={7}
                 onChange={(e) => handleHexInput(e.target.value)}
                 onBlur={() => {
-                  if (/^#[0-9A-Fa-f]{6}$/.test(draft.color_hex)) {
+                  if (/^#[0-9A-Fa-f]{6}$/.test(editingHex)) {
                     emit(draft);
                   }
                 }}
                 onKeyDown={(e) => {
                   if (
                     e.key === "Enter" &&
-                    /^#[0-9A-Fa-f]{6}$/.test(draft.color_hex)
+                    /^#[0-9A-Fa-f]{6}$/.test(editingHex)
                   ) {
                     emit(draft);
                   }
@@ -181,7 +313,7 @@ export function LightsyncPanel({
             </div>
           </div>
 
-          {/* 2D Saturation / Brightness Canvas */}
+          {/* 2D Saturation / Value Canvas */}
           <div
             ref={svBoxRef}
             onPointerDown={(e) => {
@@ -210,21 +342,21 @@ export function LightsyncPanel({
                     Math.min(1, 1 - (e.clientY - rect.top) / rect.height)
                   );
                   const hex = hsvToHex(hsv.h, s, v);
-                  emit({ ...draft, color_hex: hex });
+                  emit(withZoneColor(draft, hex));
                 }
               }
             }}
-            className="relative w-full h-36 rounded-lg overflow-hidden cursor-crosshair border border-[#2C2C36]"
+            className="relative w-full h-32 rounded-lg overflow-hidden cursor-crosshair border border-[#2C2C36]"
             style={{ backgroundColor: `hsl(${hsv.h}, 100%, 50%)` }}
           >
             <div className="absolute inset-0 bg-gradient-to-r from-white to-transparent" />
             <div className="absolute inset-0 bg-gradient-to-t from-black to-transparent" />
             <div
-              className="pointer-events-none absolute w-3.5 h-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white shadow-[0_0_4px_rgba(0,0,0,0.9)]"
+              className="pointer-events-none absolute w-3.5 h-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white"
               style={{
                 left: `${hsv.s * 100}%`,
                 top: `${(1 - hsv.v) * 100}%`,
-                backgroundColor: draft.color_hex,
+                backgroundColor: editingHex,
               }}
             />
           </div>
@@ -232,6 +364,7 @@ export function LightsyncPanel({
           {/* Hue Spectrum Bar */}
           <input
             type="range"
+            aria-label="Hue"
             min={0}
             max={359}
             value={hsv.h}
@@ -239,10 +372,8 @@ export function LightsyncPanel({
               const h = Number(e.target.value);
               const nextHsv = { ...hsv, h };
               setHsv(nextHsv);
-              setDraft((prev) => ({
-                ...prev,
-                color_hex: hsvToHex(h, nextHsv.s, nextHsv.v),
-              }));
+              const hex = hsvToHex(h, nextHsv.s, nextHsv.v);
+              setDraft((prev) => withZoneColor(prev, hex));
             }}
             onMouseUp={() => emit(draft)}
             onTouchEnd={() => emit(draft)}
@@ -254,18 +385,18 @@ export function LightsyncPanel({
           />
 
           {/* Quick Swatches */}
-          <div className="flex items-center justify-between pt-1">
+          <div className="flex items-center justify-between pt-0.5">
             {PRESETS.map((p) => {
-              const selected =
-                draft.color_hex.toUpperCase() === p.hex.toUpperCase();
+              const selected = editingHex.toUpperCase() === p.hex.toUpperCase();
               return (
                 <button
                   key={p.hex}
                   type="button"
                   title={p.name}
+                  aria-label={`Color preset ${p.name}`}
                   onClick={() => {
                     setHsv(hexToHsv(p.hex));
-                    emit({ ...draft, color_hex: p.hex });
+                    emit(withZoneColor(draft, p.hex));
                   }}
                   className={`w-7 h-7 rounded-md border transition-transform hover:scale-110 cursor-pointer ${
                     selected
@@ -280,18 +411,22 @@ export function LightsyncPanel({
         </div>
       )}
 
-      {/* Effect Speed Slider */}
-      {showSpeed && (
+      {/* Rate Slider (ms period readout matching official G HUB) */}
+      {showRate && (
         <div className="space-y-2 pt-1">
           <div className="flex items-center justify-between text-xs">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-[#9A9AA6]">
-              Rate / Speed
-            </span>
-            <span className="font-mono text-[#00B8FC] font-semibold">
-              {draft.speed} / 10
+            <label
+              htmlFor="lightsync-rate"
+              className="text-[11px] font-semibold uppercase tracking-wider text-[#9A9AA6]"
+            >
+              Rate
+            </label>
+            <span className="font-mono text-[#00B8FC] font-semibold tabular-nums">
+              {speedToRateMs(draft.speed)} ms
             </span>
           </div>
           <input
+            id="lightsync-rate"
             type="range"
             min={1}
             max={10}
@@ -303,13 +438,51 @@ export function LightsyncPanel({
             onTouchEnd={() => emit(draft)}
             className="w-full ghub-range"
           />
+          <div className="flex justify-between text-[10px] text-[#6E6E7A] font-mono">
+            <span>Slow (10000 ms)</span>
+            <span>Fast (1000 ms)</span>
+          </div>
+        </div>
+      )}
+
+      {/* Brightness Slider (0-100%) */}
+      {showBrightness && (
+        <div className="space-y-2 pt-1">
+          <div className="flex items-center justify-between text-xs">
+            <label
+              htmlFor="lightsync-brightness"
+              className="text-[11px] font-semibold uppercase tracking-wider text-[#9A9AA6]"
+            >
+              Brightness
+            </label>
+            <span className="font-mono text-[#00B8FC] font-semibold tabular-nums">
+              {brightness}%
+            </span>
+          </div>
+          <input
+            id="lightsync-brightness"
+            type="range"
+            min={0}
+            max={100}
+            value={brightness}
+            onChange={(e) =>
+              setDraft((prev) => ({
+                ...prev,
+                brightness: Number(e.target.value),
+              }))
+            }
+            onMouseUp={() => emit(draft)}
+            onTouchEnd={() => emit(draft)}
+            className="w-full ghub-range"
+          />
         </div>
       )}
 
       <button
         type="button"
         onClick={() => emit(draft)}
-        className="w-full h-9 rounded-md bg-[#00B8FC] hover:bg-[#1AC4FF] text-[#08080A] text-xs font-bold tracking-wide uppercase transition-colors cursor-pointer"
+        style={{ backgroundColor: "var(--ghub-accent)" }}
+        className="w-full h-9 rounded-md text-[#08080A] text-xs font-bold tracking-wide uppercase transition-opacity hover:opacity-90 cursor-pointer"
       >
         Apply Lighting
       </button>

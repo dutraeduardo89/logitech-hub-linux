@@ -14,6 +14,16 @@ capabilities = ["battery", "rgb", "sidetone", "timeout", "audio"]
 
 [[device]]
 vid = "046d"
+pid = "0ab6"
+id = "g733"
+name = "Logitech G733 LIGHTSPEED"
+category = "headset"
+connection = "usb"
+image_key = "g733"
+capabilities = ["battery", "rgb", "sidetone", "timeout", "audio"]
+
+[[device]]
+vid = "046d"
 pid = "c08f"
 id = "g403"
 name = "Logitech G403 HERO"

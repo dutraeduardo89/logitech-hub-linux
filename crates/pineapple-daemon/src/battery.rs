@@ -231,19 +231,32 @@ impl BatteryEngine {
 
         self.consecutive_invalid = 0;
 
+        // Preserve previous known charging state on transient `Unknown` status frames
+        // so brief HID++ glitches do not flush EMA or trigger false state flips.
+        let effective_charging = if raw.charging == ChargingState::Unknown
+            && self.last_charging != ChargingState::Unknown
+        {
+            self.last_charging
+        } else {
+            raw.charging
+        };
+
         // Flush EMA and rate history on charger plug/unplug transitions,
         // while preserving last_valid.percentage for smooth continuity without artificial jumps.
-        if self.last_charging != ChargingState::Unknown && raw.charging != self.last_charging {
+        if self.last_charging != ChargingState::Unknown && effective_charging != self.last_charging
+        {
             self.ema_mv = None;
             self.drain_history.clear();
             self.charge_history.clear();
             self.seed_pct = None;
         }
-        self.last_charging = raw.charging;
+        self.last_charging = effective_charging;
 
-        let is_charging_or_full =
-            matches!(raw.charging, ChargingState::Charging | ChargingState::Full);
-        let effective_mv = if raw.charging == ChargingState::Charging {
+        let is_charging_or_full = matches!(
+            effective_charging,
+            ChargingState::Charging | ChargingState::Full
+        );
+        let effective_mv = if effective_charging == ChargingState::Charging {
             compensate_charging_mv(raw.voltage_mv)
         } else {
             raw.voltage_mv
@@ -270,8 +283,8 @@ impl BatteryEngine {
         self.ema_mv = Some(ema);
 
         let smoothed_mv = ema.round() as u16;
-        let candidate_pct = if raw.charging == ChargingState::Full
-            || (raw.charging == ChargingState::Charging && raw.voltage_mv >= 4195)
+        let candidate_pct = if effective_charging == ChargingState::Full
+            || (effective_charging == ChargingState::Charging && raw.voltage_mv >= 4195)
         {
             100
         } else {
@@ -282,9 +295,9 @@ impl BatteryEngine {
         let percentage = match self.last_valid.percentage {
             None => candidate_pct,
             Some(prev_pct) => {
-                if raw.charging == ChargingState::Full {
+                if effective_charging == ChargingState::Full {
                     100
-                } else if raw.charging == ChargingState::Charging {
+                } else if effective_charging == ChargingState::Charging {
                     let next_up = (prev_pct + 1).min(100);
                     let up_threshold_mv = f32::from(percentage_to_voltage(next_up));
                     if (candidate_pct == 100 && raw.voltage_mv >= 4195)
@@ -306,7 +319,7 @@ impl BatteryEngine {
             }
         };
 
-        let estimated_minutes = match raw.charging {
+        let estimated_minutes = match effective_charging {
             ChargingState::Full => {
                 self.drain_history.clear();
                 self.charge_history.clear();
@@ -342,7 +355,7 @@ impl BatteryEngine {
         self.last_valid = BatteryState {
             voltage_mv: Some(raw.voltage_mv),
             percentage: Some(percentage),
-            charging: raw.charging,
+            charging: effective_charging,
             estimated_minutes,
         };
         (true, self.last_valid.clone())
@@ -427,6 +440,37 @@ impl BatteryEngine {
         ((f64::from(measured) * weight) + (f64::from(baseline) * (1.0 - weight))).round() as u32
     }
 
+    /// Builds a fallback USB-C charging `BatteryState` when `046d:0ab6` is present on USB
+    /// while the headset is switched off and its wired HID++ ADC does not answer directly.
+    pub fn fallback_charging_state(&self, fallback_pct: Option<u8>) -> BatteryState {
+        let pct = fallback_pct.map(|p| p.min(100));
+        let charging = if pct == Some(100) {
+            ChargingState::Full
+        } else {
+            ChargingState::Charging
+        };
+        let estimated_minutes = pct.filter(|&p| p < 100).map(Self::baseline_minutes_to_full);
+        BatteryState {
+            voltage_mv: pct.map(percentage_to_voltage),
+            percentage: pct,
+            charging,
+            estimated_minutes,
+        }
+    }
+
+    /// Baseline CC/CV minutes-to-full estimate from battery percentage alone.
+    pub fn baseline_minutes_to_full(current_pct: u8) -> u32 {
+        let pct = current_pct.min(100);
+        if pct >= 100 {
+            return 0;
+        }
+        let cc_pct = 80u8.saturating_sub(pct);
+        let cv_pct = 100u8.saturating_sub(pct.max(80));
+        (f64::from(cc_pct) * 1.5 + f64::from(cv_pct) * 2.2)
+            .round()
+            .max(2.0) as u32
+    }
+
     /// Estimates minutes remaining until 100% charge using a two-stage CC/CV baseline
     /// blended with observed charging rate once >= 5 minutes have elapsed.
     fn estimate_minutes_to_full(&self, now: Instant, current_pct: u8) -> u32 {
@@ -434,11 +478,7 @@ impl BatteryEngine {
         if pct >= 100 {
             return 0;
         }
-        let cc_pct = 80u8.saturating_sub(pct);
-        let cv_pct = 100u8.saturating_sub(pct.max(80));
-        let baseline = (f64::from(cc_pct) * 1.5 + f64::from(cv_pct) * 2.2)
-            .round()
-            .max(2.0) as u32;
+        let baseline = Self::baseline_minutes_to_full(pct);
 
         let Some((first_time, first_pct)) = self.charge_history.front().copied() else {
             return baseline;

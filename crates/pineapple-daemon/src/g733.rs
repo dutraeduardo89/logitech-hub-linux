@@ -1,17 +1,26 @@
 //! Logitech G733 LIGHTSPEED HID++ 2.0 hardware communication and dynamic feature discovery.
 
+use std::fs;
+use std::path::Path;
+
 use hidapi::{HidApi, HidDevice};
 use pineapple_core::error::PineappleError;
 use pineapple_core::models::{BatteryState, ChargingState, RgbConfig, RgbEffect};
 use tracing::{debug, warn};
 
-use crate::rgb::{battery_reactive_rgb, normalize_rgb_config, parse_hex_color};
+use crate::battery::percentage_to_voltage;
+use crate::rgb::{
+    battery_reactive_rgb, normalize_rgb_config, parse_hex_color, scale_rgb_brightness,
+};
 
 /// Logitech USB vendor ID.
 pub const LOGITECH_VID: u16 = 0x046d;
 
 /// Logitech G733 LIGHTSPEED wireless receiver product ID.
 pub const G733_PID: u16 = 0x0ab5;
+
+/// Logitech G733 wired USB-C charging interface product ID.
+pub const G733_WIRED_PID: u16 = 0x0ab6;
 
 /// HID++ 2.0 vendor-defined usage page preferred for G733 control/telemetry.
 pub const HIDPP_USAGE_PAGE: u16 = 0xff43;
@@ -26,6 +35,8 @@ const ROOT_GET_FEATURE_FN: u8 = 0x0a;
 const FEATURE_ID_RGB_EFFECTS: u16 = 0x8070;
 const FEATURE_ID_SIDETONE: u16 = 0x8300;
 const FEATURE_ID_BATTERY_ADC: u16 = 0x1f20;
+const FEATURE_ID_UNIFIED_BATTERY: u16 = 0x1004;
+const FEATURE_ID_BATTERY_LEVEL: u16 = 0x1000;
 
 const RGB_GET_COUNT_FN: u8 = 0x0a;
 const RGB_SET_EFFECT_FN: u8 = 0x3a;
@@ -65,16 +76,38 @@ pub fn speed_to_period_ms(speed: u8) -> u16 {
     11_000 - u16::from(speed.clamp(1, 10)) * 1_000
 }
 
-/// Builds the 16-byte parameter payload for HID++ `0x8070` `setZoneEffect` (`fn 0x3a`).
+/// Builds the 16-byte parameter payload for HID++ `0x8070` `setZoneEffect` (`fn 0x3a`)
+/// at full brightness (`100%`).
+#[allow(dead_code)]
 pub fn build_g733_led_params(
     zone: u8,
     effect: RgbEffect,
     rgb: (u8, u8, u8),
     speed: u8,
 ) -> [u8; 16] {
+    build_g733_led_params_with_brightness(zone, effect, rgb, speed, 100)
+}
+
+/// Builds the 16-byte parameter payload for HID++ `0x8070` `setZoneEffect` (`fn 0x3a`)
+/// with explicit `brightness` (`0..=100`).
+pub fn build_g733_led_params_with_brightness(
+    zone: u8,
+    effect: RgbEffect,
+    rgb: (u8, u8, u8),
+    speed: u8,
+    brightness: u8,
+) -> [u8; 16] {
     let mut params = [0u8; 16];
     params[0] = zone;
+    let clamped_bright = brightness.min(100);
+    if clamped_bright == 0 {
+        params[1] = 0x00;
+        params[12] = 0x01;
+        return params;
+    }
+
     let [p_hi, p_lo] = speed_to_period_ms(speed).to_be_bytes();
+    let scaled = scale_rgb_brightness(rgb, clamped_bright);
 
     match effect {
         RgbEffect::Off => {
@@ -82,24 +115,24 @@ pub fn build_g733_led_params(
         }
         RgbEffect::Fixed | RgbEffect::BatteryReactive => {
             params[1] = 0x01;
-            params[2] = rgb.0;
-            params[3] = rgb.1;
-            params[4] = rgb.2;
+            params[2] = scaled.0;
+            params[3] = scaled.1;
+            params[4] = scaled.2;
         }
         RgbEffect::Breathing => {
             params[1] = 0x02;
-            params[2] = rgb.0;
-            params[3] = rgb.1;
-            params[4] = rgb.2;
+            params[2] = scaled.0;
+            params[3] = scaled.1;
+            params[4] = scaled.2;
             params[5] = p_hi;
             params[6] = p_lo;
-            params[8] = 0x64; // 100% brightness
+            params[8] = clamped_bright.clamp(1, 100);
         }
         RgbEffect::Cycle => {
             params[1] = 0x03;
             params[7] = p_hi;
             params[8] = p_lo;
-            params[9] = 0x64; // 100% brightness
+            params[9] = clamped_bright.clamp(1, 100);
         }
     }
 
@@ -183,15 +216,24 @@ impl HidapiG733Backend {
             normalized
         };
 
-        let effect = if !effective.enabled {
+        let effect = if !effective.enabled || effective.brightness == 0 {
             RgbEffect::Off
         } else {
             effective.effect
         };
-        let rgb = if effect == RgbEffect::Off {
+        let primary_rgb = if effect == RgbEffect::Off {
             (0, 0, 0)
         } else {
             parse_hex_color(&effective.color_hex)?
+        };
+        let secondary_rgb = if effect == RgbEffect::Off {
+            (0, 0, 0)
+        } else if !effective.sync_zones
+            && let Some(ref sec_hex) = effective.secondary_color_hex
+        {
+            parse_hex_color(sec_hex).unwrap_or(primary_rgb)
+        } else {
+            primary_rgb
         };
 
         let count_resp = self.request_with_rediscovery(
@@ -203,7 +245,18 @@ impl HidapiG733Backend {
         let zones = count_resp[4].clamp(1, 2);
 
         for zone in 0..zones {
-            let mut params = build_g733_led_params(zone, effect, rgb, effective.speed);
+            let zone_rgb = if zone == 1 {
+                secondary_rgb
+            } else {
+                primary_rgb
+            };
+            let mut params = build_g733_led_params_with_brightness(
+                zone,
+                effect,
+                zone_rgb,
+                effective.speed,
+                effective.brightness,
+            );
             if self
                 .request_with_rediscovery(
                     |f| f.rgb,
@@ -394,8 +447,8 @@ impl G733Backend for HidapiG733Backend {
         let voltage_mv = u16::from_be_bytes([buf[4], buf[5]]);
         let charging = match buf[6] {
             0x01 => ChargingState::Discharging,
-            0x03 => ChargingState::Charging,
-            0x04 => ChargingState::Full,
+            0x02 | 0x03 => ChargingState::Charging,
+            0x04 | 0x05 => ChargingState::Full,
             _ => ChargingState::Unknown,
         };
         Ok(G733RawBattery {
@@ -403,6 +456,186 @@ impl G733Backend for HidapiG733Backend {
             charging,
         })
     }
+}
+
+/// Probes battery telemetry for the wired G733 USB-C charging interface (`046d:0ab6`),
+/// checking Linux `/sys/class/power_supply/*` first and then direct HID++ 2.0 over `046d:0ab6`.
+pub fn poll_wired_g733_battery() -> Option<G733RawBattery> {
+    if let Some(sysfs_bat) = poll_g733_sysfs_power_supply() {
+        return Some(sysfs_bat);
+    }
+    poll_g733_wired_hidpp()
+}
+
+fn poll_g733_sysfs_power_supply() -> Option<G733RawBattery> {
+    let entries = fs::read_dir(Path::new("/sys/class/power_supply")).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let canonical = fs::canonicalize(&path)
+            .ok()
+            .map(|p| p.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let uevent = fs::read_to_string(path.join("uevent"))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let model = fs::read_to_string(path.join("model_name"))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+
+        let is_g733 =
+            (canonical.contains("046d") || uevent.contains("046d") || model.contains("g733"))
+                && (canonical.contains("0ab6")
+                    || canonical.contains("0ab5")
+                    || uevent.contains("0ab6")
+                    || uevent.contains("0ab5")
+                    || model.contains("g733"));
+        if !is_g733 {
+            continue;
+        }
+
+        let voltage_mv = fs::read_to_string(path.join("voltage_now"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|uv| (uv / 1000) as u16)
+            .filter(|&mv| (2800..=4500).contains(&mv))
+            .or_else(|| {
+                fs::read_to_string(path.join("capacity"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u8>().ok())
+                    .map(percentage_to_voltage)
+            })?;
+
+        let status_str = fs::read_to_string(path.join("status"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let charging = if status_str == "full" || voltage_mv >= 4195 {
+            ChargingState::Full
+        } else {
+            ChargingState::Charging
+        };
+
+        return Some(G733RawBattery {
+            voltage_mv,
+            charging,
+        });
+    }
+    None
+}
+
+fn poll_g733_wired_hidpp() -> Option<G733RawBattery> {
+    let api = HidApi::new().ok()?;
+    let mut candidate_paths = Vec::new();
+    for info in api.device_list() {
+        if info.vendor_id() == LOGITECH_VID && info.product_id() == G733_WIRED_PID {
+            if info.usage_page() == HIDPP_USAGE_PAGE {
+                candidate_paths.insert(0, info.path().to_owned());
+            } else {
+                candidate_paths.push(info.path().to_owned());
+            }
+        }
+    }
+
+    for path in candidate_paths {
+        let Ok(dev) = api.open_path(&path) else {
+            continue;
+        };
+        for dev_idx in [HIDPP_RECEIVER_INDEX, 0x01, 0x00] {
+            if let Some(idx) = wired_discover_feature(&dev, dev_idx, FEATURE_ID_BATTERY_ADC)
+                && let Some(buf) =
+                    wired_hidpp_request(&dev, dev_idx, idx, BATTERY_GET_VOLTAGE_FN, &[])
+            {
+                let voltage_mv = u16::from_be_bytes([buf[4], buf[5]]);
+                if (2800..=4500).contains(&voltage_mv) {
+                    let charging = match buf[6] {
+                        0x04 | 0x05 => ChargingState::Full,
+                        _ if voltage_mv >= 4195 => ChargingState::Full,
+                        _ => ChargingState::Charging,
+                    };
+                    return Some(G733RawBattery {
+                        voltage_mv,
+                        charging,
+                    });
+                }
+            }
+
+            if let Some(idx) = wired_discover_feature(&dev, dev_idx, FEATURE_ID_UNIFIED_BATTERY)
+                && let Some(buf) = wired_hidpp_request(&dev, dev_idx, idx, 0x1a, &[])
+            {
+                let pct = buf[4].min(100);
+                let charging = match buf[6] {
+                    0x03 => ChargingState::Full,
+                    _ if pct >= 100 => ChargingState::Full,
+                    _ => ChargingState::Charging,
+                };
+                return Some(G733RawBattery {
+                    voltage_mv: percentage_to_voltage(pct),
+                    charging,
+                });
+            }
+
+            if let Some(idx) = wired_discover_feature(&dev, dev_idx, FEATURE_ID_BATTERY_LEVEL)
+                && let Some(buf) = wired_hidpp_request(&dev, dev_idx, idx, 0x0a, &[])
+            {
+                let pct = buf[4].min(100);
+                let charging = match buf[6] {
+                    0x03 | 0x04 => ChargingState::Full,
+                    _ if pct >= 100 => ChargingState::Full,
+                    _ => ChargingState::Charging,
+                };
+                return Some(G733RawBattery {
+                    voltage_mv: percentage_to_voltage(pct),
+                    charging,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn wired_discover_feature(device: &HidDevice, dev_idx: u8, feature_id: u16) -> Option<u8> {
+    let [hi, lo] = feature_id.to_be_bytes();
+    let resp = wired_hidpp_request(
+        device,
+        dev_idx,
+        FEATURE_ROOT,
+        ROOT_GET_FEATURE_FN,
+        &[hi, lo],
+    )?;
+    let idx = resp[4];
+    if idx == 0 { None } else { Some(idx) }
+}
+
+fn wired_hidpp_request(
+    device: &HidDevice,
+    dev_idx: u8,
+    feature_idx: u8,
+    fn_sw: u8,
+    params: &[u8],
+) -> Option<[u8; 20]> {
+    let mut req = [0u8; 20];
+    req[0] = HIDPP_LONG_REPORT_ID;
+    req[1] = dev_idx;
+    req[2] = feature_idx;
+    req[3] = fn_sw;
+    let copy_len = params.len().min(16);
+    req[4..4 + copy_len].copy_from_slice(&params[..copy_len]);
+    device.write(&req).ok()?;
+
+    let mut buf = [0u8; 20];
+    for _ in 0..MAX_READ_ATTEMPTS {
+        let read = device.read_timeout(&mut buf, 200).ok()?;
+        if read == 0 {
+            continue;
+        }
+        if read >= 6 && buf[0] == HIDPP_LONG_REPORT_ID && buf[2] == feature_idx {
+            return Some(buf);
+        }
+        if read >= 6 && buf[0] == HIDPP_LONG_REPORT_ID && buf[2] == HIDPP_ERROR_FEATURE {
+            return None;
+        }
+    }
+    None
 }
 
 fn is_hidpp_error_05(err: &PineappleError) -> bool {
@@ -438,5 +671,13 @@ mod tests {
         assert_eq!(cycle[9], 0x64);
         assert_eq!(cycle[12], 0x01);
         assert_eq!(fixed[12], 0x01);
+
+        let dimmed =
+            build_g733_led_params_with_brightness(0, RgbEffect::Fixed, (200, 100, 50), 5, 50);
+        assert_eq!(dimmed[0..5], [0, 0x01, 100, 50, 25]);
+
+        let zero_bright =
+            build_g733_led_params_with_brightness(1, RgbEffect::Cycle, (255, 255, 255), 5, 0);
+        assert_eq!(zero_bright[0..2], [1, 0x00]);
     }
 }

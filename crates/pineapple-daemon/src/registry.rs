@@ -138,11 +138,38 @@ pub fn is_usb_device_present(target_vid: &str, target_pid: &str) -> bool {
     false
 }
 
+/// Deduplicates detected devices by canonical `id` (e.g. unifying G733 Lightspeed `046d:0ab5`
+/// and wired USB-C charging interface `046d:0ab6` into a single `"g733"` card, preferring the
+/// Lightspeed receiver entry when both are present).
+pub fn merge_detected_devices(entries: Vec<DetectedDevice>) -> Vec<DetectedDevice> {
+    let mut by_id: std::collections::BTreeMap<String, DetectedDevice> =
+        std::collections::BTreeMap::new();
+
+    for dev in entries {
+        match by_id.get(&dev.id) {
+            None => {
+                by_id.insert(dev.id.clone(), dev);
+            }
+            Some(existing) => {
+                let prefer_new = existing.connection != ConnectionKind::Lightspeed
+                    && dev.connection == ConnectionKind::Lightspeed;
+                if prefer_new {
+                    by_id.insert(dev.id.clone(), dev);
+                }
+            }
+        }
+    }
+
+    let mut devices: Vec<DetectedDevice> = by_id.into_values().collect();
+    devices.sort_by(|a, b| a.name.cmp(&b.name));
+    devices
+}
+
 /// Scans `/sys/bus/usb/devices` for connected Logitech (`046d:*`) peripherals.
 pub fn scan_connected_devices(g733: &G733State, g403: &G403State) -> Vec<DetectedDevice> {
     let registry = load_registry();
     let mut seen_pids = HashSet::new();
-    let mut devices = Vec::new();
+    let mut raw_devices = Vec::new();
 
     if let Ok(entries) = fs::read_dir(Path::new("/sys/bus/usb/devices")) {
         for entry in entries.flatten() {
@@ -161,7 +188,7 @@ pub fn scan_connected_devices(g733: &G733State, g403: &G403State) -> Vec<Detecte
                 continue;
             }
             let product = fs::read_to_string(path.join("product")).ok();
-            devices.push(resolve_usb_device(
+            raw_devices.push(resolve_usb_device(
                 &registry,
                 LOGITECH_VID,
                 &pid_trimmed,
@@ -172,8 +199,7 @@ pub fn scan_connected_devices(g733: &G733State, g403: &G403State) -> Vec<Detecte
         }
     }
 
-    devices.sort_by(|a, b| a.name.cmp(&b.name));
-    devices
+    merge_detected_devices(raw_devices)
 }
 
 #[cfg(test)]
@@ -184,9 +210,54 @@ mod tests {
     fn embedded_devices_toml_parses_known_models() {
         let reg = load_registry();
         assert!(reg.iter().any(|d| d.id == "g733" && d.pid == "0ab5"));
+        assert!(reg.iter().any(|d| d.id == "g733" && d.pid == "0ab6"));
         assert!(reg.iter().any(|d| d.id == "g403" && d.pid == "c08f"));
         assert!(reg.iter().any(|d| d.id == "g502-hero"));
         assert!(reg.iter().any(|d| d.id == "g305"));
+    }
+
+    #[test]
+    fn g733_usb_charging_interface_merges_with_lightspeed_dongle() {
+        let reg = load_registry();
+        let g733_state = G733State {
+            connected: false,
+            usb_charging_connected: true,
+            ..Default::default()
+        };
+        let g403_state = G403State::default();
+
+        // Both 0ab6 and 0ab5 plugged in -> single g733 card preferring Lightspeed.
+        let usb_entry = resolve_usb_device(
+            &reg,
+            "046d",
+            "0ab6",
+            Some("G733 Gaming Headset Battery"),
+            &g733_state,
+            &g403_state,
+        );
+        let dongle_entry = resolve_usb_device(
+            &reg,
+            "046d",
+            "0ab5",
+            Some("G733 Gaming Headset"),
+            &g733_state,
+            &g403_state,
+        );
+        let merged = merge_detected_devices(vec![usb_entry.clone(), dongle_entry]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].id, "g733");
+        assert_eq!(merged[0].pid, "0ab5");
+        assert_eq!(merged[0].image_key, "g733");
+        assert_eq!(merged[0].connection, ConnectionKind::Lightspeed);
+        assert!(!merged[0].online);
+
+        // Only 0ab6 plugged in (no dongle) -> still single g733 card using USB connection.
+        let wired_only = merge_detected_devices(vec![usb_entry]);
+        assert_eq!(wired_only.len(), 1);
+        assert_eq!(wired_only[0].id, "g733");
+        assert_eq!(wired_only[0].pid, "0ab6");
+        assert_eq!(wired_only[0].image_key, "g733");
+        assert_eq!(wired_only[0].connection, ConnectionKind::Usb);
     }
 
     #[test]

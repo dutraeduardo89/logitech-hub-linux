@@ -150,6 +150,49 @@ async fn import_profile_from_file(path: String) -> Result<String, String> {
     .map_err(|e| format!("import task failed: {e}"))?
 }
 
+#[tauri::command]
+async fn get_startup_status() -> bool {
+    tokio::task::spawn_blocking(|| {
+        std::process::Command::new("systemctl")
+            .args(["--user", "is-enabled", "logitech-hub-linux.service"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false)
+}
+
+#[tauri::command]
+async fn set_startup_enabled(enabled: bool) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || {
+        let action = if enabled { "enable" } else { "disable" };
+        let output = std::process::Command::new("systemctl")
+            .args(["--user", action, "logitech-hub-linux.service"])
+            .output()
+            .map_err(|e| format!("failed to invoke systemctl: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("systemctl --user {action} failed: {}", stderr.trim()));
+        }
+
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let autostart_dir = home.join(".config/autostart");
+            let tray_desktop = autostart_dir.join("logitech-hub-linux-tray.desktop");
+            if enabled {
+                let _ = std::fs::create_dir_all(&autostart_dir);
+                let content = "[Desktop Entry]\nType=Application\nName=Logitech Hub Linux Tray\nExec=logihub tray\nIcon=logitech-hub-linux\nTerminal=false\nX-GNOME-Autostart-enabled=true\n";
+                let _ = std::fs::write(&tray_desktop, content);
+            } else {
+                let _ = std::fs::remove_file(&tray_desktop);
+            }
+        }
+        Ok(enabled)
+    })
+    .await
+    .map_err(|e| format!("startup task failed: {e}"))?
+}
+
 fn main() {
     // SAFETY: Called at process start on the single main thread before spawning threads or initializing GTK/WebKit.
     unsafe {
@@ -189,7 +232,9 @@ fn main() {
             get_snapshot,
             dispatch_ipc,
             export_profile_to_file,
-            import_profile_from_file
+            import_profile_from_file,
+            get_startup_status,
+            set_startup_enabled
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Logitech Hub Linux GUI");
