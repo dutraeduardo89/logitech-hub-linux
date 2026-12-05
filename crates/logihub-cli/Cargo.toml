@@ -1,0 +1,16 @@
+[package]
+name = "logihub-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "logihub"
+path = "src/main.rs"
+
+[dependencies]
+logihub-core = { path = "../logihub-core" }
+logihub-daemon = { path = "../logihub-daemon" }
+logihub-tray = { path = "../logihub-tray" }
+clap.workspace = true
+serde_json.workspace = true

@@ -1,6 +1,6 @@
 /target
 /ui/node_modules
 /ui/dist
-/crates/pineapple-gui/gen
+/crates/logihub-gui/gen
 *.swp
 .env

@@ -26,7 +26,7 @@ fi
 npm --prefix "${ROOT_DIR}/ui" run build
 
 echo "Building Logitech Hub Linux release binaries..."
-cargo build --release -p pineapple-cli -p pineapple-gui
+cargo build --release -p logihub-cli -p logihub-gui
 
 mkdir -p "${BIN_DIR}" "${SYSTEMD_USER_DIR}" "${APPS_DIR}" "${ICONS_DIR}" "${ICONS_PNG_256}" "${ICONS_PNG_128}"
 
@@ -35,7 +35,7 @@ install -m 0755 "target/release/logihub-gui" "${BIN_DIR}/logihub-gui"
 ln -sf "${BIN_DIR}/logihub" "${BIN_DIR}/logitech-hub"
 
 install -m 0644 "assets/logitech-hub-linux.png" "${ICONS_PNG_256}/logitech-hub-linux.png"
-install -m 0644 "crates/pineapple-gui/icons/128x128.png" "${ICONS_PNG_128}/logitech-hub-linux.png"
+install -m 0644 "crates/logihub-gui/icons/128x128.png" "${ICONS_PNG_128}/logitech-hub-linux.png"
 rm -f "${ICONS_DIR}/logitech-hub-linux.svg"
 install -m 0644 "assets/logitech-hub-linux.desktop" "${APPS_DIR}/logitech-hub-linux.desktop"
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then

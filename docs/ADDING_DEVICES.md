@@ -1,6 +1,6 @@
 # Adding New Logitech Devices
 
-Logitech Hub Linux separates hardware communication into modular backend traits inside `crates/pineapple-daemon/src/devices.rs`.
+Logitech Hub Linux separates hardware communication into modular backend traits inside `crates/logihub-daemon/src/devices.rs`.
 
 ## Steps
 
@@ -8,7 +8,7 @@ Logitech Hub Linux separates hardware communication into modular backend traits 
    Add the device's USB Vendor/Product ID (`046d:<PID>`) to `assets/70-logitech-hub-linux.rules` for both `hidraw` and `usb` subsystems.
 
 2. **Register the device descriptor**
-   Add a `[[device]]` entry in `assets/devices.toml` (with `vid`, `pid`, `id`, `name`, `category`, `connection`, `image_key`, `capabilities`) and optionally in `DeviceRegistry::with_defaults()` inside `crates/pineapple-daemon/src/devices.rs`. Any unrecognized `046d:*` device is already auto-detected with a generic fallback.
+   Add a `[[device]]` entry in `assets/devices.toml` (with `vid`, `pid`, `id`, `name`, `category`, `connection`, `image_key`, `capabilities`) and optionally in `DeviceRegistry::with_defaults()` inside `crates/logihub-daemon/src/devices.rs`. Any unrecognized `046d:*` device is already auto-detected with a generic fallback.
 
 3. **Implement the appropriate backend trait**
    - **Mice** (`G502`, `G305`, etc.): reuse `ratbagd` over D-Bus (`org.freedesktop.ratbag1`) by matching the `usb:046d:<pid>` prefix and implementing `MouseDevice` / `RgbDevice`.

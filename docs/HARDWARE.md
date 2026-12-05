@@ -29,7 +29,7 @@ Logitech Hub Linux auto-detects connected `046d:*` peripherals via `assets/devic
 - Discovered on `org.freedesktop.ratbag1` by `Model` prefix `usb:046d:c08f` (or `Name` containing `G403`).
 - Exposes onboard profile slots, up to 5 DPI resolution stages (`100..=25600` DPI), `ReportRate` (`125`/`250`/`500`/`1000` Hz), programmable buttons (`G1`–`G6`), and 2 native RGB LEDs (`org.freedesktop.ratbag1.Led`).
 - Every write commits via `Device.Commit()` and immediately persists into `~/.config/logitech-hub-linux/config.toml`.
-- `Resolution` D-Bus property may be encoded as `u32` or `(u32, u32)` wrapped in `v` depending on `ratbagd` version; `pineapple-daemon` handles both.
+- `Resolution` D-Bus property may be encoded as `u32` or `(u32, u32)` wrapped in `v` depending on `ratbagd` version; `logihub-daemon` handles both.
 
 ## udev Rules
 
