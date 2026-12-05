@@ -38,6 +38,10 @@
 - [x] Replaced `iced` GUI with Tauri v2 + React + TypeScript + Tailwind CSS desktop app (`feat/tauri-ghub-ui`)
 - [x] Official transparent WebP product photos (`assets/devices/g403.webp`, `assets/devices/g733.webp`), interactive HSV color picker, horizontal DPI stage track, G1–G6 mouse button callouts, and zero-RAM exit on close
 
+## Phase 7 (v0.4.1 & v0.5.0) — Stabilization, Accurate Charging Telemetry & Public Open-Source Launch
+- [x] Instant G733 power-off fast-verify burst (~1.5s), rate-limited EMA battery filter, AMD WebKitGTK rendering fix, custom Tux + G logo, and Factory Reset (`v0.4.1`)
+- [x] G HUB startup splash screen, lightweight software-safe animations, clutter-free workspace, charging voltage compensation + time-to-full estimation, and public open-source launch as `logitech-hub-linux` (`v0.5.0`)
+
 ## Testing Status
 - `pineapple-core`: 6 unit tests (config load/save/corruption fallback, IPC JSON round-trips).
 - `pineapple-daemon`: 26 unit/integration tests (IPC server, battery smoothing/curve/drain/calibration, G403 validation, app auto-switcher, registry, notification hysteresis, profile apply).

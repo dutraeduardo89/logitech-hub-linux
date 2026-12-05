@@ -2614,7 +2614,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pineapple-cli"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "clap",
  "pineapple-core",
@@ -2625,7 +2625,7 @@ dependencies = [
 
 [[package]]
 name = "pineapple-core"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2635,7 +2635,7 @@ dependencies = [
 
 [[package]]
 name = "pineapple-daemon"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "futures-util",
  "hidapi",
@@ -2653,7 +2653,7 @@ dependencies = [
 
 [[package]]
 name = "pineapple-gui"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "pineapple-core",
  "serde",
@@ -2665,7 +2665,7 @@ dependencies = [
 
 [[package]]
 name = "pineapple-tray"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "ksni",
  "pineapple-core",

@@ -57,10 +57,15 @@ pub fn format_g733_line(state: &TrayState) -> String {
     if let Some(mins) = g733.battery.estimated_minutes {
         let hours = mins / 60;
         let rem_mins = mins % 60;
-        if hours > 0 {
-            format!("G733: {pct} ({charging}) • ~{hours}h {rem_mins}m left")
+        let suffix = if g733.battery.charging == ChargingState::Charging {
+            "to full"
         } else {
-            format!("G733: {pct} ({charging}) • ~{rem_mins}m left")
+            "left"
+        };
+        if hours > 0 {
+            format!("G733: {pct} ({charging}) • ~{hours}h {rem_mins}m {suffix}")
+        } else {
+            format!("G733: {pct} ({charging}) • ~{rem_mins}m {suffix}")
         }
     } else {
         format!("G733: {pct} ({charging})")

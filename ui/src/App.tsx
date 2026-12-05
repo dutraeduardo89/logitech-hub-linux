@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { WifiOff } from "lucide-react";
 import { DeviceDetail } from "./components/DeviceDetail";
 import { HomeGrid } from "./components/HomeGrid";
 import { SettingsModal } from "./components/SettingsModal";
-import { StatusBar } from "./components/StatusBar";
+import { SplashScreen } from "./components/SplashScreen";
 import { TopBar } from "./components/TopBar";
 import {
   dispatchIpc,
@@ -31,9 +32,10 @@ export default function App() {
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [showOffline, setShowOffline] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [toast, setToast] = useState<string | null>(
-    "Connecting to logihub daemon..."
-  );
+  const [toast, setToast] = useState<string | null>(null);
+  const [initialLoaded, setInitialLoaded] = useState(false);
+  const [splashFading, setSplashFading] = useState(false);
+  const [splashVisible, setSplashVisible] = useState(true);
 
   const refreshSnapshot = useCallback(async () => {
     try {
@@ -52,16 +54,44 @@ export default function App() {
           ) {
             return null;
           }
-          return null;
+          return prev;
         });
-      } else if (snap.error) {
-        setToast(snap.error);
       }
-    } catch (err) {
+    } catch {
       setDaemonOnline(false);
-      setToast(String(err));
+    } finally {
+      setInitialLoaded(true);
     }
   }, []);
+
+  // Snappy G HUB splash screen (~550ms min, capped at 850ms max, then smooth fade out).
+  useEffect(() => {
+    let fadeTimer: number | undefined;
+    let hideTimer: number | undefined;
+    const minDelay = window.setTimeout(() => {
+      if (initialLoaded) {
+        setSplashFading(true);
+        hideTimer = window.setTimeout(() => setSplashVisible(false), 280);
+      }
+    }, 550);
+    const maxCap = window.setTimeout(() => {
+      setSplashFading(true);
+      fadeTimer = window.setTimeout(() => setSplashVisible(false), 280);
+    }, 850);
+    return () => {
+      window.clearTimeout(minDelay);
+      window.clearTimeout(maxCap);
+      if (fadeTimer) window.clearTimeout(fadeTimer);
+      if (hideTimer) window.clearTimeout(hideTimer);
+    };
+  }, [initialLoaded]);
+
+  // Auto-dismiss transient action feedback pills so the workspace stays clean.
+  useEffect(() => {
+    if (!toast) return;
+    const id = window.setTimeout(() => setToast(null), 2400);
+    return () => window.clearTimeout(id);
+  }, [toast]);
 
   useEffect(() => {
     void refreshSnapshot();
@@ -194,6 +224,32 @@ export default function App() {
         onOpenSettings={() => setSettingsOpen(true)}
       />
 
+      {/* Only show a subtle disconnect banner when the daemon is actually offline */}
+      {initialLoaded && !daemonOnline && (
+        <div className="px-5 py-2 bg-[#FF4D6D]/10 border-b border-[#FF4D6D]/30 flex items-center justify-between text-xs text-[#FF8FA3] animate-ghub-view">
+          <div className="flex items-center gap-2">
+            <WifiOff className="w-3.5 h-3.5 shrink-0" />
+            <span>
+              Background service disconnected — start{" "}
+              <code className="px-1.5 py-0.5 rounded bg-black/40 text-white font-mono text-[11px]">
+                logihub daemon
+              </code>{" "}
+              or{" "}
+              <code className="px-1.5 py-0.5 rounded bg-black/40 text-white font-mono text-[11px]">
+                systemctl --user start logitech-hub-linux.service
+              </code>
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void refreshSnapshot()}
+            className="px-2.5 py-1 rounded bg-[#FF4D6D]/20 hover:bg-[#FF4D6D]/30 text-white text-[11px] font-semibold cursor-pointer active:scale-[0.97] transition-transform"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
       {selectedDevice ? (
         <DeviceDetail
           device={selectedDevice}
@@ -274,11 +330,15 @@ export default function App() {
         />
       )}
 
-      <StatusBar
-        daemonOnline={daemonOnline}
-        activeProfile={status.active_profile}
-        toast={toast}
-      />
+      {toast && (
+        <div className="fixed bottom-4 right-5 z-40 px-3.5 py-2 rounded-lg bg-[#14141A] border border-[#2C2C38] text-xs text-[#E4E4EC] animate-ghub-view pointer-events-none">
+          {toast}
+        </div>
+      )}
+
+      {splashVisible && (
+        <SplashScreen fadingOut={splashFading} ready={initialLoaded} />
+      )}
 
       <SettingsModal
         open={settingsOpen}

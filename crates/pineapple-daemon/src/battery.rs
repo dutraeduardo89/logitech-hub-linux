@@ -83,6 +83,26 @@ pub fn percentage_to_voltage(pct: u8) -> u16 {
     LIPO_CURVE[0].0
 }
 
+/// Compensates raw USB-C charging voltage for Li-Po CC/CV internal-resistance overpotential.
+///
+/// Plugging in USB-C raises terminal voltage by ~110 mV during constant-current charging,
+/// tapering linearly to 0 mV as constant-voltage current tapers near 4200 mV.
+pub fn compensate_charging_mv(raw_mv: u16) -> u16 {
+    const CC_OFFSET_MV: u32 = 110;
+    const CV_TAPER_START_MV: u32 = 4050;
+    const CV_FULL_MV: u32 = 4200;
+
+    let mv = u32::from(raw_mv);
+    let offset = if mv <= CV_TAPER_START_MV {
+        CC_OFFSET_MV
+    } else if mv >= CV_FULL_MV {
+        0
+    } else {
+        (CC_OFFSET_MV * (CV_FULL_MV - mv)) / (CV_FULL_MV - CV_TAPER_START_MV)
+    };
+    raw_mv.saturating_sub(offset as u16)
+}
+
 /// Explicit per-device connection lifecycle state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DeviceLifecycle {
@@ -145,6 +165,7 @@ pub struct BatteryEngine {
     ema_mv: Option<f32>,
     seed_pct: Option<u8>,
     drain_history: VecDeque<(Instant, u8)>,
+    charge_history: VecDeque<(Instant, u8)>,
     last_valid: BatteryState,
     last_charging: ChargingState,
     consecutive_invalid: u8,
@@ -163,6 +184,7 @@ impl BatteryEngine {
             ema_mv: None,
             seed_pct: None,
             drain_history: VecDeque::new(),
+            charge_history: VecDeque::new(),
             last_valid: BatteryState::default(),
             last_charging: ChargingState::Unknown,
             consecutive_invalid: 0,
@@ -209,40 +231,48 @@ impl BatteryEngine {
 
         self.consecutive_invalid = 0;
 
-        // Flush EMA and monotonic floor immediately on charger plug/unplug transitions.
+        // Flush EMA and rate history on charger plug/unplug transitions,
+        // while preserving last_valid.percentage for smooth continuity without artificial jumps.
         if self.last_charging != ChargingState::Unknown && raw.charging != self.last_charging {
             self.ema_mv = None;
             self.drain_history.clear();
-            self.last_valid.percentage = None;
+            self.charge_history.clear();
             self.seed_pct = None;
         }
         self.last_charging = raw.charging;
 
         let is_charging_or_full =
             matches!(raw.charging, ChargingState::Charging | ChargingState::Full);
+        let effective_mv = if raw.charging == ChargingState::Charging {
+            compensate_charging_mv(raw.voltage_mv)
+        } else {
+            raw.voltage_mv
+        };
 
         // Adopt persisted seed on first reading after brief reconnect if within sane range.
         if self.ema_mv.is_none()
             && !is_charging_or_full
             && let Some(seed) = self.seed_pct.take()
         {
-            let raw_pct = voltage_to_percentage(raw.voltage_mv);
+            let raw_pct = voltage_to_percentage(effective_mv);
             if raw_pct.abs_diff(seed) <= SEED_MAX_DIFF_PCT {
                 let seed_mv = f32::from(percentage_to_voltage(seed));
                 self.ema_mv =
-                    Some(seed_mv * (1.0 - EMA_ALPHA) + f32::from(raw.voltage_mv) * EMA_ALPHA);
+                    Some(seed_mv * (1.0 - EMA_ALPHA) + f32::from(effective_mv) * EMA_ALPHA);
                 self.last_valid.percentage = Some(seed);
             }
         }
 
         let ema = match self.ema_mv {
-            Some(prev) => prev * (1.0 - EMA_ALPHA) + f32::from(raw.voltage_mv) * EMA_ALPHA,
-            None => f32::from(raw.voltage_mv),
+            Some(prev) => prev * (1.0 - EMA_ALPHA) + f32::from(effective_mv) * EMA_ALPHA,
+            None => f32::from(effective_mv),
         };
         self.ema_mv = Some(ema);
 
         let smoothed_mv = ema.round() as u16;
-        let candidate_pct = if raw.charging == ChargingState::Full {
+        let candidate_pct = if raw.charging == ChargingState::Full
+            || (raw.charging == ChargingState::Charging && raw.voltage_mv >= 4195)
+        {
             100
         } else {
             voltage_to_percentage(smoothed_mv)
@@ -253,15 +283,13 @@ impl BatteryEngine {
             None => candidate_pct,
             Some(prev_pct) => {
                 if raw.charging == ChargingState::Full {
-                    if smoothed_mv >= 4150 || prev_pct >= 99 {
-                        100
-                    } else {
-                        (prev_pct + 1).min(100)
-                    }
+                    100
                 } else if raw.charging == ChargingState::Charging {
                     let next_up = (prev_pct + 1).min(100);
                     let up_threshold_mv = f32::from(percentage_to_voltage(next_up));
-                    if candidate_pct > prev_pct && ema >= up_threshold_mv {
+                    if (candidate_pct == 100 && raw.voltage_mv >= 4195)
+                        || (candidate_pct > prev_pct && ema >= up_threshold_mv)
+                    {
                         next_up
                     } else {
                         prev_pct
@@ -278,24 +306,41 @@ impl BatteryEngine {
             }
         };
 
-        let estimated_minutes = if !is_charging_or_full {
-            self.drain_history.push_back((now, percentage));
-            if self.drain_history.len() > 240 {
-                self.drain_history.pop_front();
+        let estimated_minutes = match raw.charging {
+            ChargingState::Full => {
+                self.drain_history.clear();
+                self.charge_history.clear();
+                None
             }
-            Some(self.estimate_remaining_minutes(
-                now,
-                percentage,
-                leds_enabled,
-                calibrated_rated_mins,
-            ))
-        } else {
-            self.drain_history.clear();
-            None
+            ChargingState::Charging => {
+                self.drain_history.clear();
+                if percentage >= 100 {
+                    None
+                } else {
+                    self.charge_history.push_back((now, percentage));
+                    if self.charge_history.len() > 240 {
+                        self.charge_history.pop_front();
+                    }
+                    Some(self.estimate_minutes_to_full(now, percentage))
+                }
+            }
+            ChargingState::Discharging | ChargingState::Unknown => {
+                self.charge_history.clear();
+                self.drain_history.push_back((now, percentage));
+                if self.drain_history.len() > 240 {
+                    self.drain_history.pop_front();
+                }
+                Some(self.estimate_remaining_minutes(
+                    now,
+                    percentage,
+                    leds_enabled,
+                    calibrated_rated_mins,
+                ))
+            }
         };
 
         self.last_valid = BatteryState {
-            voltage_mv: Some(smoothed_mv),
+            voltage_mv: Some(raw.voltage_mv),
             percentage: Some(percentage),
             charging: raw.charging,
             estimated_minutes,
@@ -322,6 +367,7 @@ impl BatteryEngine {
     pub fn on_disconnect(&mut self) -> BatteryState {
         self.ema_mv = None;
         self.drain_history.clear();
+        self.charge_history.clear();
         self.last_valid = BatteryState::default();
         self.last_charging = ChargingState::Unknown;
         self.consecutive_invalid = 0;
@@ -380,6 +426,38 @@ impl BatteryEngine {
         let weight = 0.25 + 0.75 * ramp;
         ((f64::from(measured) * weight) + (f64::from(baseline) * (1.0 - weight))).round() as u32
     }
+
+    /// Estimates minutes remaining until 100% charge using a two-stage CC/CV baseline
+    /// blended with observed charging rate once >= 5 minutes have elapsed.
+    fn estimate_minutes_to_full(&self, now: Instant, current_pct: u8) -> u32 {
+        let pct = current_pct.min(100);
+        if pct >= 100 {
+            return 0;
+        }
+        let cc_pct = 80u8.saturating_sub(pct);
+        let cv_pct = 100u8.saturating_sub(pct.max(80));
+        let baseline = (f64::from(cc_pct) * 1.5 + f64::from(cv_pct) * 2.2)
+            .round()
+            .max(2.0) as u32;
+
+        let Some((first_time, first_pct)) = self.charge_history.front().copied() else {
+            return baseline;
+        };
+        let Some(elapsed) = now.checked_duration_since(first_time) else {
+            return baseline;
+        };
+        if elapsed < MIN_ESTIMATE_SPAN || pct <= first_pct {
+            return baseline;
+        }
+        let gained = u64::from(pct - first_pct);
+        let elapsed_mins = elapsed.as_secs() / 60;
+        if elapsed_mins == 0 {
+            return baseline;
+        }
+        let remaining_pct = u64::from(100 - pct);
+        let measured = ((remaining_pct * elapsed_mins) / gained).max(1) as u32;
+        ((f64::from(measured) * 0.6) + (f64::from(baseline) * 0.4)).round() as u32
+    }
 }
 
 #[cfg(test)]
@@ -408,12 +486,15 @@ mod tests {
         let mut engine = BatteryEngine::new();
         let t0 = Instant::now();
 
+        // Charging at 4150 mV -> compensated 4113 mV (~93%) and provides time-to-full estimate.
         let (conn, chg) = engine.record_reading(raw(4150, ChargingState::Charging), t0, true);
         assert!(conn);
         assert_eq!(chg.voltage_mv, Some(4150));
-        assert_eq!(chg.estimated_minutes, None);
+        assert!(chg.estimated_minutes.is_some());
+        let chg_pct = chg.percentage.unwrap();
+        assert!((90..=96).contains(&chg_pct));
 
-        // Unplugging must flush 4150 mV immediately so 3920 mV is reported without lag.
+        // Unplugging flushes EMA immediately and transitions smoothly without jumping upward.
         let (conn2, dis) = engine.record_reading(
             raw(3920, ChargingState::Discharging),
             t0 + Duration::from_secs(15),
@@ -421,8 +502,8 @@ mod tests {
         );
         assert!(conn2);
         assert_eq!(dis.voltage_mv, Some(3920));
-        assert_eq!(dis.percentage, Some(70));
-        assert_eq!(dis.estimated_minutes, Some(840)); // 70% of 1200m
+        assert_eq!(dis.percentage, Some(chg_pct - 1));
+        assert!(dis.estimated_minutes.is_some());
     }
 
     #[test]
@@ -567,14 +648,47 @@ mod tests {
         );
         assert!(s2.percentage.unwrap() <= 70);
 
-        // Switching to Charging flushes monotonic cap and allows percentage to rise.
+        // Switching to Charging flushes EMA and allows percentage to step upward cleanly with time-to-full.
         let (_, s3) = engine.record_reading(
-            raw(4070, ChargingState::Charging),
+            raw(4120, ChargingState::Charging),
             t0 + Duration::from_secs(30),
             true,
         );
-        assert_eq!(s3.percentage, Some(90));
-        assert_eq!(s3.estimated_minutes, None);
+        assert_eq!(s3.percentage, Some(71));
+        assert!(s3.estimated_minutes.is_some());
+    }
+
+    #[test]
+    fn charging_voltage_compensation_prevents_plug_in_jump_and_estimates_time_to_full() {
+        // CC phase subtracts 110 mV; CV phase tapers smoothly to 0 mV at 4200 mV.
+        assert_eq!(compensate_charging_mv(3930), 3820);
+        assert_eq!(compensate_charging_mv(4050), 3940);
+        assert_eq!(compensate_charging_mv(4200), 4200);
+
+        let mut engine = BatteryEngine::new();
+        let t0 = Instant::now();
+
+        // Discharging at 3826 mV (~53%).
+        let (_, dis) = engine.record_reading(raw(3826, ChargingState::Discharging), t0, true);
+        assert_eq!(dis.percentage, Some(53));
+
+        // Plugging USB-C jumps raw mV by +110 mV (to 3936 mV); compensation keeps % stable at 53%!
+        let (_, chg) = engine.record_reading(
+            raw(3936, ChargingState::Charging),
+            t0 + Duration::from_secs(15),
+            true,
+        );
+        assert_eq!(chg.percentage, Some(53));
+        assert!(chg.estimated_minutes.is_some());
+
+        // Hardware reporting Full snaps reliably to 100% and clears time-to-full.
+        let (_, full) = engine.record_reading(
+            raw(4190, ChargingState::Full),
+            t0 + Duration::from_secs(30),
+            true,
+        );
+        assert_eq!(full.percentage, Some(100));
+        assert_eq!(full.estimated_minutes, None);
     }
 
     #[test]
