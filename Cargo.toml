@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/pineapple-core",
-    "crates/pineapple-daemon",
-    "crates/pineapple-cli",
-    "crates/pineapple-tray",
-    "crates/pineapple-gui",
+    "crates/logihub-core",
+    "crates/logihub-daemon",
+    "crates/logihub-cli",
+    "crates/logihub-tray",
+    "crates/logihub-gui",
 ]
 
 [workspace.package]

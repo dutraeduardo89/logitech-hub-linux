@@ -37,11 +37,11 @@ Logitech Hub Linux uses a declarative device catalog ([assets/devices.toml](asse
 
 | Device | USB ID | Verification Status | Supported Features |
 |---|---|---|---|
-| **Logitech G733 LIGHTSPEED** | `046d:0ab5` | **Officially Live-Verified** | Native HID++ 2.0 battery %, voltage (mV), charging compensation, runtime & time-to-full, sidetone, auto-off timeout, dual-zone RGB (`fixed`, `breathing`, `cycle`, `battery_reactive`, `off`), PipeWire audio/mic control |
-| **Logitech G403 HERO** | `046d:c08f` | **Officially Live-Verified** | Native `ratbagd` DPI stages (100–25,600), active DPI, polling rate (125–1000 Hz), onboard profiles, G1–G6 button remapping, native RGB lighting |
+| **Logitech G733 LIGHTSPEED** | `046d:0ab5` + `046d:0ab6` | **Officially Live-Verified** | Native HID++ 2.0 battery %, voltage (mV), charging compensation, runtime & time-to-full, unified wired USB-C charging (`0ab6`), sidetone, auto-off timeout, dual-zone RGB (`fixed`, `breathing`, `cycle`, `battery_reactive`, `off`), PipeWire audio/mic control |
+| **Logitech G403 HERO** | `046d:c08f` | **Officially Live-Verified** | Native `ratbagd` DPI stages (100–25,600), active DPI, polling rate (125–1000 Hz), onboard profiles, G1–G6 button remapping, dual-zone RGB lighting |
 | G502 HERO / LIGHTSPEED, G305, G PRO X SUPERLIGHT, G PRO X Wireless, G535, G915, G203 | `046d:*` | Built-in Catalog + Generic Fallback | Auto-detected via `assets/devices.toml`; community testing & PRs welcome |
 
-> **Hardware Note (G733 USB-C):** The G733's USB-C port is wired strictly for charging (no USB data lines). Keep the headset powered on while charging to monitor live `%` and time-to-full over the LIGHTSPEED dongle. See [docs/HARDWARE.md](docs/HARDWARE.md).
+> **Hardware Note (G733 USB-C):** When plugged into USB-C, the G733 enumerates its wired charging interface (`046d:0ab6`), which Logitech Hub Linux automatically unifies with the LIGHTSPEED dongle (`046d:0ab5`) into a single device card with live charging status. See [docs/HARDWARE.md](docs/HARDWARE.md).
 
 ---
 
@@ -113,11 +113,11 @@ Configuration is persisted in `~/.config/logitech-hub-linux/config.toml`.
 
 ## Architecture
 
-- **`crates/pineapple-core`**: Shared models, TOML config, error types, and versioned JSON-over-Unix-Socket IPC (`$XDG_RUNTIME_DIR/logitech-hub-linux.sock`).
-- **`crates/pineapple-daemon`**: Tokio hardware service, HID++ 2.0 G733 backend, `ratbagd` D-Bus G403 backend, PipeWire (`wpctl`) audio controller, smart battery engine, D-Bus notifications, and `/proc/*/comm` auto-profile watcher.
-- **`crates/pineapple-cli`**: Unified `logihub` entrypoint (`cli` + `daemon` + `tray`).
-- **`crates/pineapple-tray`**: Lightweight StatusNotifierItem system tray (`ksni`).
-- **`crates/pineapple-gui` + `ui/`**: Authentic G HUB-inspired Tauri v2 + React + TypeScript + Tailwind CSS desktop app.
+- **`crates/logihub-core`**: Shared models, TOML config, error types, and versioned JSON-over-Unix-Socket IPC (`$XDG_RUNTIME_DIR/logitech-hub-linux.sock`).
+- **`crates/logihub-daemon`**: Tokio hardware service, HID++ 2.0 G733 backend, `ratbagd` D-Bus G403 backend, PipeWire (`wpctl`) audio controller, smart battery engine, D-Bus notifications, and `/proc/*/comm` auto-profile watcher.
+- **`crates/logihub-cli`**: Unified `logihub` entrypoint (`cli` + `daemon` + `tray`).
+- **`crates/logihub-tray`**: Lightweight StatusNotifierItem system tray (`ksni`).
+- **`crates/logihub-gui` + `ui/`**: Authentic G HUB-inspired Tauri v2 + React + TypeScript + Tailwind CSS desktop app.
 
 ---
 
