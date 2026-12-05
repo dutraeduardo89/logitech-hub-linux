@@ -10,7 +10,7 @@ use zbus::zvariant::Value;
 const NOTIFY_BUS: &str = "org.freedesktop.Notifications";
 const NOTIFY_PATH: &str = "/org/freedesktop/Notifications";
 const NOTIFY_IFACE: &str = "org.freedesktop.Notifications";
-const HYSTERESIS_PCT: u8 = 5;
+const HYSTERESIS_PCT: u8 = 8;
 
 /// Battery threshold or power-state alert to present to the desktop user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,7 +87,7 @@ impl NotificationTracker {
                 if settings.notify_full && pct >= 100 && !self.sent_full {
                     self.sent_full = true;
                     alerts.push(BatteryAlert::Full);
-                } else if pct < 98 {
+                } else if pct < 95 {
                     self.sent_full = false;
                 }
             }

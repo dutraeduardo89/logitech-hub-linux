@@ -207,7 +207,11 @@ export function HomeGrid({
                 <span className="text-[11px] text-[#7E7E8A] truncate pr-2">
                   {isG733
                     ? dev.online
-                      ? formatRemainingTime(g733Bat.estimated_minutes)
+                      ? g733Bat.charging === "charging"
+                        ? "Charging via USB-C"
+                        : g733Bat.charging === "full"
+                          ? "Fully Charged"
+                          : formatRemainingTime(g733Bat.estimated_minutes)
                       : "Powered off"
                     : isG403
                       ? dev.online && status.g403.polling_rate_hz

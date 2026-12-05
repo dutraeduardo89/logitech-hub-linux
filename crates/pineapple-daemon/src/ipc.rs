@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use pineapple_core::error::PineappleError;
 use pineapple_core::ipc::{IPC_PROTOCOL_VERSION, IpcCommand, IpcPayload, IpcRequest, IpcResponse};
-use pineapple_core::models::RgbConfig;
+use pineapple_core::models::{ButtonMapping, RgbConfig};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{RwLock, watch};
@@ -203,7 +203,16 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
                     .await;
             match res {
                 Ok(Ok(())) => {
-                    state.write().await.status.g733.sidetone = Some(clamped);
+                    let mut guard = state.write().await;
+                    guard.status.g733.sidetone = Some(clamped);
+                    let active = guard.config.active_profile.clone();
+                    if let Some(p) = guard.config.profiles.get_mut(&active) {
+                        p.headset.sidetone = clamped;
+                    }
+                    if let Err(err) = guard.config.save_to_path(&guard.config_path) {
+                        warn!(error = %err, "failed to persist G733 sidetone");
+                    }
+                    guard.publish_status();
                     IpcResponse::ok(IpcPayload::Ack)
                 }
                 Ok(Err(err)) => error_to_ipc(err),
@@ -217,7 +226,16 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
             .await;
             match res {
                 Ok(Ok(())) => {
-                    state.write().await.status.g733.inactive_timeout_min = Some(minutes);
+                    let mut guard = state.write().await;
+                    guard.status.g733.inactive_timeout_min = Some(minutes);
+                    let active = guard.config.active_profile.clone();
+                    if let Some(p) = guard.config.profiles.get_mut(&active) {
+                        p.headset.inactive_timeout_min = minutes;
+                    }
+                    if let Err(err) = guard.config.save_to_path(&guard.config_path) {
+                        warn!(error = %err, "failed to persist G733 inactive timeout");
+                    }
+                    guard.publish_status();
                     IpcResponse::ok(IpcPayload::Ack)
                 }
                 Ok(Err(err)) => error_to_ipc(err),
@@ -289,35 +307,57 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
             IpcResponse::ok(IpcPayload::Ack)
         }
         IpcCommand::SetG403Dpi { dpi } => {
-            handle_g403_op(state, async move {
-                RatbagG403Backend::new().set_active_dpi(dpi).await
-            })
+            handle_g403_op(
+                state,
+                async move { RatbagG403Backend::new().set_active_dpi(dpi).await },
+                move |guard| {
+                    persist_g403_active_dpi(guard, dpi);
+                },
+            )
             .await
         }
         IpcCommand::SetG403DpiStages { stages } => {
-            handle_g403_op(state, async move {
-                RatbagG403Backend::new().set_dpi_stages(&stages).await
-            })
+            let stages_for_persist = stages.clone();
+            handle_g403_op(
+                state,
+                async move { RatbagG403Backend::new().set_dpi_stages(&stages).await },
+                move |guard| {
+                    persist_g403_dpi_stages(guard, stages_for_persist);
+                },
+            )
             .await
         }
         IpcCommand::SetG403PollingRate { rate_hz } => {
-            handle_g403_op(state, async move {
-                RatbagG403Backend::new().set_polling_rate(rate_hz).await
-            })
+            handle_g403_op(
+                state,
+                async move { RatbagG403Backend::new().set_polling_rate(rate_hz).await },
+                move |guard| {
+                    persist_g403_polling_rate(guard, rate_hz);
+                },
+            )
             .await
         }
         IpcCommand::SetG403Profile { index } => {
-            handle_g403_op(state, async move {
-                RatbagG403Backend::new().set_onboard_profile(index).await
-            })
+            handle_g403_op(
+                state,
+                async move { RatbagG403Backend::new().set_onboard_profile(index).await },
+                |_| {},
+            )
             .await
         }
         IpcCommand::SetG403Button { index, action } => {
-            handle_g403_op(state, async move {
-                RatbagG403Backend::new()
-                    .set_button_mapping(index, &action)
-                    .await
-            })
+            let action_for_persist = action.clone();
+            handle_g403_op(
+                state,
+                async move {
+                    RatbagG403Backend::new()
+                        .set_button_mapping(index, &action)
+                        .await
+                },
+                move |guard| {
+                    persist_g403_button(guard, index, action_for_persist);
+                },
+            )
             .await
         }
         IpcCommand::SetOutputVolume { volume } => {
@@ -447,18 +487,67 @@ where
     }
 }
 
-async fn handle_g403_op<F>(state: &Arc<RwLock<DaemonState>>, op: F) -> IpcResponse
+pub(crate) fn persist_g403_active_dpi(guard: &mut DaemonState, dpi: u16) {
+    guard.status.g403.active_dpi = Some(dpi);
+    if let Some(profile) = guard.config.profiles.get_mut(&guard.config.active_profile) {
+        profile.mouse.active_dpi = dpi;
+    }
+    if let Err(err) = guard.config.save_to_path(&guard.config_path) {
+        warn!(error = %err, "failed to persist G403 active DPI");
+    }
+}
+
+pub(crate) fn persist_g403_dpi_stages(guard: &mut DaemonState, stages: Vec<u16>) {
+    guard.status.g403.dpi_stages = stages.clone();
+    if let Some(profile) = guard.config.profiles.get_mut(&guard.config.active_profile) {
+        profile.mouse.dpi_stages = stages;
+        if let Some(active) = guard.status.g403.active_dpi {
+            profile.mouse.active_dpi = active;
+        }
+    }
+    if let Err(err) = guard.config.save_to_path(&guard.config_path) {
+        warn!(error = %err, "failed to persist G403 DPI stages");
+    }
+}
+
+pub(crate) fn persist_g403_polling_rate(guard: &mut DaemonState, rate_hz: u16) {
+    guard.status.g403.polling_rate_hz = Some(rate_hz);
+    if let Some(profile) = guard.config.profiles.get_mut(&guard.config.active_profile) {
+        profile.mouse.polling_rate_hz = rate_hz;
+    }
+    if let Err(err) = guard.config.save_to_path(&guard.config_path) {
+        warn!(error = %err, "failed to persist G403 polling rate");
+    }
+}
+
+pub(crate) fn persist_g403_button(guard: &mut DaemonState, index: u8, action: String) {
+    if let Some(profile) = guard.config.profiles.get_mut(&guard.config.active_profile) {
+        if let Some(existing) = profile.mouse.buttons.iter_mut().find(|b| b.index == index) {
+            existing.action = action;
+        } else {
+            profile.mouse.buttons.push(ButtonMapping { index, action });
+        }
+    }
+    if let Err(err) = guard.config.save_to_path(&guard.config_path) {
+        warn!(error = %err, "failed to persist G403 button mapping");
+    }
+}
+
+async fn handle_g403_op<F, P>(state: &Arc<RwLock<DaemonState>>, op: F, persist: P) -> IpcResponse
 where
     F: std::future::Future<Output = Result<(), PineappleError>>,
+    P: FnOnce(&mut DaemonState),
 {
     match op.await {
         Ok(()) => {
-            if let Ok(mut refreshed) = RatbagG403Backend::new().read_state().await {
-                let mut guard = state.write().await;
+            let refreshed_opt = RatbagG403Backend::new().read_state().await.ok();
+            let mut guard = state.write().await;
+            if let Some(mut refreshed) = refreshed_opt {
                 refreshed.rgb = guard.status.g403.rgb.clone();
                 guard.status.g403 = refreshed;
-                guard.publish_status();
             }
+            persist(&mut guard);
+            guard.publish_status();
             IpcResponse::ok(IpcPayload::Ack)
         }
         Err(err) => error_to_ipc(err),
@@ -722,6 +811,20 @@ mod tests {
         assert!(!prof.headset.rgb.battery_reactive);
         assert_eq!(prof.mouse.rgb.effect, RgbEffect::Breathing);
         assert_eq!(prof.mouse.rgb.color_hex, "#00B8FC");
+
+        // Verify G403 DPI, stages, polling rate, and buttons persist to config.toml too.
+        persist_g403_dpi_stages(&mut state, vec![400, 1200, 2400]);
+        persist_g403_active_dpi(&mut state, 1200);
+        persist_g403_polling_rate(&mut state, 500);
+        persist_g403_button(&mut state, 5, "dpi_cycle_down".into());
+
+        let reloaded2 = AppConfig::load_from_path(&config_path).0;
+        let prof2 = reloaded2.profiles.get(&reloaded2.active_profile).unwrap();
+        assert_eq!(prof2.mouse.dpi_stages, vec![400, 1200, 2400]);
+        assert_eq!(prof2.mouse.active_dpi, 1200);
+        assert_eq!(prof2.mouse.polling_rate_hz, 500);
+        assert_eq!(prof2.mouse.buttons.len(), 1);
+        assert_eq!(prof2.mouse.buttons[0].action, "dpi_cycle_down");
 
         let _ = fs::remove_dir_all(&dir);
     }
