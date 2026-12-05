@@ -1,6 +1,6 @@
 [Unit]
 Description=Logitech Hub Linux Hardware Daemon
-Documentation=https://github.com/dutraeduardo89/pineapple-hub
+Documentation=https://github.com/dutraeduardo89/logitech-hub-linux
 After=graphical-session.target
 
 [Service]

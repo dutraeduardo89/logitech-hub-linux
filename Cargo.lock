@@ -2069,6 +2069,65 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "logihub-cli"
+version = "0.5.1"
+dependencies = [
+ "clap",
+ "logihub-core",
+ "logihub-daemon",
+ "logihub-tray",
+ "serde_json",
+]
+
+[[package]]
+name = "logihub-core"
+version = "0.5.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "logihub-daemon"
+version = "0.5.1"
+dependencies = [
+ "futures-util",
+ "hidapi",
+ "libc",
+ "logihub-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml 0.8.23",
+ "tracing",
+ "tracing-subscriber",
+ "udev",
+ "zbus",
+]
+
+[[package]]
+name = "logihub-gui"
+version = "0.5.1"
+dependencies = [
+ "logihub-core",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tokio",
+]
+
+[[package]]
+name = "logihub-tray"
+version = "0.5.1"
+dependencies = [
+ "ksni",
+ "logihub-core",
+]
+
+[[package]]
 name = "markup5ever"
 version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2611,65 +2670,6 @@ name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
-
-[[package]]
-name = "pineapple-cli"
-version = "0.5.1"
-dependencies = [
- "clap",
- "pineapple-core",
- "pineapple-daemon",
- "pineapple-tray",
- "serde_json",
-]
-
-[[package]]
-name = "pineapple-core"
-version = "0.5.1"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "pineapple-daemon"
-version = "0.5.1"
-dependencies = [
- "futures-util",
- "hidapi",
- "libc",
- "pineapple-core",
- "serde",
- "serde_json",
- "tokio",
- "toml 0.8.23",
- "tracing",
- "tracing-subscriber",
- "udev",
- "zbus",
-]
-
-[[package]]
-name = "pineapple-gui"
-version = "0.5.1"
-dependencies = [
- "pineapple-core",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tokio",
-]
-
-[[package]]
-name = "pineapple-tray"
-version = "0.5.1"
-dependencies = [
- "ksni",
- "pineapple-core",
-]
 
 [[package]]
 name = "pkg-config"

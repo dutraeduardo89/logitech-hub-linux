@@ -3,11 +3,11 @@
 ## Phase 1 — Foundation, G733 Battery & CLI
 - [x] Environment inspection & private GitHub repository (`main` / `develop`)
 - [x] Cargo workspace structure & crate stubs (`feat/workspace-setup`)
-- [x] `pineapple-core` models, TOML config, error types, IPC protocol
-- [x] udev rules (`assets/70-pineapple-hub.rules`) & systemd user unit (`systemd/pineapple-hub.service`)
-- [x] `pineapple-daemon` Unix socket IPC server (`feat/ipc-protocol`)
+- [x] `logihub-core` models, TOML config, error types, IPC protocol
+- [x] udev rules (`assets/70-logitech-hub-linux.rules`) & systemd user unit (`systemd/logitech-hub-linux.service`)
+- [x] `logihub-daemon` Unix socket IPC server (`feat/ipc-protocol`)
 - [x] G733 HID++ 2.0 battery engine, smoothing, discharge estimation (`feat/g733-battery-engine`)
-- [x] `pineapple-cli` IPC client & battery/status commands (`feat/cli`)
+- [x] `logihub-cli` IPC client & battery/status commands (`feat/cli`)
 
 ## Phase 2 — G403, OpenRGB, Notifications & Profiles
 - [x] `ratbagd` D-Bus integration via `zbus` (`feat/g403-ratbag-dbus`)
@@ -16,8 +16,8 @@
 - [x] Persistent profile switching & validation (`feat/profiles`)
 
 ## Phase 3 — System Tray & Desktop GUI
-- [x] `pineapple-tray` with `ksni` (`feat/tray`)
-- [x] `pineapple-gui` with `iced` (`feat/desktop-gui`)
+- [x] `logihub-tray` with `ksni` (`feat/tray`)
+- [x] `logihub-gui` desktop app (`feat/desktop-gui`)
 
 ## Phase 4 (v0.2.0) — Logitech Hub Linux, Audio Parity & G HUB UI
 - [x] G733 power-transition flush, offline debounce, and baseline runtime estimation (`fix/g733-state-and-battery`)
@@ -38,14 +38,15 @@
 - [x] Replaced `iced` GUI with Tauri v2 + React + TypeScript + Tailwind CSS desktop app (`feat/tauri-ghub-ui`)
 - [x] Official transparent WebP product photos (`assets/devices/g403.webp`, `assets/devices/g733.webp`), interactive HSV color picker, horizontal DPI stage track, G1–G6 mouse button callouts, and zero-RAM exit on close
 
-## Phase 7 (v0.4.1 & v0.5.0) — Stabilization, Accurate Charging Telemetry & Public Open-Source Launch
+## Phase 7 (v0.4.1 – v0.5.1) — Stabilization, Accurate Charging Telemetry & Public Open-Source Launch
 - [x] Instant G733 power-off fast-verify burst (~1.5s), rate-limited EMA battery filter, AMD WebKitGTK rendering fix, custom Tux + G logo, and Factory Reset (`v0.4.1`)
 - [x] G HUB startup splash screen, lightweight software-safe animations, clutter-free workspace, charging voltage compensation + time-to-full estimation, and public open-source launch as `logitech-hub-linux` (`v0.5.0`)
+- [x] G733 inlined image fix, unified `046d:0ab6` USB-C charging interface, official G HUB `INACTIVE` card behavior, zero-spam battery notifications, LIGHTSYNC zones/brightness/rate ms, accessibility, and full `logihub-*` workspace rebrand (`v0.5.1`)
 
 ## Testing Status
-- `pineapple-core`: 6 unit tests (config load/save/corruption fallback, IPC JSON round-trips).
-- `pineapple-daemon`: 26 unit/integration tests (IPC server, battery smoothing/curve/drain/calibration, G403 validation, app auto-switcher, registry, notification hysteresis, profile apply).
-- `pineapple-cli`: 2 unit tests (IPC client round-trip, missing socket error).
-- `pineapple-tray`: 2 unit tests (tray label, G733/G403 menu lines, icon state).
-- `pineapple-gui`: 2 unit tests (DPI CSV parser, remaining time formatting).
+- `logihub-core`: 7 unit tests (config load/save/corruption fallback, legacy RGB TOML compatibility, IPC JSON round-trips).
+- `logihub-daemon`: 35 unit/integration tests (IPC server, battery smoothing/curve/drain/charging/calibration, G403 validation, G733 HID++ encoding, app auto-switcher, unified `0ab5`/`0ab6` registry, spam-proof notification hysteresis, profile apply).
+- `logihub-cli`: 2 unit tests (IPC client round-trip, missing socket error).
+- `logihub-tray`: 2 unit tests (tray label, G733/G403 menu lines, icon state).
+- `logihub-gui`: 2 unit tests (DPI CSV parser, remaining time formatting).
 - Live hardware verified: G733 HID++ battery (`83% / 4021 mV`), G403 HERO `ratbagd` DPI/stages/polling rate/profile switching.

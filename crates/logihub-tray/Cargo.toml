@@ -1,0 +1,13 @@
+[package]
+name = "logihub-tray"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "logihub-tray"
+path = "src/main.rs"
+
+[dependencies]
+logihub-core = { path = "../logihub-core" }
+ksni.workspace = true
