@@ -3,6 +3,7 @@ import {
   BatteryCharging,
   BatteryFull,
   BatteryLow,
+  Info,
   SlidersHorizontal,
   Sun,
   SunDim,
@@ -11,7 +12,7 @@ import {
 } from "lucide-react";
 import {
   deviceImageUrl,
-  formatRemainingTime,
+  formatBatteryStatus,
   type DetectedDevice,
   type DeviceStatus,
 } from "../types";
@@ -86,7 +87,7 @@ export function HomeGrid({
   }
 
   return (
-    <main className="flex-1 overflow-y-auto flex items-center justify-center p-8">
+    <main className="flex-1 overflow-y-auto flex items-center justify-center p-8 animate-ghub-view">
       <div className="flex flex-wrap items-center justify-center gap-6 max-w-6xl w-full">
         {visible.map((dev) => {
           const isG733 = dev.id === "g733";
@@ -115,10 +116,10 @@ export function HomeGrid({
                   onSelectDevice(dev);
                 }
               }}
-              className={`group relative w-[310px] h-[400px] rounded-xl bg-[#141418] hover:bg-[#1A1A20] border transition-all duration-200 flex flex-col justify-between p-5 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-[#00B8FC] ${
+              className={`group relative w-[310px] h-[400px] rounded-xl bg-[#141418] hover:bg-[#1A1A20] border transition-all duration-200 flex flex-col justify-between p-5 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-[#00B8FC] hover:-translate-y-1 active:scale-[0.99] ${
                 dev.online
-                  ? "border-[#26262E] hover:border-[#3A3A48]"
-                  : "border-[#1D1D24] opacity-70 hover:opacity-95"
+                  ? "border-[#26262E] hover:border-[#00B8FC]/45"
+                  : "border-[#1D1D24] opacity-75 hover:opacity-95 hover:border-[#343440]"
               }`}
             >
               {/* Top Meta: Name + Telemetry Icons */}
@@ -207,20 +208,28 @@ export function HomeGrid({
 
               {/* Bottom Bar: Runtime hint on left + G HUB quick action icons on right */}
               <div className="flex items-center justify-between pt-1 z-10">
-                <span className="text-[11px] text-[#7E7E8A] truncate pr-2">
-                  {isG733
-                    ? dev.online
-                      ? g733Bat.charging === "charging"
-                        ? "Charging via USB-C"
-                        : g733Bat.charging === "full"
-                          ? "Fully Charged"
-                          : formatRemainingTime(g733Bat.estimated_minutes)
-                      : "Powered off"
-                    : isG403
-                      ? dev.online && status.g403.polling_rate_hz
-                        ? `${status.g403.polling_rate_hz} Hz • Slot ${(status.g403.active_profile ?? 0) + 1}`
-                        : "Disconnected"
-                      : `${dev.vid}:${dev.pid}`}
+                <span className="text-[11px] text-[#7E7E8A] truncate pr-2 flex items-center gap-1.5">
+                  {isG733 ? (
+                    dev.online ? (
+                      formatBatteryStatus(g733Bat)
+                    ) : (
+                      <span
+                        className="inline-flex items-center gap-1"
+                        title="G733 USB-C is charge-only (no USB data). Keep the headset powered on while charging to monitor live % and time-to-full."
+                      >
+                        <span>Powered off</span>
+                        <Info className="w-3 h-3 text-[#00B8FC]/80 shrink-0" />
+                      </span>
+                    )
+                  ) : isG403 ? (
+                    dev.online && status.g403.polling_rate_hz ? (
+                      `${status.g403.polling_rate_hz} Hz • Slot ${(status.g403.active_profile ?? 0) + 1}`
+                    ) : (
+                      "Disconnected"
+                    )
+                  ) : (
+                    `${dev.vid}:${dev.pid}`
+                  )}
                 </span>
 
                 <div className="flex items-center gap-1.5">

@@ -148,6 +148,21 @@ export function formatRemainingTime(minutes: number | null): string {
   return h > 0 ? `~${h}h ${m}m left` : `~${m}m left`;
 }
 
+export function formatTimeToFull(minutes: number | null): string {
+  if (minutes === null || minutes === undefined) return "Charging via USB-C";
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  return h > 0 ? `~${h}h ${m}m to full` : `~${m}m to full`;
+}
+
+export function formatBatteryStatus(battery: BatteryState): string {
+  if (battery.charging === "full") return "Fully Charged";
+  if (battery.charging === "charging") {
+    return formatTimeToFull(battery.estimated_minutes);
+  }
+  return formatRemainingTime(battery.estimated_minutes);
+}
+
 export function formatActionLabel(action: string): string {
   switch (action) {
     case "button 1":
