@@ -2,7 +2,7 @@
 Type=Application
 Name=Logitech Hub Linux
 Comment=Open-source peripheral manager for Logitech G733 and G403 HERO
-Exec=env WEBKIT_DISABLE_DMABUF_RENDERER=1 logihub-gui
+Exec=env WEBKIT_DISABLE_DMABUF_RENDERER=1 WEBKIT_DISABLE_COMPOSITING_MODE=1 logihub-gui
 Icon=logitech-hub-linux
 Terminal=false
 Categories=Utility;HardwareSettings;

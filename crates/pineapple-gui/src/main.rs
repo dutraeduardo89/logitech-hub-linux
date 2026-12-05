@@ -13,7 +13,7 @@ use pineapple_core::ipc::{
 };
 use pineapple_core::models::DeviceStatus;
 use serde::Serialize;
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 
 #[derive(Debug, Clone, Serialize)]
 struct SnapshotDto {
@@ -151,15 +151,24 @@ async fn import_profile_from_file(path: String) -> Result<String, String> {
 }
 
 fn main() {
-    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
-        // SAFETY: Called at process start on the single main thread before spawning threads or initializing GTK/WebKit.
-        unsafe {
+    // SAFETY: Called at process start on the single main thread before spawning threads or initializing GTK/WebKit.
+    unsafe {
+        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
             std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
+        if std::env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE").is_none() {
+            std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
         }
     }
 
     tauri::Builder::default()
         .setup(|app| {
+            if let Some(win) = app.get_webview_window("main")
+                && let Ok(icon) =
+                    tauri::image::Image::from_bytes(include_bytes!("../icons/128x128.png"))
+            {
+                let _ = win.set_icon(icon);
+            }
             let handle = app.handle().clone();
             std::thread::spawn(move || {
                 let socket = default_socket_path();

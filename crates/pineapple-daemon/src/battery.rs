@@ -7,7 +7,11 @@ use pineapple_core::models::{BatteryState, ChargingState};
 
 use crate::g733::G733RawBattery;
 
-const SMOOTHING_WINDOW: usize = 14;
+/// Exponential moving average smoothing factor for Li-Po voltage telemetry.
+/// Absorbs +/-20 mV transient ADC spikes without introducing permanent percentage offset.
+const EMA_ALPHA: f32 = 0.15;
+/// Maximum deviation (%) for adopting a persisted battery seed on brief reconnects.
+const SEED_MAX_DIFF_PCT: u8 = 12;
 /// Consecutive failed HID++ probes or invalid frames required before marking the headset offline.
 pub const OFFLINE_FAILURE_THRESHOLD: u8 = 3;
 const MIN_VALID_MV: u16 = 2800;
@@ -55,6 +59,28 @@ pub fn voltage_to_percentage(mv: u16) -> u8 {
     }
 
     0
+}
+
+/// Converts a 0-100 percentage back to its nominal Li-Po voltage anchor in millivolts.
+pub fn percentage_to_voltage(pct: u8) -> u16 {
+    let clamped = pct.min(100);
+    if clamped == 0 {
+        return LIPO_CURVE[0].0;
+    }
+    if clamped == 100 {
+        return LIPO_CURVE[LIPO_CURVE.len() - 1].0;
+    }
+    for pair in LIPO_CURVE.windows(2) {
+        let (v0, p0) = pair[0];
+        let (v1, p1) = pair[1];
+        if clamped >= p0 && clamped <= p1 {
+            let dv = u32::from(v1 - v0);
+            let dp = u32::from(p1 - p0);
+            let offset = u32::from(clamped - p0);
+            return (u32::from(v0) + (offset * dv) / dp) as u16;
+        }
+    }
+    LIPO_CURVE[0].0
 }
 
 /// Explicit per-device connection lifecycle state machine.
@@ -116,7 +142,8 @@ impl DeviceLifecycle {
 /// Stateful battery telemetry processor handling power transitions, glitches, and drain estimation.
 #[derive(Debug)]
 pub struct BatteryEngine {
-    voltages: VecDeque<u16>,
+    ema_mv: Option<f32>,
+    seed_pct: Option<u8>,
     drain_history: VecDeque<(Instant, u8)>,
     last_valid: BatteryState,
     last_charging: ChargingState,
@@ -133,12 +160,23 @@ impl BatteryEngine {
     /// Creates an empty `BatteryEngine` with no prior readings.
     pub fn new() -> Self {
         Self {
-            voltages: VecDeque::with_capacity(SMOOTHING_WINDOW),
+            ema_mv: None,
+            seed_pct: None,
             drain_history: VecDeque::new(),
             last_valid: BatteryState::default(),
             last_charging: ChargingState::Unknown,
             consecutive_invalid: 0,
         }
+    }
+
+    /// Seeds the last persisted stable battery `%` so brief reconnects do not jump wildly.
+    pub fn seed_persisted_percentage(&mut self, pct: u8) {
+        self.seed_pct = Some(pct.min(100));
+    }
+
+    /// Returns the number of consecutive failed probes currently accumulated (`0..3`).
+    pub fn pending_failures(&self) -> u8 {
+        self.consecutive_invalid
     }
 
     /// Processes a raw battery reading at `now` and returns `(is_connected, BatteryState)`.
@@ -171,35 +209,73 @@ impl BatteryEngine {
 
         self.consecutive_invalid = 0;
 
-        // Flush voltage moving average and monotonic floor immediately on charger plug/unplug transitions.
+        // Flush EMA and monotonic floor immediately on charger plug/unplug transitions.
         if self.last_charging != ChargingState::Unknown && raw.charging != self.last_charging {
-            self.voltages.clear();
+            self.ema_mv = None;
             self.drain_history.clear();
             self.last_valid.percentage = None;
+            self.seed_pct = None;
         }
         self.last_charging = raw.charging;
 
-        if self.voltages.len() == SMOOTHING_WINDOW {
-            self.voltages.pop_front();
-        }
-        self.voltages.push_back(raw.voltage_mv);
-
-        let sum: u32 = self.voltages.iter().map(|&v| u32::from(v)).sum();
-        let smoothed_mv = (sum / self.voltages.len() as u32) as u16;
         let is_charging_or_full =
             matches!(raw.charging, ChargingState::Charging | ChargingState::Full);
-        let raw_pct = if raw.charging == ChargingState::Full {
+
+        // Adopt persisted seed on first reading after brief reconnect if within sane range.
+        if self.ema_mv.is_none()
+            && !is_charging_or_full
+            && let Some(seed) = self.seed_pct.take()
+        {
+            let raw_pct = voltage_to_percentage(raw.voltage_mv);
+            if raw_pct.abs_diff(seed) <= SEED_MAX_DIFF_PCT {
+                let seed_mv = f32::from(percentage_to_voltage(seed));
+                self.ema_mv =
+                    Some(seed_mv * (1.0 - EMA_ALPHA) + f32::from(raw.voltage_mv) * EMA_ALPHA);
+                self.last_valid.percentage = Some(seed);
+            }
+        }
+
+        let ema = match self.ema_mv {
+            Some(prev) => prev * (1.0 - EMA_ALPHA) + f32::from(raw.voltage_mv) * EMA_ALPHA,
+            None => f32::from(raw.voltage_mv),
+        };
+        self.ema_mv = Some(ema);
+
+        let smoothed_mv = ema.round() as u16;
+        let candidate_pct = if raw.charging == ChargingState::Full {
             100
         } else {
             voltage_to_percentage(smoothed_mv)
         };
-        // Enforce monotonic discharging so voltage bounce never makes displayed % jump upward.
-        let percentage = if !is_charging_or_full {
-            self.last_valid
-                .percentage
-                .map_or(raw_pct, |prev| raw_pct.min(prev))
-        } else {
-            raw_pct
+
+        // Threshold deadband + 1%-per-step rate limiter + strict monotonic discharging.
+        let percentage = match self.last_valid.percentage {
+            None => candidate_pct,
+            Some(prev_pct) => {
+                if raw.charging == ChargingState::Full {
+                    if smoothed_mv >= 4150 || prev_pct >= 99 {
+                        100
+                    } else {
+                        (prev_pct + 1).min(100)
+                    }
+                } else if raw.charging == ChargingState::Charging {
+                    let next_up = (prev_pct + 1).min(100);
+                    let up_threshold_mv = f32::from(percentage_to_voltage(next_up));
+                    if candidate_pct > prev_pct && ema >= up_threshold_mv {
+                        next_up
+                    } else {
+                        prev_pct
+                    }
+                } else {
+                    let next_down = prev_pct.saturating_sub(1);
+                    let down_threshold_mv = f32::from(percentage_to_voltage(next_down));
+                    if candidate_pct < prev_pct && ema <= down_threshold_mv + 0.5 {
+                        next_down
+                    } else {
+                        prev_pct
+                    }
+                }
+            }
         };
 
         let estimated_minutes = if !is_charging_or_full {
@@ -244,7 +320,7 @@ impl BatteryEngine {
 
     /// Clears all cached telemetry and smoothing buffers when the headset powers off or disconnects.
     pub fn on_disconnect(&mut self) -> BatteryState {
-        self.voltages.clear();
+        self.ema_mv = None;
         self.drain_history.clear();
         self.last_valid = BatteryState::default();
         self.last_charging = ChargingState::Unknown;
@@ -404,9 +480,9 @@ mod tests {
         assert_eq!(s1.percentage, Some(80));
         assert_eq!(s1.estimated_minutes, Some(1392));
 
-        // 30 minutes later at 70%: fill smoothing window so smoothed_mv settles to 3920 mV.
+        // 30 minutes later: feed 3920 mV samples so EMA converges and rate-limiter steps smoothly to 70%.
         let mut last = s1;
-        for i in 1..=(SMOOTHING_WINDOW as u64) {
+        for i in 1..=35u64 {
             let (_, st) = engine.record_reading(
                 raw(3920, ChargingState::Discharging),
                 t0 + Duration::from_secs(1800 + i),
@@ -425,19 +501,51 @@ mod tests {
 
         let (conn, valid) = engine.record_reading(raw(3920, ChargingState::Discharging), t0, true);
         assert!(conn);
+        assert_eq!(engine.pending_failures(), 0);
 
         let (c1, s1) = engine.record_probe_failure();
         assert!(c1);
+        assert_eq!(engine.pending_failures(), 1);
         assert_eq!(s1, valid);
 
         let (c2, s2) = engine.record_probe_failure();
         assert!(c2);
+        assert_eq!(engine.pending_failures(), 2);
         assert_eq!(s2, valid);
 
         // 3rd consecutive failure transitions offline and clears cached telemetry.
         let (c3, s3) = engine.record_probe_failure();
         assert!(!c3);
+        assert_eq!(engine.pending_failures(), 0);
         assert_eq!(s3, BatteryState::default());
+    }
+
+    #[test]
+    fn deadband_rate_limit_and_persisted_seed_stabilize_percentage() {
+        let mut engine = BatteryEngine::new();
+        let t0 = Instant::now();
+
+        // Seed 70% from recent persisted state; brief reconnect noise at 76% (3962 mV) stays anchored at 70%.
+        engine.seed_persisted_percentage(70);
+        let (conn, s0) = engine.record_reading(raw(3962, ChargingState::Discharging), t0, true);
+        assert!(conn);
+        assert_eq!(s0.percentage, Some(70));
+
+        // Minor voltage wobble (< 18 mV deadband) never changes displayed %.
+        let (_, s1) = engine.record_reading(
+            raw(3908, ChargingState::Discharging),
+            t0 + Duration::from_secs(15),
+            true,
+        );
+        assert_eq!(s1.percentage, Some(70));
+
+        // Large drop steps down by AT MOST 1% per update (rate-limited).
+        let (_, s2) = engine.record_reading(
+            raw(3650, ChargingState::Discharging),
+            t0 + Duration::from_secs(30),
+            true,
+        );
+        assert_eq!(s2.percentage, Some(69));
     }
 
     #[test]

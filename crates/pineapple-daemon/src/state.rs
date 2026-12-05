@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use pineapple_core::config::AppConfig;
 use pineapple_core::models::DeviceStatus;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 /// Central runtime state owned by `logihub-daemon`.
 #[derive(Debug)]
@@ -17,6 +17,8 @@ pub struct DaemonState {
     pub status: DeviceStatus,
     /// Broadcast channel pushing `DeviceStatus` snapshots to subscribed IPC clients.
     pub events_tx: broadcast::Sender<DeviceStatus>,
+    /// Optional wakeup sender to trigger an immediate G733 fast-verify probe (e.g. on HID++ `0x05`).
+    pub g733_wake_tx: Option<mpsc::Sender<()>>,
 }
 
 impl DaemonState {
@@ -33,6 +35,14 @@ impl DaemonState {
             config_path,
             status,
             events_tx,
+            g733_wake_tx: None,
+        }
+    }
+
+    /// Wakes the G733 poll loop immediately for fast-verify probing.
+    pub fn wake_g733_probe(&self) {
+        if let Some(tx) = &self.g733_wake_tx {
+            let _ = tx.try_send(());
         }
     }
 
