@@ -185,18 +185,21 @@ export function HomeGrid({
               </div>
 
               {/* Center Real Product Photo */}
-              <div className="relative flex-1 flex items-center justify-center my-2 overflow-hidden">
-                {dev.online && (
-                  <div
-                    className="pointer-events-none absolute w-40 h-40 rounded-full blur-3xl opacity-0 group-hover:opacity-20 transition-opacity duration-300"
-                    style={{ backgroundColor: glowColor }}
-                  />
-                )}
+              <div
+                className="relative flex-1 flex items-center justify-center my-2 overflow-hidden rounded-lg"
+                style={
+                  dev.online
+                    ? {
+                        background: `radial-gradient(circle at center, ${glowColor}1A 0%, transparent 65%)`,
+                      }
+                    : undefined
+                }
+              >
                 <img
                   src={deviceImageUrl(dev.image_key)}
                   alt={dev.name}
                   draggable={false}
-                  className={`max-h-[245px] max-w-[235px] object-contain drop-shadow-[0_14px_24px_rgba(0,0,0,0.75)] transition-transform duration-300 group-hover:scale-[1.05] ${
+                  className={`max-h-[245px] max-w-[235px] object-contain transition-transform duration-200 group-hover:scale-[1.04] ${
                     dev.online ? "" : "grayscale opacity-65"
                   }`}
                 />

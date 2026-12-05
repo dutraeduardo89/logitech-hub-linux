@@ -75,6 +75,8 @@ enum Command {
         #[command(subcommand)]
         action: ProfileAction,
     },
+    /// Reset all profiles, DPI, RGB, headset, and notification settings to factory defaults.
+    Reset,
     /// Run the background hardware daemon (`logihub daemon`).
     Daemon,
     /// Run the system tray indicator (`logihub tray`).
@@ -317,6 +319,7 @@ fn resolve_command(command: Command) -> Result<LocalOrIpc, String> {
                 .map_err(|err| format!("failed to read {}: {err}", file.display()))?;
             IpcCommand::ImportProfile { toml_data }
         }
+        Command::Reset => IpcCommand::ResetDefaults,
         Command::Daemon | Command::Tray => {
             unreachable!("handled before IPC resolution")
         }

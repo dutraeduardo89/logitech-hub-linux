@@ -150,6 +150,8 @@ pub enum IpcCommand {
         /// TOML-serialized `Profile` text.
         toml_data: String,
     },
+    /// Reset all profiles, device settings, and notifications to factory defaults and reapply.
+    ResetDefaults,
 }
 
 /// Top-level IPC response envelope returned by `pineapple-daemon`.

@@ -44,7 +44,16 @@ export default function App() {
         if (snap.profiles.length > 0) {
           setProfiles(snap.profiles);
         }
-        setToast(null);
+        setToast((prev) => {
+          if (
+            !snap.status.g733.connected &&
+            prev &&
+            (prev.includes("0x05") || prev.includes("G733"))
+          ) {
+            return null;
+          }
+          return null;
+        });
       } else if (snap.error) {
         setToast(snap.error);
       }
@@ -61,6 +70,16 @@ export default function App() {
       (nextStatus) => {
         setDaemonOnline(true);
         setStatus(nextStatus);
+        if (!nextStatus.g733.connected) {
+          setToast((prev) =>
+            prev &&
+            (prev.includes("0x05") ||
+              prev.includes("G733") ||
+              prev.includes("device_offline"))
+              ? null
+              : prev
+          );
+        }
       },
       (online) => {
         setDaemonOnline(online);
@@ -93,7 +112,12 @@ export default function App() {
         if (successMsg) setToast(successMsg);
         await refreshSnapshot();
       } catch (err) {
-        setToast(`Error: ${String(err)}`);
+        const msg = String(err);
+        if (msg.includes("0x05") || msg.includes("device_offline")) {
+          setToast("Device offline — command skipped");
+        } else {
+          setToast(`Error: ${msg}`);
+        }
       }
     },
     [refreshSnapshot]
@@ -282,6 +306,13 @@ export default function App() {
               return refreshSnapshot();
             })
             .catch((e) => setToast(`Import error: ${String(e)}`));
+        }}
+        onResetDefaults={() => {
+          void send(
+            { type: "reset_defaults" },
+            "Reset all settings & connected hardware to factory defaults"
+          );
+          setSettingsOpen(false);
         }}
       />
     </div>

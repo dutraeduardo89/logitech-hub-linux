@@ -6,6 +6,8 @@ BIN_DIR="${HOME}/.local/bin"
 SYSTEMD_USER_DIR="${HOME}/.config/systemd/user"
 APPS_DIR="${HOME}/.local/share/applications"
 ICONS_DIR="${HOME}/.local/share/icons/hicolor/scalable/apps"
+ICONS_PNG_256="${HOME}/.local/share/icons/hicolor/256x256/apps"
+ICONS_PNG_128="${HOME}/.local/share/icons/hicolor/128x128/apps"
 
 cd "${ROOT_DIR}"
 
@@ -26,14 +28,19 @@ npm --prefix "${ROOT_DIR}/ui" run build
 echo "Building Logitech Hub Linux release binaries..."
 cargo build --release -p pineapple-cli -p pineapple-gui
 
-mkdir -p "${BIN_DIR}" "${SYSTEMD_USER_DIR}" "${APPS_DIR}" "${ICONS_DIR}"
+mkdir -p "${BIN_DIR}" "${SYSTEMD_USER_DIR}" "${APPS_DIR}" "${ICONS_DIR}" "${ICONS_PNG_256}" "${ICONS_PNG_128}"
 
 install -m 0755 "target/release/logihub" "${BIN_DIR}/logihub"
 install -m 0755 "target/release/logihub-gui" "${BIN_DIR}/logihub-gui"
 ln -sf "${BIN_DIR}/logihub" "${BIN_DIR}/logitech-hub"
 
-install -m 0644 "assets/logitech-hub-linux.svg" "${ICONS_DIR}/logitech-hub-linux.svg"
+install -m 0644 "assets/logitech-hub-linux.png" "${ICONS_PNG_256}/logitech-hub-linux.png"
+install -m 0644 "crates/pineapple-gui/icons/128x128.png" "${ICONS_PNG_128}/logitech-hub-linux.png"
+rm -f "${ICONS_DIR}/logitech-hub-linux.svg"
 install -m 0644 "assets/logitech-hub-linux.desktop" "${APPS_DIR}/logitech-hub-linux.desktop"
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f -t "${HOME}/.local/share/icons/hicolor" || true
+fi
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "${APPS_DIR}" || true
 fi
@@ -51,7 +58,7 @@ Installed binaries to ${BIN_DIR}:
 
 Installed desktop launcher & icon:
   - ${APPS_DIR}/logitech-hub-linux.desktop
-  - ${ICONS_DIR}/logitech-hub-linux.svg
+  - ${ICONS_PNG_256}/logitech-hub-linux.png
 
 Installed user systemd unit:
   - ${SYSTEMD_USER_DIR}/logitech-hub-linux.service

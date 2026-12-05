@@ -67,26 +67,16 @@ export function TopBar({
             </span>
           </button>
         ) : (
-          <div className="flex items-center gap-3">
-            <svg
-              viewBox="0 0 32 32"
-              className="w-6 h-6 text-[#00B8FC] shrink-0"
-              fill="none"
-              aria-hidden="true"
-            >
-              <path
-                d="M23.5 9.5A10.5 10.5 0 1 0 26.5 16H17.5V20.5H22.2A6.3 6.3 0 1 1 20.2 12.6L23.5 9.5Z"
-                fill="currentColor"
-              />
-            </svg>
-            <div className="flex items-baseline gap-2">
-              <span className="text-sm font-bold tracking-[0.14em] text-white whitespace-nowrap">
-                G HUB
-              </span>
-              <span className="text-[11px] font-medium tracking-widest text-[#6E6E7A] uppercase whitespace-nowrap">
-                Linux
-              </span>
-            </div>
+          <div className="flex items-center gap-2.5">
+            <img
+              src="/logo-header.webp"
+              alt="Logitech Hub Linux"
+              draggable={false}
+              className="h-8 w-auto object-contain select-none"
+            />
+            <span className="text-[11px] font-semibold tracking-[0.16em] text-[#7E7E8A] uppercase whitespace-nowrap">
+              HUB
+            </span>
           </div>
         )}
       </div>

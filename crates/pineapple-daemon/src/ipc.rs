@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use pineapple_core::config::AppConfig;
 use pineapple_core::error::PineappleError;
 use pineapple_core::ipc::{IPC_PROTOCOL_VERSION, IpcCommand, IpcPayload, IpcRequest, IpcResponse};
 use pineapple_core::models::{ButtonMapping, RgbConfig};
@@ -215,7 +216,10 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
                     guard.publish_status();
                     IpcResponse::ok(IpcPayload::Ack)
                 }
-                Ok(Err(err)) => error_to_ipc(err),
+                Ok(Err(err)) => {
+                    state.read().await.wake_g733_probe();
+                    error_to_ipc(err)
+                }
                 Err(err) => IpcResponse::err("hardware_error", err.to_string()),
             }
         }
@@ -238,7 +242,10 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
                     guard.publish_status();
                     IpcResponse::ok(IpcPayload::Ack)
                 }
-                Ok(Err(err)) => error_to_ipc(err),
+                Ok(Err(err)) => {
+                    state.read().await.wake_g733_probe();
+                    error_to_ipc(err)
+                }
                 Err(err) => IpcResponse::err("hardware_error", err.to_string()),
             }
         }
@@ -300,6 +307,18 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
                 warn!(error = %err, "failed to persist imported profile");
             }
             guard.publish_status();
+            IpcResponse::ok(IpcPayload::Ack)
+        }
+        IpcCommand::ResetDefaults => {
+            let default_profile = {
+                let mut guard = state.write().await;
+                reset_state_to_defaults(&mut guard)
+            };
+            let warnings = apply_profile(&default_profile, state).await;
+            for w in warnings {
+                warn!(warning = %w, "non-fatal backend warning while resetting defaults");
+            }
+            state.read().await.publish_status();
             IpcResponse::ok(IpcPayload::Ack)
         }
         IpcCommand::Subscribe => {
@@ -422,7 +441,10 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
                             persist_rgb_in_state(&mut guard, "g733", normalized);
                             IpcResponse::ok(IpcPayload::Ack)
                         }
-                        Ok(Err(err)) => error_to_ipc(err),
+                        Ok(Err(err)) => {
+                            state.read().await.wake_g733_probe();
+                            error_to_ipc(err)
+                        }
                         Err(err) => IpcResponse::err("hardware_error", err.to_string()),
                     }
                 }
@@ -441,6 +463,57 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
             }
         }
     }
+}
+
+pub(crate) fn reset_state_to_defaults(guard: &mut DaemonState) -> pineapple_core::models::Profile {
+    let mut cfg = AppConfig::default();
+    if let Some(default_prof) = cfg.profiles.get_mut("default") {
+        default_prof.mouse.buttons = vec![
+            ButtonMapping {
+                index: 0,
+                action: "button 1".into(),
+            },
+            ButtonMapping {
+                index: 1,
+                action: "button 2".into(),
+            },
+            ButtonMapping {
+                index: 2,
+                action: "button 3".into(),
+            },
+            ButtonMapping {
+                index: 3,
+                action: "button 4".into(),
+            },
+            ButtonMapping {
+                index: 4,
+                action: "button 5".into(),
+            },
+            ButtonMapping {
+                index: 5,
+                action: "dpi_cycle_up".into(),
+            },
+        ];
+    }
+    let active_prof = cfg
+        .profiles
+        .get("default")
+        .cloned()
+        .expect("default profile always exists");
+    guard.config = cfg;
+    guard.status.active_profile = "default".to_string();
+    guard.status.active_auto_app = None;
+    guard.status.notifications = guard.config.notifications.clone();
+    guard.status.g733.rgb = active_prof.headset.rgb.clone();
+    guard.status.g403.rgb = active_prof.mouse.rgb.clone();
+    guard.status.g403.dpi_stages = active_prof.mouse.dpi_stages.clone();
+    guard.status.g403.active_dpi = Some(active_prof.mouse.active_dpi);
+    guard.status.g403.polling_rate_hz = Some(active_prof.mouse.polling_rate_hz);
+    if let Err(err) = guard.config.save_to_path(&guard.config_path) {
+        warn!(error = %err, "failed to persist factory default config");
+    }
+    guard.publish_status();
+    active_prof
 }
 
 pub(crate) fn persist_rgb_in_state(guard: &mut DaemonState, device: &str, config: RgbConfig) {
@@ -825,6 +898,19 @@ mod tests {
         assert_eq!(prof2.mouse.polling_rate_hz, 500);
         assert_eq!(prof2.mouse.buttons.len(), 1);
         assert_eq!(prof2.mouse.buttons[0].action, "dpi_cycle_down");
+
+        // Reset to factory defaults must restore clean default config and persist to disk.
+        let reset_prof = reset_state_to_defaults(&mut state);
+        assert_eq!(reset_prof.mouse.active_dpi, 800);
+        assert_eq!(reset_prof.mouse.polling_rate_hz, 1000);
+        assert_eq!(state.status.active_profile, "default");
+        assert_eq!(state.status.g403.active_dpi, Some(800));
+        let reloaded3 = AppConfig::load_from_path(&config_path).0;
+        let prof3 = reloaded3.profiles.get("default").unwrap();
+        assert_eq!(prof3.mouse.active_dpi, 800);
+        assert_eq!(prof3.mouse.polling_rate_hz, 1000);
+        assert_eq!(prof3.headset.sidetone, 20);
+        assert_eq!(prof3.headset.inactive_timeout_min, 15);
 
         let _ = fs::remove_dir_all(&dir);
     }

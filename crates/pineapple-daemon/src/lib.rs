@@ -18,7 +18,7 @@ mod rgb;
 mod state;
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pineapple_core::config::{AppConfig, default_config_path};
 use pineapple_core::error::PineappleError;
@@ -74,6 +74,8 @@ pub async fn run_daemon() {
     let (usb_tx, usb_rx) = mpsc::channel(16);
     let (mouse_tx, mouse_rx) = mpsc::channel(16);
     let (hotplug_tx, mut hotplug_rx) = mpsc::channel::<HotplugEvent>(32);
+
+    state.write().await.g733_wake_tx = Some(usb_tx.clone());
 
     spawn_udev_monitor(hotplug_tx.clone(), shutdown_rx.clone());
     let ratbag_mon_task = tokio::spawn(run_ratbag_monitor(hotplug_tx, shutdown_rx.clone()));
@@ -151,6 +153,9 @@ async fn run_g733_poll_loop(
     let mut engine = BatteryEngine::new();
     let cal_path = default_calibration_path();
     let mut cal_store = BatteryCalibrationStore::load_from_path(&cal_path);
+    if let Some(seed) = cal_store.recent_battery_seed(unix_epoch_secs(), 1800) {
+        engine.seed_persisted_percentage(seed);
+    }
     let mut lifecycle = DeviceLifecycle::default();
     let mut notifier = NotificationTracker::new();
     let mut was_connected = false;
@@ -158,12 +163,15 @@ async fn run_g733_poll_loop(
 
     loop {
         if !first_tick {
-            let probe_delay =
-                if lifecycle != DeviceLifecycle::Online && is_usb_device_present("046d", "0ab5") {
-                    Duration::from_millis(2500)
-                } else {
-                    poll_interval
-                };
+            let probe_delay = if engine.pending_failures() > 0 {
+                // Fast-verify burst: confirm power-off within ~1.2-1.6s instead of 45s.
+                Duration::from_millis(600)
+            } else if lifecycle != DeviceLifecycle::Online && is_usb_device_present("046d", "0ab5")
+            {
+                Duration::from_millis(2500)
+            } else {
+                poll_interval
+            };
             tokio::select! {
                 _ = tokio::time::sleep(probe_delay) => {}
                 Some(()) = hotplug_rx.recv() => {
@@ -217,9 +225,20 @@ async fn run_g733_poll_loop(
                     leds_enabled,
                     calibrated_total,
                 );
-                if is_connected && let Some(obs_rate) = engine.observed_minutes_per_percent(now) {
-                    cal_store.record_sample(cal_key, obs_rate);
-                    cal_store.save_to_path(&cal_path);
+                if is_connected {
+                    let mut cal_dirty = false;
+                    if let Some(obs_rate) = engine.observed_minutes_per_percent(now) {
+                        cal_store.record_sample(cal_key, obs_rate);
+                        cal_dirty = true;
+                    }
+                    if let Some(pct) = battery.percentage
+                        && cal_store.record_stable_battery(pct, unix_epoch_secs())
+                    {
+                        cal_dirty = true;
+                    }
+                    if cal_dirty {
+                        cal_store.save_to_path(&cal_path);
+                    }
                 }
                 let should_sync = if is_connected {
                     lifecycle.on_activity(now)
@@ -323,6 +342,9 @@ async fn run_g733_poll_loop(
                 let (still_connected, battery) = engine.record_probe_failure();
                 if !still_connected {
                     lifecycle.on_disconnect();
+                    if let Some(seed) = cal_store.recent_battery_seed(unix_epoch_secs(), 1800) {
+                        engine.seed_persisted_percentage(seed);
+                    }
                     let mut guard = state.write().await;
                     let changed = guard.status.g733.connected
                         || guard.status.g733.battery != BatteryState::default();
@@ -551,6 +573,13 @@ async fn wait_for_shutdown_signal() {
     {
         let _ = tokio::signal::ctrl_c().await;
     }
+}
+
+fn unix_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn should_apply_battery_reactive(

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Download, Upload, X } from "lucide-react";
+import { Download, RotateCcw, Upload, X } from "lucide-react";
 import type { NotificationSettings } from "../types";
 
 interface SettingsModalProps {
@@ -12,6 +12,7 @@ interface SettingsModalProps {
   onSaveNotifications: (settings: NotificationSettings) => void;
   onExportProfile: () => void;
   onImportProfile: (path: string) => void;
+  onResetDefaults: () => void;
 }
 
 const MILESTONES = [75, 50, 25, 10, 5];
@@ -26,12 +27,15 @@ export function SettingsModal({
   onSaveNotifications,
   onExportProfile,
   onImportProfile,
+  onResetDefaults,
 }: SettingsModalProps) {
   const [draft, setDraft] = useState<NotificationSettings>(notifications);
   const [importPath, setImportPath] = useState("");
+  const [confirmReset, setConfirmReset] = useState(false);
 
   useEffect(() => {
     setDraft(notifications);
+    setConfirmReset(false);
   }, [notifications, open]);
 
   if (!open) return null;
@@ -46,7 +50,7 @@ export function SettingsModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-6"
+      className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-6"
       onClick={onClose}
     >
       <div
@@ -207,6 +211,54 @@ export function SettingsModal({
                 Save Notification Settings
               </button>
             </div>
+          </div>
+
+          {/* Factory Reset Safety Net */}
+          <div className="pt-4 border-t border-[#22222B] space-y-3">
+            <div className="text-xs font-semibold uppercase tracking-wider text-[#FF4D6D]">
+              Factory Reset
+            </div>
+            {!confirmReset ? (
+              <div className="flex items-center justify-between gap-4">
+                <div className="text-[11px] text-[#8A8A96]">
+                  Restore default profiles, DPI stages, RGB lighting, sidetone,
+                  auto-off, button mappings, and notifications.
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setConfirmReset(true)}
+                  className="h-9 px-3.5 rounded-md bg-[#FF4D6D]/15 hover:bg-[#FF4D6D]/25 border border-[#FF4D6D]/40 text-[#FF4D6D] text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Reset to Defaults</span>
+                </button>
+              </div>
+            ) : (
+              <div className="p-3 rounded-lg bg-[#FF4D6D]/10 border border-[#FF4D6D]/40 space-y-2.5">
+                <div className="text-xs text-white font-medium">
+                  Reset all settings and connected devices to factory defaults?
+                </div>
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmReset(false)}
+                    className="h-8 px-3 rounded-md bg-[#1C1C24] hover:bg-[#262630] border border-[#2E2E3A] text-xs text-[#D1D1DA] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmReset(false);
+                      onResetDefaults();
+                    }}
+                    className="h-8 px-3.5 rounded-md bg-[#FF4D6D] hover:bg-[#FF637F] text-white text-xs font-bold cursor-pointer"
+                  >
+                    Confirm Reset
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       </div>

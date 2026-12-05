@@ -385,12 +385,12 @@ impl HidapiG733Backend {
 
 impl G733Backend for HidapiG733Backend {
     fn poll_battery(&mut self) -> Result<G733RawBattery, PineappleError> {
-        let buf = self.request_with_rediscovery(
-            |f| f.battery,
-            "G733 battery feature (0x1f20) not discovered",
-            BATTERY_GET_VOLTAGE_FN,
-            &[],
-        )?;
+        self.ensure_connected()?;
+        let idx = self.features.battery.ok_or_else(|| {
+            PineappleError::Unsupported("G733 battery feature (0x1f20) not discovered".into())
+        })?;
+        // Single fast probe; on 0x05/timeout the daemon poll loop runs a 600ms fast-verify burst.
+        let buf = self.hidpp_request(idx, BATTERY_GET_VOLTAGE_FN, &[])?;
         let voltage_mv = u16::from_be_bytes([buf[4], buf[5]]);
         let charging = match buf[6] {
             0x01 => ChargingState::Discharging,

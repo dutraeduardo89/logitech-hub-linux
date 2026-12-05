@@ -12,6 +12,12 @@ pub struct BatteryCalibrationStore {
     /// Observed minutes-per-percent discharge rate keyed by model/mode (e.g. `"g733_leds_on"`).
     #[serde(default)]
     pub minutes_per_percent: BTreeMap<String, f32>,
+    /// Last known stable G733 battery percentage persisted across brief reconnects.
+    #[serde(default)]
+    pub last_battery_pct: Option<u8>,
+    /// Unix epoch timestamp (seconds) when `last_battery_pct` was recorded.
+    #[serde(default)]
+    pub last_battery_epoch_secs: Option<u64>,
 }
 
 /// Returns the default calibration file path.
@@ -70,6 +76,32 @@ impl BatteryCalibrationStore {
             None => observed_mins_per_pct,
         };
         self.minutes_per_percent.insert(key.to_string(), next);
+    }
+
+    /// Updates persisted stable battery `%` and timestamp. Returns `true` if worth flushing to disk.
+    pub fn record_stable_battery(&mut self, pct: u8, now_epoch_secs: u64) -> bool {
+        let pct_changed = self.last_battery_pct != Some(pct);
+        let stale = self
+            .last_battery_epoch_secs
+            .is_none_or(|prev| now_epoch_secs.saturating_sub(prev) >= 300);
+        if pct_changed || stale {
+            self.last_battery_pct = Some(pct);
+            self.last_battery_epoch_secs = Some(now_epoch_secs);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the persisted battery `%` if recorded within `max_age_secs` of `now_epoch_secs`.
+    pub fn recent_battery_seed(&self, now_epoch_secs: u64, max_age_secs: u64) -> Option<u8> {
+        let pct = self.last_battery_pct?;
+        let ts = self.last_battery_epoch_secs?;
+        if now_epoch_secs.saturating_sub(ts) <= max_age_secs {
+            Some(pct)
+        } else {
+            None
+        }
     }
 }
 

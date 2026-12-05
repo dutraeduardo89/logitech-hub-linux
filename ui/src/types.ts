@@ -123,7 +123,8 @@ export type IpcCommand =
   | { type: "set_input_mute"; muted: boolean }
   | { type: "set_default_output"; id: number }
   | { type: "set_default_input"; id: number }
-  | { type: "update_notification_settings"; settings: NotificationSettings };
+  | { type: "update_notification_settings"; settings: NotificationSettings }
+  | { type: "reset_defaults" };
 
 export function deviceImageUrl(imageKey: string): string {
   switch (imageKey) {
