@@ -158,25 +158,36 @@ export function DeviceDetail(props: DeviceDetailProps) {
 
   return (
     <div className="flex-1 flex min-h-0 overflow-hidden animate-ghub-view">
-      {/* Left 56px Vertical Icon Rail (Icons only — zero broken wrapping text) */}
-      <aside className="w-14 shrink-0 bg-[#0C0C10] border-r border-[#1F1F27] flex flex-col items-center py-3 gap-2">
+      {/* Left 56px Vertical Icon Rail (Icons + crisp instant tooltips) */}
+      <aside className="w-14 shrink-0 bg-[#0C0C10] border-r border-[#1F1F27] flex flex-col items-center py-3 gap-2 z-30">
         {railItems.map((item) => {
           const active = tab === item.id;
           return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setTab(item.id)}
-              title={item.label}
-              aria-label={item.label}
-              className={`w-11 h-11 rounded-md flex items-center justify-center transition-all duration-150 cursor-pointer active:scale-[0.95] ${
-                active
-                  ? "bg-[#00B8FC] text-[#08080A]"
-                  : "text-[#8A8A96] hover:text-white hover:bg-[#18181F]"
-              }`}
-            >
-              {item.icon}
-            </button>
+            <div key={item.id} className="relative group">
+              <button
+                type="button"
+                onClick={() => setTab(item.id)}
+                title={item.label}
+                aria-label={item.label}
+                aria-current={active ? "page" : undefined}
+                style={
+                  active ? { backgroundColor: "var(--ghub-accent)" } : undefined
+                }
+                className={`w-11 h-11 rounded-md flex items-center justify-center transition-all duration-150 cursor-pointer active:scale-[0.95] ${
+                  active
+                    ? "text-[#08080A]"
+                    : "text-[#8A8A96] hover:text-white hover:bg-[#18181F]"
+                }`}
+              >
+                {item.icon}
+              </button>
+              <span
+                role="tooltip"
+                className="pointer-events-none opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-150 absolute left-13 top-1/2 -translate-y-1/2 px-2.5 py-1 rounded-md bg-[#181820] border border-[#2C2C38] text-[11px] font-semibold text-white whitespace-nowrap z-50"
+              >
+                {item.label}
+              </span>
+            </div>
           );
         })}
       </aside>
@@ -330,7 +341,7 @@ export function DeviceDetail(props: DeviceDetailProps) {
               src={deviceImageUrl(device.image_key)}
               alt={device.name}
               draggable={false}
-              className="max-h-[400px] max-w-[420px] object-contain select-none"
+              className="w-[380px] h-[380px] object-contain select-none"
             />
             <div className="flex items-center gap-3 text-xs">
               {isMouse ? (

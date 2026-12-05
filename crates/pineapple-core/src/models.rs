@@ -47,6 +47,14 @@ pub enum RgbEffect {
     Off,
 }
 
+fn default_rgb_brightness() -> u8 {
+    100
+}
+
+fn default_rgb_sync_zones() -> bool {
+    true
+}
+
 /// RGB lighting configuration for a device or zone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RgbConfig {
@@ -60,6 +68,15 @@ pub struct RgbConfig {
     pub speed: u8,
     /// Whether battery-reactive overrides are allowed when supported.
     pub battery_reactive: bool,
+    /// Lighting brightness percentage (0-100).
+    #[serde(default = "default_rgb_brightness")]
+    pub brightness: u8,
+    /// Whether all device lighting zones share the primary color/effect.
+    #[serde(default = "default_rgb_sync_zones")]
+    pub sync_zones: bool,
+    /// Optional secondary zone hex color (`LOGO` on mouse / `UPPER` on G733) when `sync_zones` is `false`.
+    #[serde(default)]
+    pub secondary_color_hex: Option<String>,
 }
 
 impl Default for RgbConfig {
@@ -70,6 +87,9 @@ impl Default for RgbConfig {
             color_hex: "#00B4D8".to_string(),
             speed: 5,
             battery_reactive: true,
+            brightness: default_rgb_brightness(),
+            sync_zones: default_rgb_sync_zones(),
+            secondary_color_hex: None,
         }
     }
 }
@@ -86,8 +106,11 @@ pub struct LedZone {
 /// Live state of the Logitech G733 headset.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct G733State {
-    /// Whether the headset/receiver is currently connected.
+    /// Whether the headset/receiver is currently connected and actively configurable.
     pub connected: bool,
+    /// Whether the wired USB-C charging interface (`046d:0ab6`) is currently enumerated on USB.
+    #[serde(default)]
+    pub usb_charging_connected: bool,
     /// Current battery telemetry.
     pub battery: BatteryState,
     /// Sidetone level (0-100), if available.

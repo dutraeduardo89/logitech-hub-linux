@@ -274,12 +274,27 @@ impl RatbagG403Backend {
 
     /// Configures all G403 HERO LEDs directly via `org.freedesktop.ratbag1.Led`.
     pub async fn set_leds(&self, config: &RgbConfig) -> Result<(), PineappleError> {
-        let mode = rgb_effect_to_ratbag_mode(config);
-        let (r, g, b) = if mode == 0 {
+        let clamped_brightness = config.brightness.min(100);
+        let mode = if clamped_brightness == 0 {
+            0
+        } else {
+            rgb_effect_to_ratbag_mode(config)
+        };
+        let (r0, g0, b0) = if mode == 0 {
             (0u8, 0u8, 0u8)
         } else {
             parse_hex_color(&config.color_hex)?
         };
+        let (r1, g1, b1) = if mode == 0 {
+            (0u8, 0u8, 0u8)
+        } else if !config.sync_zones
+            && let Some(ref sec_hex) = config.secondary_color_hex
+        {
+            parse_hex_color(sec_hex).unwrap_or((r0, g0, b0))
+        } else {
+            (r0, g0, b0)
+        };
+        let ratbag_brightness = (u32::from(clamped_brightness) * 255) / 100;
         let duration_ms = speed_to_duration_ms(config.speed);
 
         let conn = system_bus().await?;
@@ -293,10 +308,15 @@ impl RatbagG403Backend {
             ));
         }
 
-        for led_path in &led_paths {
+        for (zone_idx, led_path) in led_paths.iter().enumerate() {
             set_prop(&conn, led_path, RATBAG_LED_IFACE, "Mode", Value::from(mode)).await?;
 
             if mode != 0 {
+                let (r, g, b) = if zone_idx == 1 {
+                    (r1, g1, b1)
+                } else {
+                    (r0, g0, b0)
+                };
                 set_prop(
                     &conn,
                     led_path,
@@ -310,7 +330,7 @@ impl RatbagG403Backend {
                     led_path,
                     RATBAG_LED_IFACE,
                     "Brightness",
-                    Value::from(255u32),
+                    Value::from(ratbag_brightness),
                 )
                 .await?;
                 if mode == 2 || mode == 3 {

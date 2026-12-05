@@ -2,22 +2,19 @@ import { useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   ChevronDown,
-  Eye,
-  EyeOff,
   Monitor,
   Settings,
   Sparkles,
 } from "lucide-react";
+import logoHeaderUrl from "../assets/logo-header.webp";
 
 interface TopBarProps {
   selectedDeviceName: string | null;
   activeProfile: string;
   activeAutoApp: string | null;
   profiles: string[];
-  showOffline: boolean;
   onBack: () => void;
   onLoadProfile: (name: string) => void;
-  onToggleShowOffline: () => void;
   onOpenSettings: () => void;
 }
 
@@ -26,10 +23,8 @@ export function TopBar({
   activeProfile,
   activeAutoApp,
   profiles,
-  showOffline,
   onBack,
   onLoadProfile,
-  onToggleShowOffline,
   onOpenSettings,
 }: TopBarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
@@ -69,7 +64,7 @@ export function TopBar({
         ) : (
           <div className="flex items-center gap-2.5">
             <img
-              src="/logo-header.webp"
+              src={logoHeaderUrl}
               alt="Logitech Hub Linux"
               draggable={false}
               className="h-8 w-auto object-contain select-none"
@@ -139,34 +134,12 @@ export function TopBar({
           )}
         </div>
 
-        {/* Show Offline toggle (Home screen only) */}
-        {!selectedDeviceName && (
-          <button
-            type="button"
-            onClick={onToggleShowOffline}
-            title={
-              showOffline ? "Hide offline devices" : "Show offline devices"
-            }
-            className={`h-9 px-3 rounded-md border flex items-center gap-1.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-              showOffline
-                ? "bg-[#1C1C22] border-[#383844] text-white"
-                : "bg-[#141418] border-[#26262E] text-[#9A9AA6] hover:text-white hover:bg-[#1C1C22]"
-            }`}
-          >
-            {showOffline ? (
-              <Eye className="w-3.5 h-3.5 text-[#00B8FC]" />
-            ) : (
-              <EyeOff className="w-3.5 h-3.5" />
-            )}
-            <span>Offline</span>
-          </button>
-        )}
-
         {/* Settings gear */}
         <button
           type="button"
           onClick={onOpenSettings}
           title="App Settings & Profiles"
+          aria-label="App Settings & Profiles"
           className="w-9 h-9 rounded-md bg-[#141418] hover:bg-[#1C1C22] border border-[#26262E] flex items-center justify-center text-[#9A9AA6] hover:text-white transition-colors cursor-pointer"
         >
           <Settings className="w-4 h-4" />

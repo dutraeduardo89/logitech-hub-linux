@@ -3,11 +3,31 @@
 use pineapple_core::error::PineappleError;
 use pineapple_core::models::{BatteryState, ChargingState, RgbConfig, RgbEffect};
 
-/// Normalizes `enabled` and `battery_reactive` flags to match `cfg.effect`.
+/// Normalizes `enabled`, `brightness`, `speed`, and `battery_reactive` flags to match `cfg.effect`.
 pub fn normalize_rgb_config(mut cfg: RgbConfig) -> RgbConfig {
+    cfg.speed = cfg.speed.clamp(1, 10);
+    cfg.brightness = cfg.brightness.min(100);
     cfg.battery_reactive = cfg.effect == RgbEffect::BatteryReactive;
-    cfg.enabled = cfg.effect != RgbEffect::Off;
+    cfg.enabled = cfg.effect != RgbEffect::Off && cfg.brightness > 0;
+    if let Some(ref mut sec) = cfg.secondary_color_hex {
+        let trimmed = sec.trim().to_string();
+        if trimmed.is_empty() {
+            cfg.secondary_color_hex = None;
+        } else {
+            *sec = trimmed.to_ascii_uppercase();
+        }
+    }
     cfg
+}
+
+/// Scales an `(r, g, b)` tuple by a `0..=100` brightness percentage.
+pub fn scale_rgb_brightness(rgb: (u8, u8, u8), brightness: u8) -> (u8, u8, u8) {
+    let pct = u16::from(brightness.min(100));
+    (
+        ((u16::from(rgb.0) * pct) / 100) as u8,
+        ((u16::from(rgb.1) * pct) / 100) as u8,
+        ((u16::from(rgb.2) * pct) / 100) as u8,
+    )
 }
 
 /// Parses `#RRGGBB` or `RRGGBB` into `(r, g, b)` bytes.
@@ -36,6 +56,9 @@ pub fn battery_reactive_rgb(battery: &BatteryState, fallback: &RgbConfig) -> Rgb
             color_hex: "#00FF00".to_string(),
             speed: fallback.speed,
             battery_reactive: true,
+            brightness: fallback.brightness,
+            sync_zones: true,
+            secondary_color_hex: None,
         };
     }
     if battery.charging == ChargingState::Charging {
@@ -45,6 +68,9 @@ pub fn battery_reactive_rgb(battery: &BatteryState, fallback: &RgbConfig) -> Rgb
             color_hex: "#00FF00".to_string(),
             speed: 4,
             battery_reactive: true,
+            brightness: fallback.brightness,
+            sync_zones: true,
+            secondary_color_hex: None,
         };
     }
     if battery.percentage.is_some_and(|pct| pct < 15) {
@@ -54,6 +80,9 @@ pub fn battery_reactive_rgb(battery: &BatteryState, fallback: &RgbConfig) -> Rgb
             color_hex: "#FF0000".to_string(),
             speed: 8,
             battery_reactive: true,
+            brightness: fallback.brightness,
+            sync_zones: true,
+            secondary_color_hex: None,
         };
     }
     fallback.clone()

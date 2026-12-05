@@ -3,7 +3,6 @@ import {
   BatteryCharging,
   BatteryFull,
   BatteryLow,
-  Info,
   SlidersHorizontal,
   Sun,
   SunDim,
@@ -13,16 +12,18 @@ import {
 import {
   deviceImageUrl,
   formatBatteryStatus,
+  formatTimeToFull,
   type DetectedDevice,
   type DeviceStatus,
+  type UiDensity,
 } from "../types";
 
 interface HomeGridProps {
   status: DeviceStatus;
-  showOffline: boolean;
+  density: UiDensity;
   onSelectDevice: (dev: DetectedDevice) => void;
+  onBlockedInactiveClick: (dev: DetectedDevice) => void;
   onQuickToggleLed: (dev: DetectedDevice) => void;
-  onToggleShowOffline: () => void;
 }
 
 function getFallbackDevices(status: DeviceStatus): DetectedDevice[] {
@@ -54,41 +55,35 @@ function getFallbackDevices(status: DeviceStatus): DetectedDevice[] {
 
 export function HomeGrid({
   status,
-  showOffline,
+  density,
   onSelectDevice,
+  onBlockedInactiveClick,
   onQuickToggleLed,
-  onToggleShowOffline,
 }: HomeGridProps) {
-  const allDevices =
+  const visible =
     status.devices.length > 0 ? status.devices : getFallbackDevices(status);
-
-  const visible = allDevices.filter((d) => showOffline || d.online);
 
   if (visible.length === 0) {
     return (
       <main className="flex-1 flex flex-col items-center justify-center px-8 text-center">
         <div className="max-w-md space-y-3">
           <h2 className="text-xl font-semibold text-white">
-            No Active Logitech Devices
+            Connect Your Logitech G Gear
           </h2>
           <p className="text-sm text-[#9A9AA6]">
-            Connect your Logitech peripheral or power on your wireless headset.
+            Plug in a Logitech USB device or LIGHTSPEED receiver to manage it
+            here automatically.
           </p>
-          <button
-            type="button"
-            onClick={onToggleShowOffline}
-            className="mt-2 px-4 py-2 rounded-md bg-[#141418] hover:bg-[#1C1C22] border border-[#26262E] text-xs font-medium text-[#00B8FC] transition-colors cursor-pointer"
-          >
-            Show Offline Devices ({allDevices.length})
-          </button>
         </div>
       </main>
     );
   }
 
+  const compact = density === "compact";
+
   return (
-    <main className="flex-1 overflow-y-auto flex items-center justify-center p-8 animate-ghub-view">
-      <div className="flex flex-wrap items-center justify-center gap-6 max-w-6xl w-full">
+    <main className="flex-1 overflow-y-auto flex items-center justify-center p-6 sm:p-8 animate-ghub-view">
+      <div className="flex flex-wrap items-center justify-center gap-5 sm:gap-6 max-w-6xl w-full">
         {visible.map((dev) => {
           const isG733 = dev.id === "g733";
           const isG403 = dev.id === "g403";
@@ -97,59 +92,110 @@ export function HomeGrid({
             : isG403
               ? status.g403.rgb
               : null;
-          const ledOn = rgb ? rgb.enabled && rgb.effect !== "off" : false;
+          const ledOn = rgb
+            ? rgb.enabled &&
+              rgb.effect !== "off" &&
+              (rgb.brightness ?? 100) > 0
+            : false;
           const glowColor =
             dev.online && ledOn && rgb ? rgb.color_hex : "#00B8FC";
 
           const g733Bat = status.g733.battery;
           const pct = g733Bat.percentage;
+          const isG733Charging =
+            isG733 &&
+            (Boolean(status.g733.usb_charging_connected) ||
+              g733Bat.charging === "charging" ||
+              g733Bat.charging === "full");
+          const isG733Full = isG733 && g733Bat.charging === "full";
+          const canConfigure = dev.online;
+
+          const inactiveChargingSummary = isG733Full
+            ? "Fully Charged • 100%"
+            : pct !== null
+              ? `Charging • ${pct}% • ${formatTimeToFull(g733Bat.estimated_minutes)}`
+              : "Charging via USB-C";
 
           return (
             <div
               key={dev.id}
               role="button"
               tabIndex={0}
-              onClick={() => onSelectDevice(dev)}
+              aria-disabled={!canConfigure}
+              title={
+                canConfigure
+                  ? `Configure ${dev.name}`
+                  : "Turn on device to configure"
+              }
+              onClick={() => {
+                if (canConfigure) {
+                  onSelectDevice(dev);
+                } else {
+                  onBlockedInactiveClick(dev);
+                }
+              }}
               onKeyDown={(e) => {
                 if (e.key === "Enter" || e.key === " ") {
                   e.preventDefault();
-                  onSelectDevice(dev);
+                  if (canConfigure) {
+                    onSelectDevice(dev);
+                  } else {
+                    onBlockedInactiveClick(dev);
+                  }
                 }
               }}
-              className={`group relative w-[310px] h-[400px] rounded-xl bg-[#141418] hover:bg-[#1A1A20] border transition-all duration-200 flex flex-col justify-between p-5 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-[#00B8FC] hover:-translate-y-1 active:scale-[0.99] ${
-                dev.online
-                  ? "border-[#26262E] hover:border-[#00B8FC]/45"
-                  : "border-[#1D1D24] opacity-75 hover:opacity-95 hover:border-[#343440]"
+              className={`group relative rounded-xl border transition-all duration-200 flex flex-col justify-between ${
+                compact
+                  ? "w-[272px] h-[348px] p-4"
+                  : "w-[310px] h-[406px] p-5"
+              } ${
+                canConfigure
+                  ? "bg-[#141418] hover:bg-[#1A1A20] border-[#26262E] hover:border-[#00B8FC]/45 cursor-pointer hover:-translate-y-1 active:scale-[0.99]"
+                  : "bg-[#101014] border-[#1D1D24] cursor-not-allowed"
               }`}
             >
               {/* Top Meta: Name + Telemetry Icons */}
               <div className="space-y-2 z-10">
                 <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-[15px] font-bold tracking-wide text-white uppercase truncate">
+                  <h3
+                    className={`text-[15px] font-bold tracking-wide uppercase truncate ${
+                      canConfigure ? "text-white" : "text-[#9A9AA6]"
+                    }`}
+                  >
                     {dev.name.replace(/^Logitech\s+/i, "")}
                   </h3>
-                  <span
-                    className={`w-2 h-2 rounded-full shrink-0 ${
-                      dev.online ? "bg-[#00E676]" : "bg-[#4A4A56]"
-                    }`}
-                    title={dev.online ? "Connected" : "Offline"}
-                  />
+                  {canConfigure ? (
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0 bg-[#00E676]"
+                      title="Connected"
+                    />
+                  ) : (
+                    <span className="px-2 py-0.5 rounded bg-[#1E1E26] border border-[#2D2D39] text-[10px] font-bold tracking-wider uppercase text-[#8E8E9B] shrink-0">
+                      Inactive
+                    </span>
+                  )}
                 </div>
 
                 {/* Telemetry Strip (matching official G HUB top-left icon row) */}
-                <div className="flex items-center gap-2.5 text-xs text-[#9A9AA6]">
-                  {isG733 && dev.online && pct !== null && (
+                <div className="flex items-center gap-2.5 text-xs text-[#9A9AA6] min-h-[18px]">
+                  {isG733 && (dev.online || isG733Charging) && (
                     <span className="flex items-center gap-1 text-white font-medium">
-                      {g733Bat.charging === "charging" ? (
-                        <BatteryCharging className="w-4 h-4 text-[#00E676]" />
-                      ) : g733Bat.charging === "full" ? (
+                      {isG733Full ? (
                         <BatteryFull className="w-4 h-4 text-[#00E676]" />
-                      ) : pct <= 20 ? (
+                      ) : isG733Charging ? (
+                        <BatteryCharging className="w-4 h-4 text-[#00E676]" />
+                      ) : pct !== null && pct <= 20 ? (
                         <BatteryLow className="w-4 h-4 text-[#FF4D6D]" />
                       ) : (
                         <Battery className="w-4 h-4 text-[#D1D1DA]" />
                       )}
-                      <span>{pct}%</span>
+                      <span>
+                        {pct !== null
+                          ? `${pct}%`
+                          : isG733Charging
+                            ? "Charging"
+                            : "--"}
+                      </span>
                     </span>
                   )}
 
@@ -168,7 +214,12 @@ export function HomeGrid({
                     }
                   >
                     {dev.connection === "lightspeed" ? (
-                      <Wifi className="w-3.5 h-3.5 text-[#00B8FC]" />
+                      <Wifi
+                        className="w-3.5 h-3.5"
+                        style={{
+                          color: canConfigure ? "var(--ghub-accent)" : "#5C5C69",
+                        }}
+                      />
                     ) : (
                       <Usb className="w-3.5 h-3.5 text-[#9A9AA6]" />
                     )}
@@ -176,96 +227,121 @@ export function HomeGrid({
                       {dev.connection === "lightspeed" ? "LIGHTSPEED" : "USB"}
                     </span>
                   </span>
-
-                  {!dev.online && (
-                    <span className="text-[11px] uppercase tracking-wider text-[#6E6E7A]">
-                      Inactive
-                    </span>
-                  )}
                 </div>
               </div>
 
-              {/* Center Real Product Photo */}
+              {/* Center Real Product Photo (zero CSS filter: for WebKitGTK safety) */}
               <div
                 className="relative flex-1 flex items-center justify-center my-2 overflow-hidden rounded-lg"
                 style={
-                  dev.online
+                  canConfigure
                     ? {
-                        background: `radial-gradient(circle at center, ${glowColor}1A 0%, transparent 65%)`,
+                        background: `radial-gradient(circle at center, ${glowColor}1F 0%, transparent 66%)`,
                       }
-                    : undefined
+                    : isG733Charging
+                      ? {
+                          background:
+                            "radial-gradient(circle at center, #00E67614 0%, transparent 64%)",
+                        }
+                      : undefined
                 }
               >
                 <img
                   src={deviceImageUrl(dev.image_key)}
                   alt={dev.name}
                   draggable={false}
-                  className={`max-h-[245px] max-w-[235px] object-contain transition-transform duration-200 group-hover:scale-[1.04] ${
-                    dev.online ? "" : "grayscale opacity-65"
+                  className={`${
+                    compact ? "w-[185px] h-[200px]" : "w-[220px] h-[240px]"
+                  } object-contain select-none transition-transform duration-200 ${
+                    canConfigure
+                      ? "opacity-100 group-hover:scale-[1.04]"
+                      : isG733Charging
+                        ? "opacity-60"
+                        : "opacity-40"
                   }`}
                 />
               </div>
 
-              {/* Bottom Bar: Runtime hint on left + G HUB quick action icons on right */}
-              <div className="flex items-center justify-between pt-1 z-10">
-                <span className="text-[11px] text-[#7E7E8A] truncate pr-2 flex items-center gap-1.5">
+              {/* Subtle animated charging progress bar when G733 is charging */}
+              {isG733Charging && (
+                <div className="w-full h-1 rounded-full bg-[#1F1F28] overflow-hidden mb-2">
+                  <div
+                    className={`h-full ${
+                      isG733Full ? "bg-[#00E676]" : "ghub-charging-bar"
+                    }`}
+                    style={{ width: `${pct ?? 35}%` }}
+                  />
+                </div>
+              )}
+
+              {/* Bottom Bar: Status hint on left + G HUB quick action icons on right */}
+              <div className="flex items-center justify-between pt-1 z-10 min-h-[32px]">
+                <span
+                  className={`text-[11px] truncate pr-2 ${
+                    isG733Charging && !canConfigure
+                      ? "text-[#00E676] font-medium"
+                      : "text-[#7E7E8A]"
+                  }`}
+                >
                   {isG733 ? (
-                    dev.online ? (
+                    canConfigure ? (
                       formatBatteryStatus(g733Bat)
+                    ) : isG733Charging ? (
+                      inactiveChargingSummary
                     ) : (
-                      <span
-                        className="inline-flex items-center gap-1"
-                        title="G733 USB-C is charge-only (no USB data). Keep the headset powered on while charging to monitor live % and time-to-full."
-                      >
-                        <span>Powered off</span>
-                        <Info className="w-3 h-3 text-[#00B8FC]/80 shrink-0" />
-                      </span>
+                      "Turn on device to configure"
                     )
                   ) : isG403 ? (
-                    dev.online && status.g403.polling_rate_hz ? (
+                    canConfigure && status.g403.polling_rate_hz ? (
                       `${status.g403.polling_rate_hz} Hz • Slot ${(status.g403.active_profile ?? 0) + 1}`
                     ) : (
-                      "Disconnected"
+                      "Turn on device to configure"
                     )
-                  ) : (
+                  ) : canConfigure ? (
                     `${dev.vid}:${dev.pid}`
+                  ) : (
+                    "Turn on device to configure"
                   )}
                 </span>
 
-                <div className="flex items-center gap-1.5">
-                  {rgb && (
+                {canConfigure && (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {rgb && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onQuickToggleLed(dev);
+                        }}
+                        title={ledOn ? "Turn LEDs Off" : "Turn LEDs On"}
+                        aria-label={ledOn ? "Turn LEDs Off" : "Turn LEDs On"}
+                        className={`w-8 h-8 rounded-md border flex items-center justify-center transition-colors cursor-pointer ${
+                          ledOn
+                            ? "bg-[#00B8FC]/15 border-[#00B8FC]/40 text-[#00B8FC] hover:bg-[#00B8FC]/25"
+                            : "bg-[#1C1C22] border-[#2C2C36] text-[#8A8A96] hover:text-white"
+                        }`}
+                      >
+                        {ledOn ? (
+                          <Sun className="w-4 h-4" />
+                        ) : (
+                          <SunDim className="w-4 h-4" />
+                        )}
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        onQuickToggleLed(dev);
+                        onSelectDevice(dev);
                       }}
-                      title={ledOn ? "Turn LEDs Off" : "Turn LEDs On"}
-                      className={`w-8 h-8 rounded-md border flex items-center justify-center transition-colors cursor-pointer ${
-                        ledOn
-                          ? "bg-[#00B8FC]/15 border-[#00B8FC]/40 text-[#00B8FC] hover:bg-[#00B8FC]/25"
-                          : "bg-[#1C1C22] border-[#2C2C36] text-[#8A8A96] hover:text-white"
-                      }`}
+                      title={`Configure ${dev.name}`}
+                      aria-label={`Configure ${dev.name}`}
+                      className="w-8 h-8 rounded-md bg-[#1C1C22] hover:bg-[#262630] border border-[#2C2C36] text-[#C4C4CE] hover:text-white flex items-center justify-center transition-colors cursor-pointer"
                     >
-                      {ledOn ? (
-                        <Sun className="w-4 h-4" />
-                      ) : (
-                        <SunDim className="w-4 h-4" />
-                      )}
+                      <SlidersHorizontal className="w-3.5 h-3.5" />
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onSelectDevice(dev);
-                    }}
-                    title={`Configure ${dev.name}`}
-                    className="w-8 h-8 rounded-md bg-[#1C1C22] hover:bg-[#262630] border border-[#2C2C36] text-[#C4C4CE] hover:text-white flex items-center justify-center transition-colors cursor-pointer"
-                  >
-                    <SlidersHorizontal className="w-3.5 h-3.5" />
-                  </button>
-                </div>
+                  </div>
+                )}
               </div>
             </div>
           );
