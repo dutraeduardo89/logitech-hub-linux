@@ -233,13 +233,21 @@ impl BatteryEngine {
 
         // Preserve previous known charging state on transient `Unknown` status frames
         // so brief HID++ glitches do not flush EMA or trigger false state flips.
-        let effective_charging = if raw.charging == ChargingState::Unknown
+        let mut effective_charging = if raw.charging == ChargingState::Unknown
             && self.last_charging != ChargingState::Unknown
         {
             self.last_charging
         } else {
             raw.charging
         };
+
+        if let Some(pct) = raw.reported_pct {
+            if effective_charging == ChargingState::Charging && pct >= 100 {
+                effective_charging = ChargingState::Full;
+            }
+        } else if effective_charging == ChargingState::Charging && raw.voltage_mv >= 4195 {
+            effective_charging = ChargingState::Full;
+        }
 
         // Flush EMA and rate history on charger plug/unplug transitions,
         // while preserving last_valid.percentage for smooth continuity without artificial jumps.
@@ -252,71 +260,102 @@ impl BatteryEngine {
         }
         self.last_charging = effective_charging;
 
-        let is_charging_or_full = matches!(
-            effective_charging,
-            ChargingState::Charging | ChargingState::Full
-        );
-        let effective_mv = if effective_charging == ChargingState::Charging {
-            compensate_charging_mv(raw.voltage_mv)
-        } else {
-            raw.voltage_mv
-        };
+        let (percentage, stored_voltage_mv) = if let Some(pct) = raw.reported_pct {
+            let candidate_pct = if effective_charging == ChargingState::Full {
+                100
+            } else {
+                pct.min(100)
+            };
+            let ema = f32::from(percentage_to_voltage(candidate_pct));
+            self.ema_mv = Some(ema);
 
-        // Adopt persisted seed on first reading after brief reconnect if within sane range.
-        if self.ema_mv.is_none()
-            && !is_charging_or_full
-            && let Some(seed) = self.seed_pct.take()
-        {
-            let raw_pct = voltage_to_percentage(effective_mv);
-            if raw_pct.abs_diff(seed) <= SEED_MAX_DIFF_PCT {
-                let seed_mv = f32::from(percentage_to_voltage(seed));
-                self.ema_mv =
-                    Some(seed_mv * (1.0 - EMA_ALPHA) + f32::from(effective_mv) * EMA_ALPHA);
-                self.last_valid.percentage = Some(seed);
-            }
-        }
-
-        let ema = match self.ema_mv {
-            Some(prev) => prev * (1.0 - EMA_ALPHA) + f32::from(effective_mv) * EMA_ALPHA,
-            None => f32::from(effective_mv),
-        };
-        self.ema_mv = Some(ema);
-
-        let smoothed_mv = ema.round() as u16;
-        let candidate_pct = if effective_charging == ChargingState::Full
-            || (effective_charging == ChargingState::Charging && raw.voltage_mv >= 4195)
-        {
-            100
-        } else {
-            voltage_to_percentage(smoothed_mv)
-        };
-
-        // Threshold deadband + 1%-per-step rate limiter + strict monotonic discharging.
-        let percentage = match self.last_valid.percentage {
-            None => candidate_pct,
-            Some(prev_pct) => {
-                if effective_charging == ChargingState::Full {
-                    100
-                } else if effective_charging == ChargingState::Charging {
-                    let next_up = (prev_pct + 1).min(100);
-                    let up_threshold_mv = f32::from(percentage_to_voltage(next_up));
-                    if (candidate_pct == 100 && raw.voltage_mv >= 4195)
-                        || (candidate_pct > prev_pct && ema >= up_threshold_mv)
-                    {
-                        next_up
+            let percentage = match self.last_valid.percentage {
+                None => candidate_pct,
+                Some(prev_pct) => {
+                    if effective_charging == ChargingState::Full {
+                        100
+                    } else if effective_charging == ChargingState::Charging {
+                        candidate_pct.max(prev_pct)
                     } else {
-                        prev_pct
-                    }
-                } else {
-                    let next_down = prev_pct.saturating_sub(1);
-                    let down_threshold_mv = f32::from(percentage_to_voltage(next_down));
-                    if candidate_pct < prev_pct && ema <= down_threshold_mv + 0.5 {
-                        next_down
-                    } else {
-                        prev_pct
+                        let next_down = prev_pct.saturating_sub(1);
+                        let down_threshold_mv = f32::from(percentage_to_voltage(next_down));
+                        if candidate_pct < prev_pct && ema <= down_threshold_mv + 0.5 {
+                            next_down
+                        } else {
+                            prev_pct
+                        }
                     }
                 }
+            };
+            (percentage, None)
+        } else {
+            let is_charging_or_full = matches!(
+                effective_charging,
+                ChargingState::Charging | ChargingState::Full
+            );
+            let effective_mv = if effective_charging == ChargingState::Charging {
+                compensate_charging_mv(raw.voltage_mv)
+            } else {
+                raw.voltage_mv
+            };
+
+            // Adopt persisted seed on first reading after brief reconnect if within sane range.
+            if self.ema_mv.is_none()
+                && !is_charging_or_full
+                && let Some(seed) = self.seed_pct.take()
+            {
+                let raw_pct = voltage_to_percentage(effective_mv);
+                if raw_pct.abs_diff(seed) <= SEED_MAX_DIFF_PCT {
+                    let seed_mv = f32::from(percentage_to_voltage(seed));
+                    self.ema_mv =
+                        Some(seed_mv * (1.0 - EMA_ALPHA) + f32::from(effective_mv) * EMA_ALPHA);
+                    self.last_valid.percentage = Some(seed);
+                }
             }
+
+            let ema = match self.ema_mv {
+                Some(prev) => prev * (1.0 - EMA_ALPHA) + f32::from(effective_mv) * EMA_ALPHA,
+                None => f32::from(effective_mv),
+            };
+            self.ema_mv = Some(ema);
+
+            let smoothed_mv = ema.round() as u16;
+            let candidate_pct = if effective_charging == ChargingState::Full
+                || (effective_charging == ChargingState::Charging && raw.voltage_mv >= 4195)
+            {
+                100
+            } else {
+                voltage_to_percentage(smoothed_mv)
+            };
+
+            // Threshold deadband + 1%-per-step rate limiter + strict monotonic discharging.
+            let percentage = match self.last_valid.percentage {
+                None => candidate_pct,
+                Some(prev_pct) => {
+                    if effective_charging == ChargingState::Full {
+                        100
+                    } else if effective_charging == ChargingState::Charging {
+                        let next_up = (prev_pct + 1).min(100);
+                        let up_threshold_mv = f32::from(percentage_to_voltage(next_up));
+                        if (candidate_pct == 100 && raw.voltage_mv >= 4195)
+                            || (candidate_pct > prev_pct && ema >= up_threshold_mv)
+                        {
+                            next_up
+                        } else {
+                            prev_pct
+                        }
+                    } else {
+                        let next_down = prev_pct.saturating_sub(1);
+                        let down_threshold_mv = f32::from(percentage_to_voltage(next_down));
+                        if candidate_pct < prev_pct && ema <= down_threshold_mv + 0.5 {
+                            next_down
+                        } else {
+                            prev_pct
+                        }
+                    }
+                }
+            };
+            (percentage, Some(raw.voltage_mv))
         };
 
         let estimated_minutes = match effective_charging {
@@ -353,7 +392,7 @@ impl BatteryEngine {
         };
 
         self.last_valid = BatteryState {
-            voltage_mv: Some(raw.voltage_mv),
+            voltage_mv: stored_voltage_mv,
             percentage: Some(percentage),
             charging: effective_charging,
             estimated_minutes,
@@ -442,19 +481,12 @@ impl BatteryEngine {
 
     /// Builds a fallback USB-C charging `BatteryState` when `046d:0ab6` is present on USB
     /// while the headset is switched off and its wired HID++ ADC does not answer directly.
-    pub fn fallback_charging_state(&self, fallback_pct: Option<u8>) -> BatteryState {
-        let pct = fallback_pct.map(|p| p.min(100));
-        let charging = if pct == Some(100) {
-            ChargingState::Full
-        } else {
-            ChargingState::Charging
-        };
-        let estimated_minutes = pct.filter(|&p| p < 100).map(Self::baseline_minutes_to_full);
+    pub fn fallback_charging_state(&self) -> BatteryState {
         BatteryState {
-            voltage_mv: pct.map(percentage_to_voltage),
-            percentage: pct,
-            charging,
-            estimated_minutes,
+            voltage_mv: None,
+            percentage: None,
+            charging: ChargingState::Charging,
+            estimated_minutes: None,
         }
     }
 
@@ -508,6 +540,7 @@ mod tests {
         G733RawBattery {
             voltage_mv,
             charging,
+            reported_pct: None,
         }
     }
 
@@ -753,5 +786,48 @@ mod tests {
 
         lc.on_disconnect();
         assert_eq!(lc, DeviceLifecycle::Disconnected);
+    }
+
+    #[test]
+    fn direct_reported_pct_skips_mv_compensation_and_omits_voltage() {
+        let mut engine = BatteryEngine::new();
+        let t0 = Instant::now();
+
+        let (conn, st) = engine.record_reading(
+            G733RawBattery {
+                voltage_mv: percentage_to_voltage(50),
+                charging: ChargingState::Charging,
+                reported_pct: Some(50),
+            },
+            t0,
+            false,
+        );
+        assert!(conn);
+        assert_eq!(st.percentage, Some(50));
+        assert_eq!(st.voltage_mv, None);
+        assert_eq!(st.charging, ChargingState::Charging);
+        assert!(st.estimated_minutes.is_some());
+    }
+
+    #[test]
+    fn charging_at_4200mv_promotes_to_full_100_percent() {
+        let mut engine = BatteryEngine::new();
+        let t0 = Instant::now();
+
+        let (conn, st) = engine.record_reading(raw(4200, ChargingState::Charging), t0, true);
+        assert!(conn);
+        assert_eq!(st.charging, ChargingState::Full);
+        assert_eq!(st.percentage, Some(100));
+        assert_eq!(st.estimated_minutes, None);
+    }
+
+    #[test]
+    fn fallback_charging_state_returns_unknown_percentage_without_fake_mv() {
+        let engine = BatteryEngine::new();
+        let fb = engine.fallback_charging_state();
+        assert_eq!(fb.percentage, None);
+        assert_eq!(fb.voltage_mv, None);
+        assert_eq!(fb.estimated_minutes, None);
+        assert_eq!(fb.charging, ChargingState::Charging);
     }
 }

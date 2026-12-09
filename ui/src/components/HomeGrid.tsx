@@ -111,7 +111,9 @@ export function HomeGrid({
           const canConfigure = dev.online;
 
           const inactiveChargingSummary = isG733Full
-            ? "Fully Charged • 100%"
+            ? pct !== null
+              ? `Fully Charged • ${pct}%`
+              : "Fully Charged"
             : pct !== null
               ? `Charging • ${pct}% • ${formatTimeToFull(g733Bat.estimated_minutes)}`
               : "Charging via USB-C";
@@ -164,7 +166,15 @@ export function HomeGrid({
                   >
                     {dev.name.replace(/^Logitech\s+/i, "")}
                   </h3>
-                  {canConfigure ? (
+                  {isG733Full ? (
+                    <span className="px-2 py-0.5 rounded bg-[#00E676]/15 border border-[#00E676]/40 text-[10px] font-bold tracking-wider uppercase text-[#00E676] shrink-0">
+                      Fully Charged
+                    </span>
+                  ) : isG733Charging ? (
+                    <span className="px-2 py-0.5 rounded bg-[#00E676]/15 border border-[#00E676]/40 text-[10px] font-bold tracking-wider uppercase text-[#00E676] shrink-0">
+                      Charging
+                    </span>
+                  ) : canConfigure ? (
                     <span
                       className="w-2 h-2 rounded-full shrink-0 bg-[#00E676]"
                       title="Connected"
@@ -193,7 +203,7 @@ export function HomeGrid({
                         {pct !== null
                           ? `${pct}%`
                           : isG733Charging
-                            ? "Charging"
+                            ? "USB-C"
                             : "--"}
                       </span>
                     </span>
@@ -268,8 +278,8 @@ export function HomeGrid({
                   <div
                     className={`h-full ${
                       isG733Full ? "bg-[#00E676]" : "ghub-charging-bar"
-                    }`}
-                    style={{ width: `${pct ?? 35}%` }}
+                    } ${pct === null && !isG733Full ? "opacity-65" : ""}`}
+                    style={{ width: `${isG733Full ? 100 : (pct ?? 100)}%` }}
                   />
                 </div>
               )}

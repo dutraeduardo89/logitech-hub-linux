@@ -356,12 +356,23 @@ export function DeviceDetail(props: DeviceDetailProps) {
               ) : (
                 <>
                   <span className="px-3 py-1.5 rounded-md bg-[#141418] border border-[#26262E] text-[#D1D1DA] font-medium">
-                    {status.g733.connected &&
-                    status.g733.battery.percentage !== null
+                    {status.g733.battery.percentage !== null &&
+                    (status.g733.connected ||
+                      status.g733.usb_charging_connected ||
+                      status.g733.battery.charging === "charging" ||
+                      status.g733.battery.charging === "full")
                       ? `Battery ${status.g733.battery.percentage}%`
-                      : "Headset Offline"}
+                      : status.g733.battery.charging === "full"
+                        ? "Fully Charged"
+                        : status.g733.usb_charging_connected ||
+                            status.g733.battery.charging === "charging"
+                          ? "Charging via USB-C"
+                          : "Headset Offline"}
                   </span>
-                  {status.g733.connected && (
+                  {(status.g733.connected ||
+                    status.g733.usb_charging_connected ||
+                    status.g733.battery.charging === "charging" ||
+                    status.g733.battery.charging === "full") && (
                     <span className="px-3 py-1.5 rounded-md bg-[#141418] border border-[#26262E] text-[#9A9AA6]">
                       {formatBatteryStatus(status.g733.battery)}
                     </span>

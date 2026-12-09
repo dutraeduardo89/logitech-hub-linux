@@ -140,6 +140,8 @@ pub enum IpcCommand {
     },
     /// Subscribe to real-time `DeviceStatus` push events over the Unix socket.
     Subscribe,
+    /// Subscribe to real-time `DeviceStatus` push events from the desktop GUI.
+    SubscribeGui,
     /// Export a named profile as TOML.
     ExportProfile {
         /// Profile name to export.
@@ -257,6 +259,23 @@ pub fn send_ipc_request(
 /// pushed `DeviceStatus` snapshot until `on_status` returns `false` or the stream ends.
 pub fn subscribe_ipc_events(
     socket_path: &Path,
+    on_status: impl FnMut(DeviceStatus) -> bool,
+) -> Result<(), LogiHubError> {
+    subscribe_ipc_with_command(socket_path, IpcCommand::Subscribe, on_status)
+}
+
+/// Connects to `socket_path`, sends `IpcCommand::SubscribeGui`, and invokes `on_status` for
+/// every pushed `DeviceStatus` snapshot until `on_status` returns `false` or the stream ends.
+pub fn subscribe_ipc_gui_events(
+    socket_path: &Path,
+    on_status: impl FnMut(DeviceStatus) -> bool,
+) -> Result<(), LogiHubError> {
+    subscribe_ipc_with_command(socket_path, IpcCommand::SubscribeGui, on_status)
+}
+
+fn subscribe_ipc_with_command(
+    socket_path: &Path,
+    command: IpcCommand,
     mut on_status: impl FnMut(DeviceStatus) -> bool,
 ) -> Result<(), LogiHubError> {
     if !socket_path.exists() {
@@ -274,7 +293,7 @@ pub fn subscribe_ipc_events(
     })?;
 
     stream.set_write_timeout(Some(CLIENT_TIMEOUT))?;
-    let mut req = serde_json::to_string(&IpcRequest::new(IpcCommand::Subscribe))
+    let mut req = serde_json::to_string(&IpcRequest::new(command))
         .map_err(|err| LogiHubError::Serialization(err.to_string()))?;
     req.push('\n');
     stream.write_all(req.as_bytes())?;

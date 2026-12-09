@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use logihub_core::ipc::{
-    IpcCommand, IpcPayload, IpcRequest, default_socket_path, send_ipc_request, subscribe_ipc_events,
+    IpcCommand, IpcPayload, IpcRequest, default_socket_path, send_ipc_request,
+    subscribe_ipc_gui_events,
 };
 use logihub_core::models::DeviceStatus;
 use serde::Serialize;
@@ -216,7 +217,7 @@ fn main() {
             std::thread::spawn(move || {
                 let socket = default_socket_path();
                 loop {
-                    let res = subscribe_ipc_events(&socket, |status| {
+                    let res = subscribe_ipc_gui_events(&socket, |status| {
                         let _ = handle.emit("device-status", &status);
                         true
                     });

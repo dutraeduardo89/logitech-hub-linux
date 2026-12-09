@@ -23,7 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use logihub_core::config::{AppConfig, default_config_path};
 use logihub_core::error::LogiHubError;
 use logihub_core::ipc::default_socket_path;
-use logihub_core::models::{ChargingState, RgbConfig, RgbEffect};
+use logihub_core::models::{BatteryState, ChargingState, RgbConfig, RgbEffect};
 use tokio::sync::{RwLock, mpsc, watch};
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -33,7 +33,7 @@ use crate::audio::WpctlAudioBackend;
 use crate::battery::{BatteryEngine, DeviceLifecycle};
 use crate::calibration::{BatteryCalibrationStore, default_calibration_path};
 use crate::g403::RatbagG403Backend;
-use crate::g733::{G733Backend, HidapiG733Backend};
+use crate::g733::{G733Backend, G733RawBattery, HidapiG733Backend};
 use crate::hotplug::{HotplugEvent, run_ratbag_monitor, spawn_udev_monitor};
 use crate::ipc::run_ipc_server;
 use crate::notifications::{NotificationTracker, send_desktop_notification};
@@ -159,19 +159,22 @@ async fn run_g733_poll_loop(
     let mut lifecycle = DeviceLifecycle::default();
     let mut notifier = NotificationTracker::new();
     let mut was_connected = false;
+    let mut wired_charging_active = false;
     let mut first_tick = true;
 
     loop {
         if !first_tick {
-            let probe_delay = if engine.pending_failures() > 0 {
-                // Fast-verify burst: confirm power-off within ~1.2-1.6s instead of 45s.
-                Duration::from_millis(600)
-            } else if lifecycle != DeviceLifecycle::Online
-                && (is_usb_device_present("046d", "0ab5") || is_usb_device_present("046d", "0ab6"))
-            {
-                Duration::from_millis(2500)
-            } else {
-                poll_interval
+            let probe_delay = {
+                let guard = state.read().await;
+                compute_g733_poll_delay(
+                    poll_interval,
+                    engine.pending_failures(),
+                    lifecycle,
+                    &guard.status.g733.battery,
+                    is_usb_device_present("046d", "0ab6"),
+                    is_usb_device_present("046d", "0ab5"),
+                    guard.has_gui_subscribers(),
+                )
             };
             tokio::select! {
                 _ = tokio::time::sleep(probe_delay) => {}
@@ -213,18 +216,10 @@ async fn run_g733_poll_loop(
 
         match poll_res {
             Ok((mut returned_backend, Ok(mut raw), sidetone, timeout_min)) => {
+                wired_charging_active = false;
                 let usb_0ab6_present = is_usb_device_present("046d", "0ab6");
-                if usb_0ab6_present
-                    && matches!(
-                        raw.charging,
-                        ChargingState::Discharging | ChargingState::Unknown
-                    )
-                {
-                    raw.charging = if raw.voltage_mv >= 4195 {
-                        ChargingState::Full
-                    } else {
-                        ChargingState::Charging
-                    };
+                if usb_0ab6_present {
+                    normalize_wired_charging_state(&mut raw);
                 }
 
                 // Confirm unexpected wireless Charging <-> Discharging flips once after 350ms
@@ -247,17 +242,8 @@ async fn run_g733_poll_loop(
                     match confirm_res {
                         Ok((b, Ok(mut second_raw))) => {
                             returned_backend = b;
-                            if confirm_usb
-                                && matches!(
-                                    second_raw.charging,
-                                    ChargingState::Discharging | ChargingState::Unknown
-                                )
-                            {
-                                second_raw.charging = if second_raw.voltage_mv >= 4195 {
-                                    ChargingState::Full
-                                } else {
-                                    ChargingState::Charging
-                                };
+                            if confirm_usb {
+                                normalize_wired_charging_state(&mut second_raw);
                             }
                             raw = second_raw;
                         }
@@ -398,57 +384,50 @@ async fn run_g733_poll_loop(
             }
             Ok((returned_backend, Err(err), _, _)) => {
                 backend = Some(returned_backend);
-                let (still_connected, cleared_battery) = engine.record_probe_failure();
+                let usb_0ab6_present = is_usb_device_present("046d", "0ab6");
+                let (still_connected, _) =
+                    if usb_0ab6_present && (!was_connected || wired_charging_active) {
+                        (false, BatteryState::default())
+                    } else {
+                        engine.record_probe_failure()
+                    };
                 if !still_connected {
                     lifecycle.on_disconnect();
-                    let usb_0ab6_present = is_usb_device_present("046d", "0ab6");
-                    let next_battery =
-                        if usb_0ab6_present {
-                            let wired_raw =
-                                tokio::task::spawn_blocking(crate::g733::poll_wired_g733_battery)
-                                    .await
-                                    .ok()
-                                    .flatten();
-                            if let Some(mut wraw) = wired_raw {
-                                if matches!(
-                                    wraw.charging,
-                                    ChargingState::Discharging | ChargingState::Unknown
-                                ) {
-                                    wraw.charging = if wraw.voltage_mv >= 4195 {
-                                        ChargingState::Full
-                                    } else {
-                                        ChargingState::Charging
-                                    };
-                                }
-                                let now = Instant::now();
-                                let (_, bat) = engine.record_reading_with_calibration(
-                                    wraw,
-                                    now,
-                                    false,
-                                    cal_store.calibrated_total_minutes("g733_leds_off"),
-                                );
-                                if let Some(pct) = bat.percentage
-                                    && cal_store.record_stable_battery(pct, unix_epoch_secs())
-                                {
-                                    cal_store.save_to_path(&cal_path);
-                                }
-                                bat
-                            } else {
-                                let fallback_pct =
-                                    state.read().await.status.g733.battery.percentage.or_else(
-                                        || cal_store.recent_battery_seed(unix_epoch_secs(), 86_400),
-                                    );
-                                engine.fallback_charging_state(fallback_pct)
-                            }
-                        } else {
-                            if let Some(seed) =
-                                cal_store.recent_battery_seed(unix_epoch_secs(), 1800)
+                    let next_battery = if usb_0ab6_present {
+                        let wired_raw =
+                            tokio::task::spawn_blocking(crate::g733::poll_wired_g733_battery)
+                                .await
+                                .ok()
+                                .flatten();
+                        if let Some(mut wraw) = wired_raw {
+                            normalize_wired_charging_state(&mut wraw);
+                            let now = Instant::now();
+                            let (_, bat) = engine.record_reading_with_calibration(
+                                wraw,
+                                now,
+                                false,
+                                cal_store.calibrated_total_minutes("g733_leds_off"),
+                            );
+                            if let Some(pct) = bat.percentage
+                                && cal_store.record_stable_battery(pct, unix_epoch_secs())
                             {
-                                engine.seed_persisted_percentage(seed);
+                                cal_store.save_to_path(&cal_path);
                             }
-                            notifier.on_disconnect();
-                            cleared_battery
-                        };
+                            wired_charging_active = true;
+                            bat
+                        } else {
+                            engine.on_disconnect();
+                            wired_charging_active = true;
+                            engine.fallback_charging_state()
+                        }
+                    } else {
+                        wired_charging_active = false;
+                        if let Some(seed) = cal_store.recent_battery_seed(unix_epoch_secs(), 1800) {
+                            engine.seed_persisted_percentage(seed);
+                        }
+                        notifier.on_disconnect();
+                        engine.on_disconnect()
+                    };
 
                     let mut guard = state.write().await;
                     let prev = guard.status.g733.clone();
@@ -700,6 +679,65 @@ fn unix_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn normalize_wired_charging_state(raw: &mut G733RawBattery) {
+    if matches!(
+        raw.charging,
+        ChargingState::Discharging | ChargingState::Unknown
+    ) {
+        raw.charging = if raw.reported_pct == Some(100)
+            || (raw.reported_pct.is_none() && raw.voltage_mv >= 4195)
+        {
+            ChargingState::Full
+        } else {
+            ChargingState::Charging
+        };
+    }
+}
+
+fn compute_g733_poll_delay(
+    base_poll_interval: Duration,
+    pending_failures: u8,
+    lifecycle: DeviceLifecycle,
+    battery: &BatteryState,
+    usb_0ab6_present: bool,
+    dongle_present: bool,
+    gui_connected: bool,
+) -> Duration {
+    if pending_failures > 0 {
+        return Duration::from_millis(600);
+    }
+    if matches!(
+        lifecycle,
+        DeviceLifecycle::Connecting { .. } | DeviceLifecycle::Syncing
+    ) {
+        return Duration::from_millis(2500);
+    }
+    let is_full = battery.charging == ChargingState::Full;
+    let is_charging = (usb_0ab6_present || battery.charging == ChargingState::Charging) && !is_full;
+    if is_charging {
+        return Duration::from_secs(12);
+    }
+    if lifecycle == DeviceLifecycle::Online {
+        if gui_connected {
+            base_poll_interval
+        } else if battery.percentage.is_some_and(|p| p <= 20) {
+            Duration::from_secs(60)
+        } else {
+            base_poll_interval.clamp(Duration::from_secs(90), Duration::from_secs(120))
+        }
+    } else if usb_0ab6_present {
+        Duration::from_secs(30)
+    } else if dongle_present {
+        if gui_connected {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_secs(12)
+        }
+    } else {
+        Duration::from_secs(60)
+    }
+}
+
 fn should_apply_battery_reactive(
     is_connected: bool,
     active_profile_rgb: Option<&RgbConfig>,
@@ -766,5 +804,171 @@ mod tests {
                 true
             ));
         }
+    }
+
+    #[test]
+    fn normalize_wired_charging_state_promotes_only_true_full() {
+        let mut mid_pct = G733RawBattery {
+            voltage_mv: 4200,
+            charging: ChargingState::Unknown,
+            reported_pct: Some(85),
+        };
+        normalize_wired_charging_state(&mut mid_pct);
+        assert_eq!(mid_pct.charging, ChargingState::Charging);
+
+        let mut full_pct = G733RawBattery {
+            voltage_mv: 4180,
+            charging: ChargingState::Discharging,
+            reported_pct: Some(100),
+        };
+        normalize_wired_charging_state(&mut full_pct);
+        assert_eq!(full_pct.charging, ChargingState::Full);
+
+        let mut full_mv = G733RawBattery {
+            voltage_mv: 4200,
+            charging: ChargingState::Discharging,
+            reported_pct: None,
+        };
+        normalize_wired_charging_state(&mut full_mv);
+        assert_eq!(full_mv.charging, ChargingState::Full);
+
+        let mut mid_mv = G733RawBattery {
+            voltage_mv: 4050,
+            charging: ChargingState::Discharging,
+            reported_pct: None,
+        };
+        normalize_wired_charging_state(&mut mid_mv);
+        assert_eq!(mid_mv.charging, ChargingState::Charging);
+    }
+
+    #[test]
+    fn compute_g733_poll_delay_adapts_to_state_and_gui() {
+        let base = Duration::from_secs(45);
+        let normal = BatteryState {
+            percentage: Some(65),
+            voltage_mv: Some(3890),
+            charging: ChargingState::Discharging,
+            estimated_minutes: Some(500),
+        };
+        let low = BatteryState {
+            percentage: Some(15),
+            ..normal.clone()
+        };
+        let charging = BatteryState {
+            charging: ChargingState::Charging,
+            ..normal.clone()
+        };
+        let full = BatteryState {
+            percentage: Some(100),
+            charging: ChargingState::Full,
+            ..normal.clone()
+        };
+
+        assert_eq!(
+            compute_g733_poll_delay(
+                base,
+                1,
+                DeviceLifecycle::Online,
+                &normal,
+                false,
+                true,
+                false
+            ),
+            Duration::from_millis(600)
+        );
+        assert_eq!(
+            compute_g733_poll_delay(
+                base,
+                0,
+                DeviceLifecycle::Connecting {
+                    since: Instant::now()
+                },
+                &normal,
+                false,
+                true,
+                false
+            ),
+            Duration::from_millis(2500)
+        );
+        assert_eq!(
+            compute_g733_poll_delay(
+                base,
+                0,
+                DeviceLifecycle::Online,
+                &charging,
+                false,
+                true,
+                false
+            ),
+            Duration::from_secs(12)
+        );
+        assert_eq!(
+            compute_g733_poll_delay(
+                base,
+                0,
+                DeviceLifecycle::Disconnected,
+                &full,
+                true,
+                true,
+                false
+            ),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            compute_g733_poll_delay(base, 0, DeviceLifecycle::Online, &normal, false, true, true),
+            base
+        );
+        assert_eq!(
+            compute_g733_poll_delay(base, 0, DeviceLifecycle::Online, &low, false, true, false),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            compute_g733_poll_delay(
+                base,
+                0,
+                DeviceLifecycle::Online,
+                &normal,
+                false,
+                true,
+                false
+            ),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            compute_g733_poll_delay(
+                base,
+                0,
+                DeviceLifecycle::Disconnected,
+                &normal,
+                false,
+                true,
+                true
+            ),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            compute_g733_poll_delay(
+                base,
+                0,
+                DeviceLifecycle::Disconnected,
+                &normal,
+                false,
+                true,
+                false
+            ),
+            Duration::from_secs(12)
+        );
+        assert_eq!(
+            compute_g733_poll_delay(
+                base,
+                0,
+                DeviceLifecycle::Disconnected,
+                &normal,
+                false,
+                false,
+                false
+            ),
+            Duration::from_secs(60)
+        );
     }
 }

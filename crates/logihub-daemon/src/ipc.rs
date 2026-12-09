@@ -4,6 +4,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use logihub_core::config::AppConfig;
@@ -24,6 +25,14 @@ use crate::rgb::normalize_rgb_config;
 use crate::state::DaemonState;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct GuiSubscriberGuard(Arc<AtomicUsize>);
+
+impl Drop for GuiSubscriberGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// Runs the Unix domain socket IPC server until `shutdown` receives `true`.
 pub async fn run_ipc_server(
@@ -125,10 +134,22 @@ async fn handle_connection(
         return;
     }
 
-    if matches!(request.command, IpcCommand::Subscribe) {
-        let (initial, mut rx) = {
+    let is_gui_sub = matches!(request.command, IpcCommand::SubscribeGui);
+    if matches!(
+        request.command,
+        IpcCommand::Subscribe | IpcCommand::SubscribeGui
+    ) {
+        let (initial, mut rx, _gui_guard) = {
             let guard = state.read().await;
-            (guard.status.clone(), guard.events_tx.subscribe())
+            let gui_guard = if is_gui_sub {
+                guard.active_gui_subscribers.fetch_add(1, Ordering::Relaxed);
+                let g = GuiSubscriberGuard(Arc::clone(&guard.active_gui_subscribers));
+                guard.wake_g733_probe();
+                Some(g)
+            } else {
+                None
+            };
+            (guard.status.clone(), guard.events_tx.subscribe(), gui_guard)
         };
         if write_json_line(
             &mut writer,
@@ -151,6 +172,12 @@ async fn handle_connection(
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                read_res = lines.read_line(&mut line) => {
+                    match read_res {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => line.clear(),
                     }
                 }
                 changed = shutdown.changed() => {
@@ -321,7 +348,7 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
             state.read().await.publish_status();
             IpcResponse::ok(IpcPayload::Ack)
         }
-        IpcCommand::Subscribe => {
+        IpcCommand::Subscribe | IpcCommand::SubscribeGui => {
             // Handled in `handle_connection`.
             IpcResponse::ok(IpcPayload::Ack)
         }
@@ -915,5 +942,71 @@ mod tests {
         assert_eq!(prof3.headset.inactive_timeout_min, 15);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn subscribe_gui_tracks_active_gui_subscribers() {
+        let socket_path = temp_path("gui_sub", "sock");
+        let config_path = temp_path("gui_sub_cfg", "toml");
+        let state = Arc::new(RwLock::new(DaemonState::new(
+            AppConfig::default(),
+            config_path.clone(),
+        )));
+        let (tx, rx) = watch::channel(false);
+        let srv_socket = socket_path.clone();
+        let srv_state = Arc::clone(&state);
+        let handle = tokio::spawn(async move { run_ipc_server(srv_socket, srv_state, rx).await });
+
+        for _ in 0..50 {
+            if socket_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert!(!state.read().await.has_gui_subscribers());
+
+        let stream = UnixStream::connect(&socket_path)
+            .await
+            .expect("connect gui subscriber");
+        let (reader, mut writer) = stream.into_split();
+        writer
+            .write_all(
+                format!(
+                    "{}\n",
+                    serde_json::to_string(&IpcRequest::new(IpcCommand::SubscribeGui)).unwrap()
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write SubscribeGui");
+
+        let mut buf_reader = BufReader::new(reader);
+        let mut initial_line = String::new();
+        buf_reader
+            .read_line(&mut initial_line)
+            .await
+            .expect("read initial status");
+        let resp: IpcResponse = serde_json::from_str(&initial_line).expect("decode initial");
+        assert!(matches!(resp.result, Ok(IpcPayload::Status(_))));
+        assert!(state.read().await.has_gui_subscribers());
+
+        drop(writer);
+        drop(buf_reader);
+
+        for _ in 0..50 {
+            if !state.read().await.has_gui_subscribers() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!state.read().await.has_gui_subscribers());
+
+        let _ = tx.send(true);
+        handle
+            .await
+            .expect("join server")
+            .expect("server clean exit");
+        let _ = fs::remove_file(&config_path);
     }
 }
