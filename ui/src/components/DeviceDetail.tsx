@@ -39,6 +39,7 @@ interface DeviceDetailProps {
   onSetDefaultInput: (id: number) => void;
   onSetSidetone: (level: number) => void;
   onSetTimeout: (minutes: number) => void;
+  onSetEqPreset: (preset: string | null) => void;
 }
 
 // Calibrated to the official top-down assets/devices/g403.webp (453x900)
@@ -239,6 +240,7 @@ export function DeviceDetail(props: DeviceDetailProps) {
             onSetDefaultOutput={props.onSetDefaultOutput}
             onSetDefaultInput={props.onSetDefaultInput}
             onSetSidetone={props.onSetSidetone}
+            onSetEqPreset={props.onSetEqPreset}
           />
         )}
         {!isMouse && tab === "power" && (

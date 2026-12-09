@@ -101,20 +101,29 @@ pub enum IpcCommand {
         /// Target volume percentage.
         volume: u8,
     },
-    /// Mute or unmute default audio output sink.
+    /// Mute or unmute default/G733 audio output sink.
     SetOutputMute {
         /// Whether to mute output.
         muted: bool,
     },
-    /// Set default microphone input source volume (0-100).
+    /// Toggle mute on default/G733 audio output sink.
+    ToggleOutputMute,
+    /// Set default/G733 microphone input source volume (0-100).
     SetInputVolume {
         /// Target volume percentage.
         volume: u8,
     },
-    /// Mute or unmute default microphone input source.
+    /// Mute or unmute default/G733 microphone input source.
     SetInputMute {
         /// Whether to mute microphone.
         muted: bool,
+    },
+    /// Toggle mute on default/G733 microphone input source.
+    ToggleInputMute,
+    /// Select or clear the EasyEffects EQ preset for the active profile.
+    SetEqPreset {
+        /// Preset name (or `None` to clear).
+        preset: Option<String>,
     },
     /// Switch default audio output sink by PipeWire node ID.
     SetDefaultOutput {

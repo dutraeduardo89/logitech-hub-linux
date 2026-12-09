@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::LogiHubError;
 use crate::models::{
     HeadsetSettings, MouseSettings, NotificationSettings, Profile, RgbConfig, RgbEffect,
+    validate_eq_preset_name,
 };
 
 /// Top-level persisted application configuration.
@@ -56,6 +57,7 @@ impl Default for AppConfig {
                         speed: 7,
                         ..RgbConfig::default()
                     },
+                    ..HeadsetSettings::default()
                 },
                 mouse: MouseSettings {
                     dpi_stages: vec![400, 800, 1600],
@@ -85,6 +87,7 @@ impl Default for AppConfig {
                         effect: RgbEffect::Off,
                         ..RgbConfig::default()
                     },
+                    ..HeadsetSettings::default()
                 },
                 mouse: MouseSettings {
                     dpi_stages: vec![800, 1200, 1600],
@@ -197,6 +200,25 @@ impl AppConfig {
                 return Err(LogiHubError::Config(format!(
                     "profile '{key}': headset.sidetone must be <= 100"
                 )));
+            }
+            if let Some(vol) = profile.headset.output_volume
+                && vol > 100
+            {
+                return Err(LogiHubError::Config(format!(
+                    "profile '{key}': headset.output_volume must be <= 100"
+                )));
+            }
+            if let Some(vol) = profile.headset.mic_volume
+                && vol > 100
+            {
+                return Err(LogiHubError::Config(format!(
+                    "profile '{key}': headset.mic_volume must be <= 100"
+                )));
+            }
+            if let Some(ref preset) = profile.easyeffects_preset
+                && !preset.trim().is_empty()
+            {
+                validate_eq_preset_name(preset)?;
             }
             validate_rgb(&profile.headset.rgb, &format!("profile '{key}' headset"))?;
 

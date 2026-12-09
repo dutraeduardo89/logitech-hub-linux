@@ -437,6 +437,12 @@ export default function App() {
                 : `Auto-off set to ${minutes} min`
             )
           }
+          onSetEqPreset={(preset) =>
+            void send(
+              { type: "set_eq_preset", preset },
+              preset ? `EQ preset set to ${preset}` : "EQ preset cleared"
+            )
+          }
         />
       ) : (
         <HomeGrid

@@ -2,9 +2,11 @@
 
 use std::sync::Arc;
 
-use logihub_core::models::Profile;
+use logihub_core::error::LogiHubError;
+use logihub_core::models::{HeadsetSettings, Profile};
 use tokio::sync::RwLock;
 
+use crate::audio::WpctlAudioBackend;
 use crate::g403::RatbagG403Backend;
 use crate::g733::HidapiG733Backend;
 use crate::state::DaemonState;
@@ -37,7 +39,7 @@ pub async fn apply_g733_profile(
 ) -> Vec<String> {
     let mut warnings = Vec::new();
 
-    let sidetone = profile.headset.sidetone;
+    let sidetone = profile.headset.sidetone.min(100);
     let timeout_min = profile.headset.inactive_timeout_min;
     let g733_rgb = profile.headset.rgb.clone();
     let g733_battery = {
@@ -72,46 +74,123 @@ pub async fn apply_g733_profile(
     warnings
 }
 
-async fn apply_easyeffects_preset(preset: Option<&str>) -> Vec<String> {
-    let mut warnings = Vec::new();
-    if let Some(preset_name) = preset.map(str::trim).filter(|name| !name.is_empty()) {
-        let owned_name = preset_name.to_string();
-        let ee_res = tokio::task::spawn_blocking(move || {
-            std::process::Command::new("easyeffects")
-                .args(["-l", &owned_name])
-                .output()
-        })
-        .await;
-        match ee_res {
-            Ok(Ok(out)) if !out.status.success() => {
-                warnings.push(format!(
-                    "EasyEffects preset '{}' failed: {}",
-                    preset_name,
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ));
-            }
-            Ok(Err(err)) => {
-                warnings.push(format!("EasyEffects unavailable: {err}"));
-            }
-            Err(err) => warnings.push(format!("EasyEffects task error: {err}")),
-            _ => {}
+async fn apply_audio_profile(
+    headset: &HeadsetSettings,
+    state: &Arc<RwLock<DaemonState>>,
+) -> Vec<String> {
+    let out_vol = headset.output_volume.map(|v| v.min(100));
+    let out_mute = headset.output_muted;
+    let mic_vol = headset.mic_volume.map(|v| v.min(100));
+    let mic_mute = headset.mic_muted;
+
+    if out_vol.is_none() && out_mute.is_none() && mic_vol.is_none() && mic_mute.is_none() {
+        return Vec::new();
+    }
+
+    let res = tokio::task::spawn_blocking(move || {
+        let backend = WpctlAudioBackend::new();
+        let mut errs = Vec::new();
+        if let Some(vol) = out_vol
+            && let Err(err) = backend.set_output_volume(vol)
+        {
+            errs.push(format!("PipeWire output volume: {err}"));
         }
+        if let Some(muted) = out_mute
+            && let Err(err) = backend.set_output_mute(muted)
+        {
+            errs.push(format!("PipeWire output mute: {err}"));
+        }
+        if let Some(vol) = mic_vol
+            && let Err(err) = backend.set_input_volume(vol)
+        {
+            errs.push(format!("PipeWire mic volume: {err}"));
+        }
+        if let Some(muted) = mic_mute
+            && let Err(err) = backend.set_input_mute(muted)
+        {
+            errs.push(format!("PipeWire mic mute: {err}"));
+        }
+        let refreshed = backend.read_state().ok();
+        (errs, refreshed)
+    })
+    .await;
+
+    match res {
+        Ok((errs, refreshed)) => {
+            if let Some(mut audio) = refreshed {
+                let mut guard = state.write().await;
+                audio.active_eq_preset = guard.status.audio.active_eq_preset.clone();
+                guard.status.audio = audio;
+            }
+            errs
+        }
+        Err(err) => vec![format!("PipeWire audio task error: {err}")],
+    }
+}
+
+async fn apply_easyeffects_preset(
+    preset: Option<&str>,
+    state: &Arc<RwLock<DaemonState>>,
+) -> Vec<String> {
+    let owned = preset
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string);
+
+    let Some(preset_name) = owned else {
+        let mut guard = state.write().await;
+        guard.status.audio.active_eq_preset = None;
+        return Vec::new();
+    };
+
+    let name_for_task = preset_name.clone();
+    let ee_res = tokio::task::spawn_blocking(move || {
+        WpctlAudioBackend::new().apply_eq_preset(Some(&name_for_task))
+    })
+    .await;
+
+    let mut warnings = Vec::new();
+    let mut guard = state.write().await;
+    match ee_res {
+        Ok(Ok(applied)) => {
+            guard.status.audio.active_eq_preset = applied;
+            guard.status.audio.warning = None;
+        }
+        Ok(Err(LogiHubError::Unsupported(_))) => {
+            let msg = format!(
+                "EasyEffects is not installed; EQ preset '{preset_name}' saved to profile only"
+            );
+            guard.status.audio.active_eq_preset = Some(preset_name);
+            guard.status.audio.easyeffects_available = false;
+            guard.status.audio.warning = Some(msg.clone());
+            warnings.push(msg);
+        }
+        Ok(Err(err)) => {
+            let msg = format!("EasyEffects preset '{preset_name}' failed: {err}");
+            guard.status.audio.warning = Some(msg.clone());
+            warnings.push(msg);
+        }
+        Err(err) => warnings.push(format!("EasyEffects task error: {err}")),
     }
     warnings
 }
 
-async fn apply_profile_with<FG403, FG733, FEE>(
+async fn apply_profile_with<FG403, FG733, FAud, FEE>(
     g403_fut: FG403,
     g733_fut: FG733,
+    audio_fut: FAud,
     ee_fut: FEE,
 ) -> Vec<String>
 where
     FG403: std::future::Future<Output = Vec<String>>,
     FG733: std::future::Future<Output = Vec<String>>,
+    FAud: std::future::Future<Output = Vec<String>>,
     FEE: std::future::Future<Output = Vec<String>>,
 {
-    let (mut warnings, g733_warnings, ee_warnings) = tokio::join!(g403_fut, g733_fut, ee_fut);
+    let (mut warnings, g733_warnings, audio_warnings, ee_warnings) =
+        tokio::join!(g403_fut, g733_fut, audio_fut, ee_fut);
     warnings.extend(g733_warnings);
+    warnings.extend(audio_warnings);
     warnings.extend(ee_warnings);
     warnings
 }
@@ -121,7 +200,8 @@ pub async fn apply_profile(profile: &Profile, state: &Arc<RwLock<DaemonState>>) 
     apply_profile_with(
         apply_g403_profile(profile, state),
         apply_g733_profile(profile, state),
-        apply_easyeffects_preset(profile.easyeffects_preset.as_deref()),
+        apply_audio_profile(&profile.headset, state),
+        apply_easyeffects_preset(profile.easyeffects_preset.as_deref(), state),
     )
     .await
 }
@@ -236,10 +316,11 @@ mod tests {
             vec!["g733 warn".to_string()]
         };
         let ee_fut = async { vec!["ee warn".to_string()] };
+        let audio_fut = async { vec!["audio warn".to_string()] };
 
         let warnings = timeout(
             Duration::from_millis(500),
-            apply_profile_with(g403_fut, g733_fut, ee_fut),
+            apply_profile_with(g403_fut, g733_fut, audio_fut, ee_fut),
         )
         .await
         .expect("parallel branches must not deadlock");
@@ -249,8 +330,27 @@ mod tests {
             vec![
                 "g403 warn".to_string(),
                 "g733 warn".to_string(),
+                "audio warn".to_string(),
                 "ee warn".to_string(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn apply_easyeffects_preset_rejects_malicious_names_gracefully() {
+        let cfg_path = temp_cfg("bad_eq");
+        let state = Arc::new(RwLock::new(DaemonState::new(
+            AppConfig::default(),
+            cfg_path.clone(),
+        )));
+
+        let warnings = apply_easyeffects_preset(Some("--inject"), &state).await;
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("failed"));
+        assert!(state.read().await.status.audio.active_eq_preset.is_none());
+
+        let cleared = apply_easyeffects_preset(None, &state).await;
+        assert!(cleared.is_empty());
+        let _ = fs::remove_file(&cfg_path);
     }
 }

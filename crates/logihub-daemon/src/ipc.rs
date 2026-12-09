@@ -10,7 +10,7 @@ use std::time::Duration;
 use logihub_core::config::AppConfig;
 use logihub_core::error::LogiHubError;
 use logihub_core::ipc::{IPC_PROTOCOL_VERSION, IpcCommand, IpcPayload, IpcRequest, IpcResponse};
-use logihub_core::models::{ButtonMapping, RgbConfig};
+use logihub_core::models::{ButtonMapping, RgbConfig, validate_eq_preset_name};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{RwLock, watch};
@@ -433,39 +433,82 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
             .await
         }
         IpcCommand::SetOutputVolume { volume } => {
-            handle_audio_op(state, move || {
-                WpctlAudioBackend::new().set_output_volume(volume)
-            })
+            let clamped = volume.min(100);
+            handle_audio_op(
+                state,
+                move || WpctlAudioBackend::new().set_output_volume(clamped),
+                move |profile, _audio| {
+                    profile.headset.output_volume = Some(clamped);
+                },
+            )
             .await
         }
         IpcCommand::SetOutputMute { muted } => {
-            handle_audio_op(state, move || {
-                WpctlAudioBackend::new().set_output_mute(muted)
-            })
+            handle_audio_op(
+                state,
+                move || WpctlAudioBackend::new().set_output_mute(muted),
+                move |profile, _audio| {
+                    profile.headset.output_muted = Some(muted);
+                },
+            )
+            .await
+        }
+        IpcCommand::ToggleOutputMute => {
+            handle_audio_op(
+                state,
+                || WpctlAudioBackend::new().toggle_output_mute(),
+                |profile, audio| {
+                    profile.headset.output_muted = Some(audio.output_muted);
+                },
+            )
             .await
         }
         IpcCommand::SetInputVolume { volume } => {
-            handle_audio_op(state, move || {
-                WpctlAudioBackend::new().set_input_volume(volume)
-            })
+            let clamped = volume.min(100);
+            handle_audio_op(
+                state,
+                move || WpctlAudioBackend::new().set_input_volume(clamped),
+                move |profile, _audio| {
+                    profile.headset.mic_volume = Some(clamped);
+                },
+            )
             .await
         }
         IpcCommand::SetInputMute { muted } => {
-            handle_audio_op(state, move || {
-                WpctlAudioBackend::new().set_input_mute(muted)
-            })
+            handle_audio_op(
+                state,
+                move || WpctlAudioBackend::new().set_input_mute(muted),
+                move |profile, _audio| {
+                    profile.headset.mic_muted = Some(muted);
+                },
+            )
             .await
         }
+        IpcCommand::ToggleInputMute => {
+            handle_audio_op(
+                state,
+                || WpctlAudioBackend::new().toggle_input_mute(),
+                |profile, audio| {
+                    profile.headset.mic_muted = Some(audio.input_muted);
+                },
+            )
+            .await
+        }
+        IpcCommand::SetEqPreset { preset } => handle_set_eq_preset(state, preset).await,
         IpcCommand::SetDefaultOutput { id } => {
-            handle_audio_op(state, move || {
-                WpctlAudioBackend::new().set_default_output(id)
-            })
+            handle_audio_op(
+                state,
+                move || WpctlAudioBackend::new().set_default_output(id),
+                |_, _| {},
+            )
             .await
         }
         IpcCommand::SetDefaultInput { id } => {
-            handle_audio_op(state, move || {
-                WpctlAudioBackend::new().set_default_input(id)
-            })
+            handle_audio_op(
+                state,
+                move || WpctlAudioBackend::new().set_default_input(id),
+                |_, _| {},
+            )
             .await
         }
         IpcCommand::UpdateNotificationSettings { settings } => {
@@ -538,9 +581,10 @@ pub(crate) fn apply_imported_config_in_state(
     guard.status.active_profile = active_prof.name.clone();
     guard.status.active_auto_app = None;
     guard.status.notifications = guard.config.notifications.clone();
-    guard.status.g733.sidetone = Some(active_prof.headset.sidetone);
+    guard.status.g733.sidetone = Some(active_prof.headset.sidetone.min(100));
     guard.status.g733.inactive_timeout_min = Some(active_prof.headset.inactive_timeout_min);
     guard.status.g733.rgb = active_prof.headset.rgb.clone();
+    guard.status.audio.active_eq_preset = active_prof.easyeffects_preset.clone();
     guard.status.g403.rgb = active_prof.mouse.rgb.clone();
     guard.status.g403.dpi_stages = active_prof.mouse.dpi_stages.clone();
     guard.status.g403.active_dpi = Some(active_prof.mouse.active_dpi);
@@ -591,7 +635,10 @@ pub(crate) fn reset_state_to_defaults(guard: &mut DaemonState) -> logihub_core::
     guard.status.active_profile = "default".to_string();
     guard.status.active_auto_app = None;
     guard.status.notifications = guard.config.notifications.clone();
+    guard.status.g733.sidetone = Some(active_prof.headset.sidetone.min(100));
+    guard.status.g733.inactive_timeout_min = Some(active_prof.headset.inactive_timeout_min);
     guard.status.g733.rgb = active_prof.headset.rgb.clone();
+    guard.status.audio.active_eq_preset = active_prof.easyeffects_preset.clone();
     guard.status.g403.rgb = active_prof.mouse.rgb.clone();
     guard.status.g403.dpi_stages = active_prof.mouse.dpi_stages.clone();
     guard.status.g403.active_dpi = Some(active_prof.mouse.active_dpi);
@@ -698,9 +745,10 @@ pub(crate) fn persist_rgb_in_state(guard: &mut DaemonState, device: &str, config
     persist_rgb_devices(guard, &[device], &config);
 }
 
-async fn handle_audio_op<F>(state: &Arc<RwLock<DaemonState>>, op: F) -> IpcResponse
+async fn handle_audio_op<F, P>(state: &Arc<RwLock<DaemonState>>, op: F, persist: P) -> IpcResponse
 where
     F: FnOnce() -> Result<(), LogiHubError> + Send + 'static,
+    P: FnOnce(&mut logihub_core::models::Profile, &logihub_core::models::AudioState),
 {
     let res = tokio::task::spawn_blocking(move || {
         op()?;
@@ -708,13 +756,96 @@ where
     })
     .await;
     match res {
-        Ok(Ok(audio)) => {
+        Ok(Ok(mut audio)) => {
             let mut guard = state.write().await;
+            let active = guard.config.active_profile.clone();
+            if let Some(profile) = guard.config.profiles.get_mut(&active) {
+                persist(profile, &audio);
+                audio.active_eq_preset = profile.easyeffects_preset.clone();
+            } else {
+                audio.active_eq_preset = guard.status.audio.active_eq_preset.clone();
+            }
             guard.status.audio = audio;
+            if let Err(err) = guard.config.save_to_path(&guard.config_path) {
+                warn!(error = %err, "failed to persist audio setting");
+            }
             guard.publish_status();
             IpcResponse::ok(IpcPayload::Ack)
         }
-        Ok(Err(err)) => error_to_ipc(err),
+        Ok(Err(err)) => {
+            if matches!(err, LogiHubError::Unsupported(_)) {
+                let mut guard = state.write().await;
+                guard.status.audio.pipewire_available = false;
+                guard.status.audio.warning = Some(err.to_string());
+                guard.publish_status();
+            }
+            error_to_ipc(err)
+        }
+        Err(err) => IpcResponse::err("hardware_error", err.to_string()),
+    }
+}
+
+async fn handle_set_eq_preset(
+    state: &Arc<RwLock<DaemonState>>,
+    preset: Option<String>,
+) -> IpcResponse {
+    let validated = match preset.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match validate_eq_preset_name(raw) {
+            Ok(valid) => Some(valid),
+            Err(err) => return IpcResponse::err("invalid_preset", err.to_string()),
+        },
+        None => None,
+    };
+
+    let for_task = validated.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let backend = WpctlAudioBackend::new();
+        let apply_res = backend.apply_eq_preset(for_task.as_deref());
+        (apply_res, backend.read_state().ok())
+    })
+    .await;
+
+    match res {
+        Ok((Ok(applied), refreshed)) => {
+            let mut guard = state.write().await;
+            if let Some(mut audio) = refreshed {
+                audio.active_eq_preset = applied.clone();
+                guard.status.audio = audio;
+            } else {
+                guard.status.audio.active_eq_preset = applied.clone();
+                guard.status.audio.warning = None;
+            }
+            let active = guard.config.active_profile.clone();
+            if let Some(profile) = guard.config.profiles.get_mut(&active) {
+                profile.easyeffects_preset = applied;
+            }
+            if let Err(err) = guard.config.save_to_path(&guard.config_path) {
+                warn!(error = %err, "failed to persist EQ preset");
+            }
+            guard.publish_status();
+            IpcResponse::ok(IpcPayload::Ack)
+        }
+        Ok((Err(LogiHubError::Unsupported(_)), refreshed)) => {
+            let mut guard = state.write().await;
+            if let Some(audio) = refreshed {
+                guard.status.audio = audio;
+            }
+            guard.status.audio.easyeffects_available = false;
+            guard.status.audio.active_eq_preset = validated.clone();
+            guard.status.audio.warning = validated.as_ref().map(|p| {
+                format!("EasyEffects is not installed; EQ preset '{p}' saved to profile only")
+            });
+            let active = guard.config.active_profile.clone();
+            if let Some(profile) = guard.config.profiles.get_mut(&active) {
+                profile.easyeffects_preset = validated;
+            }
+            if let Err(err) = guard.config.save_to_path(&guard.config_path) {
+                warn!(error = %err, "failed to persist EQ preset");
+            }
+            guard.publish_status();
+            IpcResponse::ok(IpcPayload::Ack)
+        }
+        Ok((Err(err), _)) => error_to_ipc(err),
         Err(err) => IpcResponse::err("hardware_error", err.to_string()),
     }
 }
@@ -1519,5 +1650,27 @@ mod tests {
             .expect("join server")
             .expect("server clean exit");
         let _ = fs::remove_file(&config_path);
+    }
+
+    #[tokio::test]
+    async fn dispatch_set_eq_preset_rejects_invalid_names() {
+        let cfg_path = temp_path("eq_reject", "toml");
+        let state = Arc::new(RwLock::new(DaemonState::new(
+            AppConfig::default(),
+            cfg_path.clone(),
+        )));
+
+        for bad in ["--version", "../etc/passwd", "foo/bar", "bad;cmd"] {
+            let resp = dispatch_command(
+                IpcCommand::SetEqPreset {
+                    preset: Some(bad.to_string()),
+                },
+                &state,
+            )
+            .await;
+            let err = resp.result.expect_err("invalid EQ preset must error");
+            assert_eq!(err.code, "invalid_preset");
+        }
+        let _ = fs::remove_file(&cfg_path);
     }
 }
