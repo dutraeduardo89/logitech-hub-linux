@@ -82,9 +82,9 @@ pub enum IpcCommand {
         /// Zero-based onboard profile index.
         index: u8,
     },
-    /// Apply RGB configuration to a named device (`g733` or `g403`).
+    /// Apply RGB configuration to a named device (`g733`, `g403`, or `all`/`sync` in parallel).
     SetRgb {
-        /// Target device identifier.
+        /// Target device identifier (`g733`, `g403`, `all`, or `sync`).
         device: String,
         /// Desired RGB settings.
         config: RgbConfig,

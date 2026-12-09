@@ -92,19 +92,13 @@ pub async fn apply_g733_profile(
     warnings
 }
 
-/// Applies `profile` across all native hardware backends, returning non-fatal warnings.
-pub async fn apply_profile(profile: &Profile, state: &Arc<RwLock<DaemonState>>) -> Vec<String> {
-    let mut warnings = apply_g403_profile(profile, state).await;
-    warnings.extend(apply_g733_profile(profile, state).await);
-
-    // Optional EasyEffects EQ preset.
-    if let Some(ref preset) = profile.easyeffects_preset
-        && !preset.trim().is_empty()
-    {
-        let preset_name = preset.clone();
+async fn apply_easyeffects_preset(preset: Option<&str>) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Some(preset_name) = preset.map(str::trim).filter(|name| !name.is_empty()) {
+        let owned_name = preset_name.to_string();
         let ee_res = tokio::task::spawn_blocking(move || {
             std::process::Command::new("easyeffects")
-                .args(["-l", &preset_name])
+                .args(["-l", &owned_name])
                 .output()
         })
         .await;
@@ -112,7 +106,7 @@ pub async fn apply_profile(profile: &Profile, state: &Arc<RwLock<DaemonState>>) 
             Ok(Ok(out)) if !out.status.success() => {
                 warnings.push(format!(
                     "EasyEffects preset '{}' failed: {}",
-                    preset,
+                    preset_name,
                     String::from_utf8_lossy(&out.stderr).trim()
                 ));
             }
@@ -123,8 +117,33 @@ pub async fn apply_profile(profile: &Profile, state: &Arc<RwLock<DaemonState>>) 
             _ => {}
         }
     }
-
     warnings
+}
+
+async fn apply_profile_with<FG403, FG733, FEE>(
+    g403_fut: FG403,
+    g733_fut: FG733,
+    ee_fut: FEE,
+) -> Vec<String>
+where
+    FG403: std::future::Future<Output = Vec<String>>,
+    FG733: std::future::Future<Output = Vec<String>>,
+    FEE: std::future::Future<Output = Vec<String>>,
+{
+    let (mut warnings, g733_warnings, ee_warnings) = tokio::join!(g403_fut, g733_fut, ee_fut);
+    warnings.extend(g733_warnings);
+    warnings.extend(ee_warnings);
+    warnings
+}
+
+/// Applies `profile` across all native hardware backends in parallel, returning non-fatal warnings.
+pub async fn apply_profile(profile: &Profile, state: &Arc<RwLock<DaemonState>>) -> Vec<String> {
+    apply_profile_with(
+        apply_g403_profile(profile, state),
+        apply_g733_profile(profile, state),
+        apply_easyeffects_preset(profile.easyeffects_preset.as_deref()),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -216,5 +235,42 @@ mod tests {
         assert_eq!(guard.status.g403.polling_rate_hz, Some(500));
         assert_eq!(guard.status.g403.rgb.color_hex, "#FF0055");
         let _ = fs::remove_file(&cfg_path);
+    }
+
+    #[tokio::test]
+    async fn apply_profile_with_runs_branches_in_parallel() {
+        use std::time::Duration;
+        use tokio::sync::Barrier;
+        use tokio::time::timeout;
+
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+
+        let g403_fut = async move {
+            b1.wait().await;
+            vec!["g403 warn".to_string()]
+        };
+        let g733_fut = async move {
+            b2.wait().await;
+            vec!["g733 warn".to_string()]
+        };
+        let ee_fut = async { vec!["ee warn".to_string()] };
+
+        let warnings = timeout(
+            Duration::from_millis(500),
+            apply_profile_with(g403_fut, g733_fut, ee_fut),
+        )
+        .await
+        .expect("parallel branches must not deadlock");
+
+        assert_eq!(
+            warnings,
+            vec![
+                "g403 warn".to_string(),
+                "g733 warn".to_string(),
+                "ee warn".to_string(),
+            ]
+        );
     }
 }
