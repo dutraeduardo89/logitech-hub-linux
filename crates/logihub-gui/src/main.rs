@@ -4,12 +4,14 @@
 //! zero-delay push updates and exits completely (0 MB RAM) when the window closes.
 
 mod helpers;
+mod single_instance;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use logihub_core::ipc::{
-    IpcCommand, IpcPayload, IpcRequest, default_socket_path, send_ipc_request, subscribe_ipc_events,
+    IpcCommand, IpcPayload, IpcRequest, default_socket_path, send_ipc_request,
+    subscribe_ipc_gui_events,
 };
 use logihub_core::models::DeviceStatus;
 use serde::Serialize;
@@ -193,7 +195,25 @@ async fn set_startup_enabled(enabled: bool) -> Result<bool, String> {
     .map_err(|e| format!("startup task failed: {e}"))?
 }
 
+fn focus_main_window(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
 fn main() {
+    let instance_guard = match single_instance::acquire(&single_instance::default_gui_socket_path())
+    {
+        Ok(single_instance::AcquireOutcome::Primary(guard)) => Some(guard),
+        Ok(single_instance::AcquireOutcome::SecondaryNotified) => return,
+        Err(err) => {
+            eprintln!("warning: single-instance guard unavailable: {err}");
+            None
+        }
+    };
+
     // SAFETY: Called at process start on the single main thread before spawning threads or initializing GTK/WebKit.
     unsafe {
         if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
@@ -204,29 +224,55 @@ fn main() {
         }
     }
 
+    let focus_listener =
+        instance_guard
+            .as_ref()
+            .and_then(|guard| match guard.try_clone_listener() {
+                Ok(listener) => Some(listener),
+                Err(err) => {
+                    eprintln!("warning: failed to clone single-instance listener: {err}");
+                    None
+                }
+            });
+
     tauri::Builder::default()
-        .setup(|app| {
+        .setup(move |app| {
             if let Some(win) = app.get_webview_window("main")
                 && let Ok(icon) =
                     tauri::image::Image::from_bytes(include_bytes!("../icons/128x128.png"))
             {
                 let _ = win.set_icon(icon);
             }
+            if let Some(listener) = focus_listener {
+                let focus_handle = app.handle().clone();
+                single_instance::spawn_focus_listener(listener, move || {
+                    focus_main_window(&focus_handle);
+                });
+            }
             let handle = app.handle().clone();
             std::thread::spawn(move || {
                 let socket = default_socket_path();
+                let mut was_disconnected = false;
                 loop {
-                    let res = subscribe_ipc_events(&socket, |status| {
+                    let _res = subscribe_ipc_gui_events(&socket, |status| {
+                        if was_disconnected {
+                            was_disconnected = false;
+                            let _ = handle.emit("daemon-online", true);
+                        }
                         let _ = handle.emit("device-status", &status);
                         true
                     });
-                    if res.is_err() {
-                        let _ = handle.emit("daemon-online", false);
-                    }
+                    was_disconnected = true;
+                    let _ = handle.emit("daemon-online", false);
                     std::thread::sleep(Duration::from_secs(2));
                 }
             });
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { .. } = event {
+                window.app_handle().exit(0);
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
@@ -238,4 +284,6 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Logitech Hub Linux GUI");
+
+    drop(instance_guard);
 }

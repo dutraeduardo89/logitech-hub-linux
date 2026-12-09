@@ -1,6 +1,8 @@
 //! Shared daemon state guarded by an async read-write lock with broadcast push events.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use logihub_core::config::AppConfig;
 use logihub_core::models::DeviceStatus;
@@ -19,6 +21,8 @@ pub struct DaemonState {
     pub events_tx: broadcast::Sender<DeviceStatus>,
     /// Optional wakeup sender to trigger an immediate G733 fast-verify probe (e.g. on HID++ `0x05`).
     pub g733_wake_tx: Option<mpsc::Sender<()>>,
+    /// Number of currently connected desktop GUI subscriber streams.
+    pub active_gui_subscribers: Arc<AtomicUsize>,
 }
 
 impl DaemonState {
@@ -36,7 +40,13 @@ impl DaemonState {
             status,
             events_tx,
             g733_wake_tx: None,
+            active_gui_subscribers: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Returns `true` when at least one GUI client is actively subscribed.
+    pub fn has_gui_subscribers(&self) -> bool {
+        self.active_gui_subscribers.load(Ordering::Relaxed) > 0
     }
 
     /// Wakes the G733 poll loop immediately for fast-verify probing.

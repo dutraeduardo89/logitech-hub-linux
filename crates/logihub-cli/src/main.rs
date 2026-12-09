@@ -41,9 +41,9 @@ enum Command {
         #[command(subcommand)]
         action: AudioAction,
     },
-    /// Quick shortcut to configure RGB lighting on `g733` or `g403`.
+    /// Quick shortcut to configure RGB lighting on `g733`, `g403`, or `all`/`sync`.
     Led {
-        /// Target device (`g733` or `g403`).
+        /// Target device (`g733`, `g403`, `all`, or `sync`).
         device: String,
         /// Lighting effect (`fixed`, `breathing`, `cycle`, `battery_reactive`, `off`).
         #[arg(long)]

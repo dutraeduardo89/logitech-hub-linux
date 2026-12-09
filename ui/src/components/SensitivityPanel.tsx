@@ -222,25 +222,47 @@ export function SensitivityPanel({
         <label className="text-[11px] font-semibold uppercase tracking-wider text-[#9A9AA6]">
           Onboard Memory Profile
         </label>
-        <div className="grid grid-cols-3 gap-1.5">
-          {[0, 1, 2].map((slot) => {
-            const active = g403.active_profile === slot;
-            return (
-              <button
-                key={slot}
-                type="button"
-                onClick={() => onSetOnboardProfile(slot)}
-                className={`h-8 rounded-md text-xs font-semibold border transition-colors cursor-pointer whitespace-nowrap ${
-                  active
-                    ? "bg-[#00B8FC] border-[#00B8FC] text-[#08080A]"
-                    : "bg-[#18181F] border-[#26262E] text-[#C4C4CE] hover:border-[#3A3A48] hover:text-white"
-                }`}
-              >
-                Slot {slot + 1}
-              </button>
-            );
-          })}
-        </div>
+        {(() => {
+          const slots =
+            g403.available_profiles && g403.available_profiles.length > 0
+              ? g403.available_profiles
+              : [g403.active_profile ?? 0];
+          const colsClass =
+            slots.length === 1
+              ? "grid-cols-1"
+              : slots.length === 2
+                ? "grid-cols-2"
+                : "grid-cols-3";
+          return (
+            <>
+              <div className={`grid ${colsClass} gap-1.5`}>
+                {slots.map((slot) => {
+                  const active = g403.active_profile === slot;
+                  return (
+                    <button
+                      key={slot}
+                      type="button"
+                      disabled={active}
+                      onClick={() => onSetOnboardProfile(slot)}
+                      className={`h-8 rounded-md text-xs font-semibold border transition-colors whitespace-nowrap ${
+                        active
+                          ? "bg-[#00B8FC] border-[#00B8FC] text-[#08080A] cursor-default"
+                          : "bg-[#18181F] border-[#26262E] text-[#C4C4CE] hover:border-[#3A3A48] hover:text-white cursor-pointer"
+                      }`}
+                    >
+                      Slot {slot + 1}
+                    </button>
+                  );
+                })}
+              </div>
+              {slots.length === 1 && (
+                <p className="text-[11px] text-[#7E7E8A]">
+                  1 onboard profile supported by G403 hardware
+                </p>
+              )}
+            </>
+          );
+        })()}
       </div>
     </div>
   );

@@ -168,13 +168,11 @@ impl Tray for LogiHubTray {
                             effect: RgbEffect::Off,
                             ..RgbConfig::default()
                         };
-                        for dev in ["g733", "g403"] {
-                            let req = IpcRequest::new(IpcCommand::SetRgb {
-                                device: dev.to_string(),
-                                config: off.clone(),
-                            });
-                            let _ = send_ipc_request(&this.socket_path, &req);
-                        }
+                        let req = IpcRequest::new(IpcCommand::SetRgb {
+                            device: "all".to_string(),
+                            config: off,
+                        });
+                        let _ = send_ipc_request(&this.socket_path, &req);
                     }),
                     ..Default::default()
                 }

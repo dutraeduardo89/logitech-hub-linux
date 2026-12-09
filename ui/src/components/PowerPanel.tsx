@@ -11,21 +11,25 @@ const TIMEOUTS = [0, 5, 10, 15, 30, 60];
 export function PowerPanel({ g733, onSetTimeout }: PowerPanelProps) {
   const bat = g733.battery;
   const pct = Math.max(0, Math.min(100, bat.percentage ?? 0));
+  const isCharging =
+    bat.charging === "charging" ||
+    bat.charging === "full" ||
+    Boolean(g733.usb_charging_connected);
+  const isFull = bat.charging === "full";
 
-  const stateLabel = !g733.connected
-    ? "Headset Offline"
-    : bat.charging === "charging"
+  const stateLabel = isFull
+    ? "Fully Charged"
+    : isCharging
       ? "Charging via USB-C"
-      : bat.charging === "full"
-        ? "Fully Charged"
+      : !g733.connected
+        ? "Headset Offline"
         : "On Battery";
 
-  const barColor =
-    bat.charging === "charging" || bat.charging === "full"
-      ? "bg-[#00E676]"
-      : pct <= 20
-        ? "bg-[#FF4D6D]"
-        : "bg-[#00B8FC]";
+  const barColor = isCharging
+    ? "bg-[#00E676]"
+    : pct <= 20
+      ? "bg-[#FF4D6D]"
+      : "bg-[#00B8FC]";
 
   return (
     <div className="space-y-6">
@@ -43,7 +47,9 @@ export function PowerPanel({ g733, onSetTimeout }: PowerPanelProps) {
         <div className="flex items-end justify-between">
           <div>
             <div className="text-3xl font-bold text-white tabular-nums leading-none">
-              {g733.connected && bat.percentage !== null ? `${pct}%` : "--"}
+              {(g733.connected || isCharging) && bat.percentage !== null
+                ? `${pct}%`
+                : "--"}
             </div>
             <div className="text-xs text-[#9A9AA6] mt-1.5 flex items-center gap-1.5">
               <BatteryCharging className="w-3.5 h-3.5 text-[#00B8FC]" />
@@ -58,7 +64,9 @@ export function PowerPanel({ g733, onSetTimeout }: PowerPanelProps) {
             <div className="text-[11px] text-[#8A8A96] flex items-center justify-end gap-1">
               <Clock className="w-3 h-3" />
               <span>
-                {!g733.connected ? "Offline" : formatBatteryStatus(bat)}
+                {!g733.connected && !isCharging
+                  ? "Offline"
+                  : formatBatteryStatus(bat)}
               </span>
             </div>
           </div>
@@ -68,11 +76,19 @@ export function PowerPanel({ g733, onSetTimeout }: PowerPanelProps) {
         <div className="w-full h-2 rounded-full bg-[#26262E] overflow-hidden">
           <div
             className={`h-full transition-all duration-300 ${
-              g733.connected && bat.charging === "charging"
-                ? "ghub-charging-bar"
-                : barColor
+              isCharging && !isFull ? "ghub-charging-bar" : barColor
             }`}
-            style={{ width: `${g733.connected ? pct : 0}%` }}
+            style={{
+              width: `${
+                isFull
+                  ? 100
+                  : bat.percentage !== null && (g733.connected || isCharging)
+                    ? pct
+                    : isCharging
+                      ? 100
+                      : 0
+              }%`,
+            }}
           />
         </div>
 
