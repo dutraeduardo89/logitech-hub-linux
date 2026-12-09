@@ -72,6 +72,7 @@ export interface G403State {
   active_dpi: number | null;
   polling_rate_hz: number | null;
   active_profile: number | null;
+  available_profiles?: number[];
   rgb: RgbConfig;
   buttons: ButtonMapping[];
 }
@@ -239,6 +240,7 @@ export const DEFAULT_DEVICE_STATUS: DeviceStatus = {
     active_dpi: 800,
     polling_rate_hz: 1000,
     active_profile: 0,
+    available_profiles: [0],
     rgb: {
       enabled: true,
       effect: "fixed",

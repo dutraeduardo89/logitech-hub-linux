@@ -171,7 +171,9 @@ export default function App() {
       try {
         await dispatchIpc(cmd);
         if (successMsg) setToast(successMsg);
-        await refreshSnapshot();
+        if (cmd.type === "reset_defaults" || !daemonOnline) {
+          await refreshSnapshot();
+        }
       } catch (err) {
         const msg = String(err);
         if (msg.includes("0x05") || msg.includes("device_offline")) {
@@ -181,7 +183,7 @@ export default function App() {
         }
       }
     },
-    [refreshSnapshot]
+    [daemonOnline, refreshSnapshot]
   );
 
   const selectedDevice: DetectedDevice | null = useMemo(() => {
@@ -321,12 +323,19 @@ export default function App() {
               `Polling rate: ${rate_hz} Hz`
             )
           }
-          onSetOnboardProfile={(index) =>
+          onSetOnboardProfile={(index) => {
+            const available = status.g403.available_profiles;
+            if (available && available.length > 0 && !available.includes(index)) {
+              return;
+            }
+            if (status.g403.active_profile === index) {
+              return;
+            }
             void send(
               { type: "set_g403_profile", index },
               `Onboard Slot ${index + 1} active`
-            )
-          }
+            );
+          }}
           onAssignButton={(index, action) =>
             void send(
               { type: "set_g403_button", index, action },

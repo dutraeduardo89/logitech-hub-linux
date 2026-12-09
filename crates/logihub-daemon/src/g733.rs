@@ -25,6 +25,7 @@ pub const G733_WIRED_PID: u16 = 0x0ab6;
 /// HID++ 2.0 vendor-defined usage page preferred for G733 control/telemetry.
 pub const HIDPP_USAGE_PAGE: u16 = 0xff43;
 
+const HIDPP_SHORT_REPORT_ID: u8 = 0x10;
 const HIDPP_LONG_REPORT_ID: u8 = 0x11;
 const HIDPP_RECEIVER_INDEX: u8 = 0xff;
 const HIDPP_ERROR_FEATURE: u8 = 0xff;
@@ -36,6 +37,7 @@ const FEATURE_ID_RGB_EFFECTS: u16 = 0x8070;
 const FEATURE_ID_SIDETONE: u16 = 0x8300;
 const FEATURE_ID_BATTERY_ADC: u16 = 0x1f20;
 const FEATURE_ID_UNIFIED_BATTERY: u16 = 0x1004;
+const FEATURE_ID_BATTERY_VOLTAGE: u16 = 0x1001;
 const FEATURE_ID_BATTERY_LEVEL: u16 = 0x1000;
 
 const RGB_GET_COUNT_FN: u8 = 0x0a;
@@ -43,11 +45,14 @@ const RGB_SET_EFFECT_FN: u8 = 0x3a;
 const SIDETONE_GET_FN: u8 = 0x0a;
 const SIDETONE_SET_FN: u8 = 0x1a;
 const BATTERY_GET_VOLTAGE_FN: u8 = 0x0a;
+const BATTERY_1001_GET_VOLTAGE_FN: u8 = 0x0a;
+const BATTERY_1004_GET_STATUS_FN: u8 = 0x1a;
+const BATTERY_1000_GET_LEVEL_FN: u8 = 0x0a;
 const TIMEOUT_GET_FN: u8 = 0x1a;
 const TIMEOUT_SET_FN: u8 = 0x2a;
 
-const READ_TIMEOUT_MS: i32 = 350;
-const MAX_READ_ATTEMPTS: usize = 2;
+const READ_TIMEOUT_MS: i32 = 250;
+const MAX_READ_ATTEMPTS: usize = 4;
 
 /// Raw battery telemetry frame decoded from a G733 HID++ 2.0 response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +61,8 @@ pub struct G733RawBattery {
     pub voltage_mv: u16,
     /// Charging status reported by the headset.
     pub charging: ChargingState,
+    /// Direct battery percentage when reported natively by the hardware (`0x1004`, `0x1000`, sysfs `capacity`).
+    pub reported_pct: Option<u8>,
 }
 
 /// Hardware backend abstraction for querying G733 battery telemetry.
@@ -64,11 +71,114 @@ pub trait G733Backend: Send {
     fn poll_battery(&mut self) -> Result<G733RawBattery, LogiHubError>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatteryFeature {
+    Adc1f20(u8),
+    Unified1004(u8),
+    Voltage1001(u8),
+    Level1000(u8),
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 struct G733Features {
     rgb: Option<u8>,
     sidetone: Option<u8>,
-    battery: Option<u8>,
+    timeout: Option<u8>,
+    battery: Option<BatteryFeature>,
+}
+
+pub(crate) fn parse_battery_1f20(buf: &[u8]) -> Option<G733RawBattery> {
+    if buf.len() < 7 {
+        return None;
+    }
+    let voltage_mv = u16::from_be_bytes([buf[4], buf[5]]);
+    if !(2800..=4500).contains(&voltage_mv) {
+        return None;
+    }
+    let charging = match buf[6] {
+        0x01 => ChargingState::Discharging,
+        0x02 | 0x03 => ChargingState::Charging,
+        0x04 | 0x05 => ChargingState::Full,
+        _ => ChargingState::Unknown,
+    };
+    Some(G733RawBattery {
+        voltage_mv,
+        charging,
+        reported_pct: None,
+    })
+}
+
+pub(crate) fn parse_battery_1001(buf: &[u8]) -> Option<G733RawBattery> {
+    if buf.len() < 7 {
+        return None;
+    }
+    let voltage_mv = u16::from_be_bytes([buf[4], buf[5]]);
+    if !(2800..=4500).contains(&voltage_mv) {
+        return None;
+    }
+    let flags = buf[6];
+    let charging = if (flags & 0x80) != 0 {
+        if (flags & 0x07) == 0x03 || voltage_mv >= 4195 {
+            ChargingState::Full
+        } else {
+            ChargingState::Charging
+        }
+    } else {
+        ChargingState::Discharging
+    };
+    Some(G733RawBattery {
+        voltage_mv,
+        charging,
+        reported_pct: None,
+    })
+}
+
+pub(crate) fn parse_battery_1004(buf: &[u8]) -> Option<G733RawBattery> {
+    if buf.len() < 7 {
+        return None;
+    }
+    let pct = buf[4];
+    if pct > 100 {
+        return None;
+    }
+    if pct == 0 && (buf[5] & 0x0f) == 0 && !matches!(buf[6], 1..=4) {
+        return None;
+    }
+    let charging = match buf[6] {
+        0x00 => ChargingState::Discharging,
+        0x01 | 0x02 | 0x04 => ChargingState::Charging,
+        0x03 => ChargingState::Full,
+        _ => ChargingState::Unknown,
+    };
+    Some(G733RawBattery {
+        voltage_mv: percentage_to_voltage(pct),
+        charging,
+        reported_pct: Some(pct),
+    })
+}
+
+pub(crate) fn parse_battery_1000(buf: &[u8]) -> Option<G733RawBattery> {
+    if buf.len() < 7 {
+        return None;
+    }
+    let pct = buf[4];
+    if pct > 100 {
+        return None;
+    }
+    if pct == 0 && !matches!(buf[6], 1..=4) {
+        return None;
+    }
+    let charging = match buf[6] {
+        0x00 => ChargingState::Discharging,
+        0x01 | 0x02 | 0x04 => ChargingState::Charging,
+        0x03 => ChargingState::Full,
+        _ => ChargingState::Unknown,
+    };
+    Some(G733RawBattery {
+        voltage_mv: percentage_to_voltage(pct),
+        charging,
+        reported_pct: Some(pct),
+    })
 }
 
 /// Maps UI speed (`1..=10`) to HID++ `0x8070` effect period in milliseconds (`10000..=1000`).
@@ -182,7 +292,7 @@ impl HidapiG733Backend {
     /// Reads the current G733 inactivity auto-power-off timeout in minutes.
     pub fn get_inactive_timeout(&mut self) -> Result<u8, LogiHubError> {
         let resp = self.request_with_rediscovery(
-            |f| f.battery,
+            |f| f.timeout,
             "G733 timeout feature (0x1f20) not discovered",
             TIMEOUT_GET_FN,
             &[],
@@ -193,7 +303,7 @@ impl HidapiG733Backend {
     /// Sets the G733 inactivity auto-power-off timeout in minutes (`0` disables).
     pub fn set_inactive_timeout(&mut self, minutes: u8) -> Result<(), LogiHubError> {
         self.request_with_rediscovery(
-            |f| f.battery,
+            |f| f.timeout,
             "G733 timeout feature (0x1f20) not discovered",
             TIMEOUT_SET_FN,
             &[minutes],
@@ -347,10 +457,27 @@ impl HidapiG733Backend {
         debug!("opened G733 HID++ interface");
         self.device = Some(dev);
 
+        let timeout = self.discover_feature(FEATURE_ID_BATTERY_ADC);
+        let battery = timeout
+            .map(BatteryFeature::Adc1f20)
+            .or_else(|| {
+                self.discover_feature(FEATURE_ID_UNIFIED_BATTERY)
+                    .map(BatteryFeature::Unified1004)
+            })
+            .or_else(|| {
+                self.discover_feature(FEATURE_ID_BATTERY_VOLTAGE)
+                    .map(BatteryFeature::Voltage1001)
+            })
+            .or_else(|| {
+                self.discover_feature(FEATURE_ID_BATTERY_LEVEL)
+                    .map(BatteryFeature::Level1000)
+            });
+
         self.features = G733Features {
             rgb: self.discover_feature(FEATURE_ID_RGB_EFFECTS),
             sidetone: self.discover_feature(FEATURE_ID_SIDETONE),
-            battery: self.discover_feature(FEATURE_ID_BATTERY_ADC),
+            timeout,
+            battery,
         };
         debug!(?self.features, "discovered G733 HID++ 2.0 feature indices");
         Ok(())
@@ -390,8 +517,8 @@ impl HidapiG733Backend {
             return Err(LogiHubError::Hardware(format!("HID++ write failed: {err}")));
         }
 
-        let mut buf = [0u8; 20];
         for _ in 0..MAX_READ_ATTEMPTS {
+            let mut buf = [0u8; 20];
             let read = match device.read_timeout(&mut buf, READ_TIMEOUT_MS) {
                 Ok(n) => n,
                 Err(err) => {
@@ -402,11 +529,11 @@ impl HidapiG733Backend {
             if read == 0 {
                 continue;
             }
-            if read >= 6
-                && buf[0] == HIDPP_LONG_REPORT_ID
-                && (buf[2] == feature_idx || buf[2] == HIDPP_ERROR_FEATURE)
-            {
-                if buf[2] == HIDPP_ERROR_FEATURE {
+            if read >= 6 && (buf[0] == HIDPP_LONG_REPORT_ID || buf[0] == HIDPP_SHORT_REPORT_ID) {
+                if buf[2] == feature_idx && (buf[3] == fn_sw || (buf[3] & 0x0f) == (fn_sw & 0x0f)) {
+                    return Ok(buf);
+                }
+                if buf[2] == HIDPP_ERROR_FEATURE && buf[3] == feature_idx {
                     let code = buf[5];
                     if code == 0x05 {
                         self.reset_connection();
@@ -415,7 +542,6 @@ impl HidapiG733Backend {
                         "G733 HID++ error code 0x{code:02x} for feature 0x{feature_idx:02x}"
                     )));
                 }
-                return Ok(buf);
             }
         }
 
@@ -435,22 +561,36 @@ impl HidapiG733Backend {
 impl G733Backend for HidapiG733Backend {
     fn poll_battery(&mut self) -> Result<G733RawBattery, LogiHubError> {
         self.ensure_connected()?;
-        let idx = self.features.battery.ok_or_else(|| {
-            LogiHubError::Unsupported("G733 battery feature (0x1f20) not discovered".into())
+        let feature = self.features.battery.ok_or_else(|| {
+            LogiHubError::Unsupported("G733 battery feature not discovered".into())
         })?;
         // Single fast probe; on 0x05/timeout the daemon poll loop runs a 600ms fast-verify burst.
-        let buf = self.hidpp_request(idx, BATTERY_GET_VOLTAGE_FN, &[])?;
-        let voltage_mv = u16::from_be_bytes([buf[4], buf[5]]);
-        let charging = match buf[6] {
-            0x01 => ChargingState::Discharging,
-            0x02 | 0x03 => ChargingState::Charging,
-            0x04 | 0x05 => ChargingState::Full,
-            _ => ChargingState::Unknown,
-        };
-        Ok(G733RawBattery {
-            voltage_mv,
-            charging,
-        })
+        match feature {
+            BatteryFeature::Adc1f20(idx) => {
+                let buf = self.hidpp_request(idx, BATTERY_GET_VOLTAGE_FN, &[])?;
+                parse_battery_1f20(&buf).ok_or_else(|| {
+                    LogiHubError::Hardware("invalid G733 0x1f20 battery frame".into())
+                })
+            }
+            BatteryFeature::Unified1004(idx) => {
+                let buf = self.hidpp_request(idx, BATTERY_1004_GET_STATUS_FN, &[])?;
+                parse_battery_1004(&buf).ok_or_else(|| {
+                    LogiHubError::Hardware("invalid G733 0x1004 battery frame".into())
+                })
+            }
+            BatteryFeature::Voltage1001(idx) => {
+                let buf = self.hidpp_request(idx, BATTERY_1001_GET_VOLTAGE_FN, &[])?;
+                parse_battery_1001(&buf).ok_or_else(|| {
+                    LogiHubError::Hardware("invalid G733 0x1001 battery frame".into())
+                })
+            }
+            BatteryFeature::Level1000(idx) => {
+                let buf = self.hidpp_request(idx, BATTERY_1000_GET_LEVEL_FN, &[])?;
+                parse_battery_1000(&buf).ok_or_else(|| {
+                    LogiHubError::Hardware("invalid G733 0x1000 battery frame".into())
+                })
+            }
+        }
     }
 }
 
@@ -467,6 +607,19 @@ fn poll_g733_sysfs_power_supply() -> Option<G733RawBattery> {
     let entries = fs::read_dir(Path::new("/sys/class/power_supply")).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
+        if fs::read_to_string(path.join("online"))
+            .ok()
+            .is_some_and(|s| s.trim() == "0")
+        {
+            continue;
+        }
+        if fs::read_to_string(path.join("present"))
+            .ok()
+            .is_some_and(|s| s.trim() == "0")
+        {
+            continue;
+        }
+
         let canonical = fs::canonicalize(&path)
             .ok()
             .map(|p| p.to_string_lossy().to_ascii_lowercase())
@@ -478,34 +631,51 @@ fn poll_g733_sysfs_power_supply() -> Option<G733RawBattery> {
             .unwrap_or_default()
             .to_ascii_lowercase();
 
+        let is_0ab6 = canonical.contains("0ab6") || uevent.contains("0ab6");
         let is_g733 =
             (canonical.contains("046d") || uevent.contains("046d") || model.contains("g733"))
-                && (canonical.contains("0ab6")
+                && (is_0ab6
                     || canonical.contains("0ab5")
-                    || uevent.contains("0ab6")
                     || uevent.contains("0ab5")
                     || model.contains("g733"));
         if !is_g733 {
             continue;
         }
 
-        let voltage_mv = fs::read_to_string(path.join("voltage_now"))
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .map(|uv| (uv / 1000) as u16)
-            .filter(|&mv| (2800..=4500).contains(&mv))
-            .or_else(|| {
-                fs::read_to_string(path.join("capacity"))
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u8>().ok())
-                    .map(percentage_to_voltage)
-            })?;
-
         let status_str = fs::read_to_string(path.join("status"))
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase();
-        let charging = if status_str == "full" || voltage_mv >= 4195 {
+        let capacity_level = fs::read_to_string(path.join("capacity_level"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if !is_0ab6 && status_str != "charging" && status_str != "full" {
+            continue;
+        }
+
+        let Some((voltage_mv, reported_pct)) = fs::read_to_string(path.join("voltage_now"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|uv| (uv / 1000) as u16)
+            .filter(|&mv| (2800..=4500).contains(&mv))
+            .map(|mv| (mv, None))
+            .or_else(|| {
+                fs::read_to_string(path.join("capacity"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u8>().ok())
+                    .filter(|&pct| pct <= 100)
+                    .map(|pct| (percentage_to_voltage(pct), Some(pct)))
+            })
+        else {
+            continue;
+        };
+
+        let charging = if status_str == "full"
+            || capacity_level == "full"
+            || reported_pct == Some(100)
+            || (reported_pct.is_none() && voltage_mv >= 4195)
+        {
             ChargingState::Full
         } else {
             ChargingState::Charging
@@ -514,92 +684,116 @@ fn poll_g733_sysfs_power_supply() -> Option<G733RawBattery> {
         return Some(G733RawBattery {
             voltage_mv,
             charging,
+            reported_pct,
         });
     }
     None
 }
 
+enum WiredProbe {
+    Reply([u8; 20]),
+    HidppError,
+    NoResponse,
+}
+
 fn poll_g733_wired_hidpp() -> Option<G733RawBattery> {
     let api = HidApi::new().ok()?;
-    let mut candidate_paths = Vec::new();
+    let mut preferred_paths = Vec::new();
+    let mut vendor_paths = Vec::new();
+    let mut other_paths = Vec::new();
     for info in api.device_list() {
         if info.vendor_id() == LOGITECH_VID && info.product_id() == G733_WIRED_PID {
             if info.usage_page() == HIDPP_USAGE_PAGE {
-                candidate_paths.insert(0, info.path().to_owned());
+                preferred_paths.push(info.path().to_owned());
+            } else if info.usage_page() >= 0xff00 {
+                vendor_paths.push(info.path().to_owned());
             } else {
-                candidate_paths.push(info.path().to_owned());
+                other_paths.push(info.path().to_owned());
             }
         }
     }
 
-    for path in candidate_paths {
+    type WiredFeatureProbe = (u16, u8, fn(&[u8]) -> Option<G733RawBattery>);
+    let features: [WiredFeatureProbe; 4] = [
+        (
+            FEATURE_ID_BATTERY_ADC,
+            BATTERY_GET_VOLTAGE_FN,
+            parse_battery_1f20,
+        ),
+        (
+            FEATURE_ID_UNIFIED_BATTERY,
+            BATTERY_1004_GET_STATUS_FN,
+            parse_battery_1004,
+        ),
+        (
+            FEATURE_ID_BATTERY_VOLTAGE,
+            BATTERY_1001_GET_VOLTAGE_FN,
+            parse_battery_1001,
+        ),
+        (
+            FEATURE_ID_BATTERY_LEVEL,
+            BATTERY_1000_GET_LEVEL_FN,
+            parse_battery_1000,
+        ),
+    ];
+
+    for path in preferred_paths
+        .into_iter()
+        .chain(vendor_paths)
+        .chain(other_paths)
+    {
         let Ok(dev) = api.open_path(&path) else {
             continue;
         };
         for dev_idx in [HIDPP_RECEIVER_INDEX, 0x01, 0x00] {
-            if let Some(idx) = wired_discover_feature(&dev, dev_idx, FEATURE_ID_BATTERY_ADC)
-                && let Some(buf) =
-                    wired_hidpp_request(&dev, dev_idx, idx, BATTERY_GET_VOLTAGE_FN, &[])
-            {
-                let voltage_mv = u16::from_be_bytes([buf[4], buf[5]]);
-                if (2800..=4500).contains(&voltage_mv) {
-                    let charging = match buf[6] {
-                        0x04 | 0x05 => ChargingState::Full,
-                        _ if voltage_mv >= 4195 => ChargingState::Full,
-                        _ => ChargingState::Charging,
-                    };
-                    return Some(G733RawBattery {
-                        voltage_mv,
-                        charging,
-                    });
+            for (i, (feature_id, get_fn, parser)) in features.iter().enumerate() {
+                match wired_discover_feature(&dev, dev_idx, *feature_id) {
+                    WiredProbe::Reply(resp) => {
+                        let idx = resp[4];
+                        if idx == 0 {
+                            continue;
+                        }
+                        if let WiredProbe::Reply(buf) =
+                            wired_hidpp_request(&dev, dev_idx, idx, *get_fn, &[])
+                            && let Some(mut raw) = parser(&buf)
+                        {
+                            if matches!(
+                                raw.charging,
+                                ChargingState::Discharging | ChargingState::Unknown
+                            ) {
+                                raw.charging = if raw.reported_pct == Some(100)
+                                    || (raw.reported_pct.is_none() && raw.voltage_mv >= 4195)
+                                {
+                                    ChargingState::Full
+                                } else {
+                                    ChargingState::Charging
+                                };
+                            }
+                            return Some(raw);
+                        }
+                    }
+                    WiredProbe::HidppError => continue,
+                    WiredProbe::NoResponse => {
+                        if i == 0 {
+                            break;
+                        }
+                    }
                 }
-            }
-
-            if let Some(idx) = wired_discover_feature(&dev, dev_idx, FEATURE_ID_UNIFIED_BATTERY)
-                && let Some(buf) = wired_hidpp_request(&dev, dev_idx, idx, 0x1a, &[])
-            {
-                let pct = buf[4].min(100);
-                let charging = match buf[6] {
-                    0x03 => ChargingState::Full,
-                    _ if pct >= 100 => ChargingState::Full,
-                    _ => ChargingState::Charging,
-                };
-                return Some(G733RawBattery {
-                    voltage_mv: percentage_to_voltage(pct),
-                    charging,
-                });
-            }
-
-            if let Some(idx) = wired_discover_feature(&dev, dev_idx, FEATURE_ID_BATTERY_LEVEL)
-                && let Some(buf) = wired_hidpp_request(&dev, dev_idx, idx, 0x0a, &[])
-            {
-                let pct = buf[4].min(100);
-                let charging = match buf[6] {
-                    0x03 | 0x04 => ChargingState::Full,
-                    _ if pct >= 100 => ChargingState::Full,
-                    _ => ChargingState::Charging,
-                };
-                return Some(G733RawBattery {
-                    voltage_mv: percentage_to_voltage(pct),
-                    charging,
-                });
             }
         }
     }
     None
 }
 
-fn wired_discover_feature(device: &HidDevice, dev_idx: u8, feature_id: u16) -> Option<u8> {
+fn wired_discover_feature(device: &HidDevice, dev_idx: u8, feature_id: u16) -> WiredProbe {
     let [hi, lo] = feature_id.to_be_bytes();
-    let resp = wired_hidpp_request(
+    wired_hidpp_request(
         device,
         dev_idx,
         FEATURE_ROOT,
         ROOT_GET_FEATURE_FN,
         &[hi, lo],
-    )?;
-    let idx = resp[4];
-    if idx == 0 { None } else { Some(idx) }
+    )
 }
 
 fn wired_hidpp_request(
@@ -608,30 +802,46 @@ fn wired_hidpp_request(
     feature_idx: u8,
     fn_sw: u8,
     params: &[u8],
-) -> Option<[u8; 20]> {
-    let mut req = [0u8; 20];
-    req[0] = HIDPP_LONG_REPORT_ID;
-    req[1] = dev_idx;
-    req[2] = feature_idx;
-    req[3] = fn_sw;
-    let copy_len = params.len().min(16);
-    req[4..4 + copy_len].copy_from_slice(&params[..copy_len]);
-    device.write(&req).ok()?;
+) -> WiredProbe {
+    let mut long_req = [0u8; 20];
+    long_req[0] = HIDPP_LONG_REPORT_ID;
+    long_req[1] = dev_idx;
+    long_req[2] = feature_idx;
+    long_req[3] = fn_sw;
+    let long_len = params.len().min(16);
+    long_req[4..4 + long_len].copy_from_slice(&params[..long_len]);
 
-    let mut buf = [0u8; 20];
+    if device.write(&long_req).is_err() {
+        let mut short_req = [0u8; 7];
+        short_req[0] = HIDPP_SHORT_REPORT_ID;
+        short_req[1] = dev_idx;
+        short_req[2] = feature_idx;
+        short_req[3] = fn_sw;
+        let short_len = params.len().min(3);
+        short_req[4..4 + short_len].copy_from_slice(&params[..short_len]);
+        if device.write(&short_req).is_err() {
+            return WiredProbe::NoResponse;
+        }
+    }
+
     for _ in 0..MAX_READ_ATTEMPTS {
-        let read = device.read_timeout(&mut buf, 200).ok()?;
+        let mut buf = [0u8; 20];
+        let Ok(read) = device.read_timeout(&mut buf, 150) else {
+            return WiredProbe::NoResponse;
+        };
         if read == 0 {
             continue;
         }
-        if read >= 6 && buf[0] == HIDPP_LONG_REPORT_ID && buf[2] == feature_idx {
-            return Some(buf);
-        }
-        if read >= 6 && buf[0] == HIDPP_LONG_REPORT_ID && buf[2] == HIDPP_ERROR_FEATURE {
-            return None;
+        if read >= 6 && (buf[0] == HIDPP_LONG_REPORT_ID || buf[0] == HIDPP_SHORT_REPORT_ID) {
+            if buf[2] == feature_idx && (buf[3] == fn_sw || (buf[3] & 0x0f) == (fn_sw & 0x0f)) {
+                return WiredProbe::Reply(buf);
+            }
+            if buf[2] == HIDPP_ERROR_FEATURE && buf[3] == feature_idx {
+                return WiredProbe::HidppError;
+            }
         }
     }
-    None
+    WiredProbe::NoResponse
 }
 
 fn is_hidpp_error_05(err: &LogiHubError) -> bool {
@@ -675,5 +885,101 @@ mod tests {
         let zero_bright =
             build_g733_led_params_with_brightness(1, RgbEffect::Cycle, (255, 255, 255), 5, 0);
         assert_eq!(zero_bright[0..2], [1, 0x00]);
+    }
+
+    #[test]
+    fn parse_battery_1f20_decodes_voltage_and_states() {
+        assert!(parse_battery_1f20(&[0u8; 6]).is_none());
+        assert!(parse_battery_1f20(&[0x11, 0xff, 0x05, 0x0a, 0x00, 0x00, 0x01]).is_none());
+        assert!(parse_battery_1f20(&[0x11, 0xff, 0x05, 0x0a, 0x13, 0x88, 0x01]).is_none());
+
+        let mv_3920 = 3920u16.to_be_bytes();
+        let dis =
+            parse_battery_1f20(&[0x11, 0xff, 0x05, 0x0a, mv_3920[0], mv_3920[1], 0x01]).unwrap();
+        assert_eq!(dis.voltage_mv, 3920);
+        assert_eq!(dis.charging, ChargingState::Discharging);
+        assert_eq!(dis.reported_pct, None);
+
+        let chg =
+            parse_battery_1f20(&[0x11, 0xff, 0x05, 0x0a, mv_3920[0], mv_3920[1], 0x02]).unwrap();
+        assert_eq!(chg.charging, ChargingState::Charging);
+        assert_eq!(chg.reported_pct, None);
+
+        let full =
+            parse_battery_1f20(&[0x11, 0xff, 0x05, 0x0a, mv_3920[0], mv_3920[1], 0x04]).unwrap();
+        assert_eq!(full.charging, ChargingState::Full);
+        assert_eq!(full.reported_pct, None);
+
+        let unk =
+            parse_battery_1f20(&[0x11, 0xff, 0x05, 0x0a, mv_3920[0], mv_3920[1], 0x09]).unwrap();
+        assert_eq!(unk.charging, ChargingState::Unknown);
+    }
+
+    #[test]
+    fn parse_battery_1001_decodes_voltage_and_flags() {
+        assert!(parse_battery_1001(&[0u8; 6]).is_none());
+        assert!(parse_battery_1001(&[0x11, 0xff, 0x03, 0x0a, 0x05, 0x00, 0x00]).is_none());
+
+        let mv_3850 = 3850u16.to_be_bytes();
+        let dis =
+            parse_battery_1001(&[0x11, 0xff, 0x03, 0x0a, mv_3850[0], mv_3850[1], 0x00]).unwrap();
+        assert_eq!(dis.voltage_mv, 3850);
+        assert_eq!(dis.charging, ChargingState::Discharging);
+        assert_eq!(dis.reported_pct, None);
+
+        let chg =
+            parse_battery_1001(&[0x11, 0xff, 0x03, 0x0a, mv_3850[0], mv_3850[1], 0x81]).unwrap();
+        assert_eq!(chg.charging, ChargingState::Charging);
+        assert_eq!(chg.reported_pct, None);
+
+        let full_flag =
+            parse_battery_1001(&[0x11, 0xff, 0x03, 0x0a, mv_3850[0], mv_3850[1], 0x83]).unwrap();
+        assert_eq!(full_flag.charging, ChargingState::Full);
+
+        let mv_4200 = 4200u16.to_be_bytes();
+        let full_mv =
+            parse_battery_1001(&[0x11, 0xff, 0x03, 0x0a, mv_4200[0], mv_4200[1], 0x80]).unwrap();
+        assert_eq!(full_mv.charging, ChargingState::Full);
+    }
+
+    #[test]
+    fn parse_battery_1004_decodes_percentage_and_rejects_invalid() {
+        assert!(parse_battery_1004(&[0u8; 6]).is_none());
+        assert!(parse_battery_1004(&[0x11, 0xff, 0x04, 0x1a, 101, 0x01, 0x00]).is_none());
+        // Reject all-zero frame
+        assert!(parse_battery_1004(&[0x11, 0xff, 0x04, 0x1a, 0, 0x00, 0x00]).is_none());
+        // 0% while charging (status=1) is valid
+        let zero_chg = parse_battery_1004(&[0x11, 0xff, 0x04, 0x1a, 0, 0x00, 0x01]).unwrap();
+        assert_eq!(zero_chg.reported_pct, Some(0));
+        assert_eq!(zero_chg.charging, ChargingState::Charging);
+
+        let mid = parse_battery_1004(&[0x11, 0xff, 0x04, 0x1a, 50, 0x02, 0x00]).unwrap();
+        assert_eq!(mid.reported_pct, Some(50));
+        assert_eq!(mid.voltage_mv, percentage_to_voltage(50));
+        assert_eq!(mid.charging, ChargingState::Discharging);
+
+        let full = parse_battery_1004(&[0x11, 0xff, 0x04, 0x1a, 100, 0x08, 0x03]).unwrap();
+        assert_eq!(full.reported_pct, Some(100));
+        assert_eq!(full.charging, ChargingState::Full);
+    }
+
+    #[test]
+    fn parse_battery_1000_decodes_percentage_and_rejects_invalid() {
+        assert!(parse_battery_1000(&[0u8; 6]).is_none());
+        assert!(parse_battery_1000(&[0x10, 0x01, 0x04, 0x0a, 105, 0x00, 0x00]).is_none());
+        assert!(parse_battery_1000(&[0x10, 0x01, 0x04, 0x0a, 0, 0x00, 0x00]).is_none());
+
+        let zero_chg = parse_battery_1000(&[0x10, 0x01, 0x04, 0x0a, 0, 0x00, 0x02]).unwrap();
+        assert_eq!(zero_chg.reported_pct, Some(0));
+        assert_eq!(zero_chg.charging, ChargingState::Charging);
+
+        let dis = parse_battery_1000(&[0x10, 0x01, 0x04, 0x0a, 75, 0x00, 0x00]).unwrap();
+        assert_eq!(dis.reported_pct, Some(75));
+        assert_eq!(dis.voltage_mv, percentage_to_voltage(75));
+        assert_eq!(dis.charging, ChargingState::Discharging);
+
+        let full = parse_battery_1000(&[0x10, 0x01, 0x04, 0x0a, 100, 0x00, 0x03]).unwrap();
+        assert_eq!(full.reported_pct, Some(100));
+        assert_eq!(full.charging, ChargingState::Full);
     }
 }

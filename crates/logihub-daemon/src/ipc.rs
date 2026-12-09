@@ -4,6 +4,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use logihub_core::config::AppConfig;
@@ -24,6 +25,14 @@ use crate::rgb::normalize_rgb_config;
 use crate::state::DaemonState;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct GuiSubscriberGuard(Arc<AtomicUsize>);
+
+impl Drop for GuiSubscriberGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// Runs the Unix domain socket IPC server until `shutdown` receives `true`.
 pub async fn run_ipc_server(
@@ -125,10 +134,22 @@ async fn handle_connection(
         return;
     }
 
-    if matches!(request.command, IpcCommand::Subscribe) {
-        let (initial, mut rx) = {
+    let is_gui_sub = matches!(request.command, IpcCommand::SubscribeGui);
+    if matches!(
+        request.command,
+        IpcCommand::Subscribe | IpcCommand::SubscribeGui
+    ) {
+        let (initial, mut rx, _gui_guard) = {
             let guard = state.read().await;
-            (guard.status.clone(), guard.events_tx.subscribe())
+            let gui_guard = if is_gui_sub {
+                guard.active_gui_subscribers.fetch_add(1, Ordering::Relaxed);
+                let g = GuiSubscriberGuard(Arc::clone(&guard.active_gui_subscribers));
+                guard.wake_g733_probe();
+                Some(g)
+            } else {
+                None
+            };
+            (guard.status.clone(), guard.events_tx.subscribe(), gui_guard)
         };
         if write_json_line(
             &mut writer,
@@ -151,6 +172,12 @@ async fn handle_connection(
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                read_res = lines.read_line(&mut line) => {
+                    match read_res {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => line.clear(),
                     }
                 }
                 changed = shutdown.changed() => {
@@ -321,7 +348,7 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
             state.read().await.publish_status();
             IpcResponse::ok(IpcPayload::Ack)
         }
-        IpcCommand::Subscribe => {
+        IpcCommand::Subscribe | IpcCommand::SubscribeGui => {
             // Handled in `handle_connection`.
             IpcResponse::ok(IpcPayload::Ack)
         }
@@ -422,33 +449,22 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
             if let Err(err) = guard.config.save_to_path(&guard.config_path) {
                 warn!(error = %err, "failed to persist notification settings");
             }
+            guard.publish_status();
             IpcResponse::ok(IpcPayload::Ack)
         }
         IpcCommand::SetRgb { device, config } => {
             let key = device.to_ascii_lowercase();
             let normalized = normalize_rgb_config(config);
             match key.as_str() {
-                "g733" => {
-                    let battery = state.read().await.status.g733.battery.clone();
-                    let cfg_clone = normalized.clone();
-                    let res = tokio::task::spawn_blocking(move || {
-                        HidapiG733Backend::new().set_rgb(&cfg_clone, Some(&battery))
-                    })
-                    .await;
-                    match res {
-                        Ok(Ok(())) => {
-                            let mut guard = state.write().await;
-                            persist_rgb_in_state(&mut guard, "g733", normalized);
-                            IpcResponse::ok(IpcPayload::Ack)
-                        }
-                        Ok(Err(err)) => {
-                            state.read().await.wake_g733_probe();
-                            error_to_ipc(err)
-                        }
-                        Err(err) => IpcResponse::err("hardware_error", err.to_string()),
+                "g733" => match apply_g733_rgb(state, normalized.clone()).await {
+                    Ok(()) => {
+                        let mut guard = state.write().await;
+                        persist_rgb_in_state(&mut guard, "g733", normalized);
+                        IpcResponse::ok(IpcPayload::Ack)
                     }
-                }
-                "g403" => match RatbagG403Backend::new().set_leds(&normalized).await {
+                    Err(err) => error_to_ipc(err),
+                },
+                "g403" => match apply_g403_rgb(&normalized).await {
                     Ok(()) => {
                         let mut guard = state.write().await;
                         persist_rgb_in_state(&mut guard, "g403", normalized);
@@ -456,9 +472,20 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
                     }
                     Err(err) => error_to_ipc(err),
                 },
+                "all" | "sync" => {
+                    sync_rgb_parallel(
+                        state,
+                        normalized.clone(),
+                        apply_g733_rgb(state, normalized.clone()),
+                        apply_g403_rgb(&normalized),
+                    )
+                    .await
+                }
                 _ => IpcResponse::err(
                     "unsupported",
-                    format!("unknown RGB device '{device}' (expected 'g733' or 'g403')"),
+                    format!(
+                        "unknown RGB device '{device}' (expected 'g733', 'g403', 'all', or 'sync')"
+                    ),
                 ),
             }
         }
@@ -516,27 +543,99 @@ pub(crate) fn reset_state_to_defaults(guard: &mut DaemonState) -> logihub_core::
     active_prof
 }
 
-pub(crate) fn persist_rgb_in_state(guard: &mut DaemonState, device: &str, config: RgbConfig) {
-    let normalized = normalize_rgb_config(config);
-    match device {
-        "g733" => {
-            guard.status.g733.rgb = normalized.clone();
-            if let Some(profile) = guard.config.profiles.get_mut(&guard.config.active_profile) {
-                profile.headset.rgb = normalized;
-            }
+async fn apply_g733_rgb(
+    state: &Arc<RwLock<DaemonState>>,
+    config: RgbConfig,
+) -> Result<(), LogiHubError> {
+    let battery = state.read().await.status.g733.battery.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        HidapiG733Backend::new().set_rgb(&config, Some(&battery))
+    })
+    .await;
+    match res {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => {
+            state.read().await.wake_g733_probe();
+            Err(err)
         }
-        "g403" => {
-            guard.status.g403.rgb = normalized.clone();
-            if let Some(profile) = guard.config.profiles.get_mut(&guard.config.active_profile) {
-                profile.mouse.rgb = normalized;
-            }
+        Err(err) => Err(LogiHubError::Hardware(err.to_string())),
+    }
+}
+
+async fn apply_g403_rgb(config: &RgbConfig) -> Result<(), LogiHubError> {
+    RatbagG403Backend::new().set_leds(config).await
+}
+
+async fn sync_rgb_parallel<F733, F403>(
+    state: &Arc<RwLock<DaemonState>>,
+    normalized: RgbConfig,
+    run_g733: F733,
+    run_g403: F403,
+) -> IpcResponse
+where
+    F733: std::future::Future<Output = Result<(), LogiHubError>>,
+    F403: std::future::Future<Output = Result<(), LogiHubError>>,
+{
+    let (res_g733, res_g403) = tokio::join!(run_g733, run_g403);
+    let mut succeeded = Vec::new();
+    if res_g733.is_ok() {
+        succeeded.push("g733");
+    }
+    if res_g403.is_ok() {
+        succeeded.push("g403");
+    }
+    if !succeeded.is_empty() {
+        let mut guard = state.write().await;
+        persist_rgb_devices(&mut guard, &succeeded, &normalized);
+    }
+
+    match (res_g733, res_g403) {
+        (Ok(()), Ok(())) => IpcResponse::ok(IpcPayload::Ack),
+        (Ok(()), Err(LogiHubError::DeviceNotFound(_)))
+        | (Err(LogiHubError::DeviceNotFound(_)), Ok(())) => IpcResponse::ok(IpcPayload::Ack),
+        (Ok(()), Err(err)) | (Err(err), Ok(())) => error_to_ipc(err),
+        (Err(LogiHubError::DeviceNotFound(_)), Err(err))
+            if !matches!(err, LogiHubError::DeviceNotFound(_)) =>
+        {
+            error_to_ipc(err)
         }
-        _ => return,
+        (Err(err), Err(_)) => error_to_ipc(err),
+    }
+}
+
+fn persist_rgb_devices(guard: &mut DaemonState, devices: &[&str], config: &RgbConfig) {
+    let normalized = normalize_rgb_config(config.clone());
+    let mut updated = false;
+    for &device in devices {
+        match device {
+            "g733" => {
+                guard.status.g733.rgb = normalized.clone();
+                if let Some(profile) = guard.config.profiles.get_mut(&guard.config.active_profile) {
+                    profile.headset.rgb = normalized.clone();
+                }
+                updated = true;
+            }
+            "g403" => {
+                guard.status.g403.rgb = normalized.clone();
+                if let Some(profile) = guard.config.profiles.get_mut(&guard.config.active_profile) {
+                    profile.mouse.rgb = normalized.clone();
+                }
+                updated = true;
+            }
+            _ => {}
+        }
+    }
+    if !updated {
+        return;
     }
     if let Err(err) = guard.config.save_to_path(&guard.config_path) {
         warn!(error = %err, "failed to persist RGB config");
     }
     guard.publish_status();
+}
+
+pub(crate) fn persist_rgb_in_state(guard: &mut DaemonState, device: &str, config: RgbConfig) {
+    persist_rgb_devices(guard, &[device], &config);
 }
 
 async fn handle_audio_op<F>(state: &Arc<RwLock<DaemonState>>, op: F) -> IpcResponse
@@ -915,5 +1014,282 @@ mod tests {
         assert_eq!(prof3.headset.inactive_timeout_min, 15);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn subscribe_gui_tracks_active_gui_subscribers() {
+        let socket_path = temp_path("gui_sub", "sock");
+        let config_path = temp_path("gui_sub_cfg", "toml");
+        let state = Arc::new(RwLock::new(DaemonState::new(
+            AppConfig::default(),
+            config_path.clone(),
+        )));
+        let (tx, rx) = watch::channel(false);
+        let srv_socket = socket_path.clone();
+        let srv_state = Arc::clone(&state);
+        let handle = tokio::spawn(async move { run_ipc_server(srv_socket, srv_state, rx).await });
+
+        for _ in 0..50 {
+            if socket_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert!(!state.read().await.has_gui_subscribers());
+
+        let stream = UnixStream::connect(&socket_path)
+            .await
+            .expect("connect gui subscriber");
+        let (reader, mut writer) = stream.into_split();
+        writer
+            .write_all(
+                format!(
+                    "{}\n",
+                    serde_json::to_string(&IpcRequest::new(IpcCommand::SubscribeGui)).unwrap()
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write SubscribeGui");
+
+        let mut buf_reader = BufReader::new(reader);
+        let mut initial_line = String::new();
+        buf_reader
+            .read_line(&mut initial_line)
+            .await
+            .expect("read initial status");
+        let resp: IpcResponse = serde_json::from_str(&initial_line).expect("decode initial");
+        assert!(matches!(resp.result, Ok(IpcPayload::Status(_))));
+        assert!(state.read().await.has_gui_subscribers());
+
+        drop(writer);
+        drop(buf_reader);
+
+        for _ in 0..50 {
+            if !state.read().await.has_gui_subscribers() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!state.read().await.has_gui_subscribers());
+
+        let _ = tx.send(true);
+        handle
+            .await
+            .expect("join server")
+            .expect("server clean exit");
+        let _ = fs::remove_file(&config_path);
+    }
+
+    #[tokio::test]
+    async fn sync_rgb_parallel_runs_concurrently_and_persists_both() {
+        use logihub_core::models::RgbEffect;
+        use tokio::sync::Barrier;
+
+        let config_path = temp_path("sync_both", "toml");
+        let state = Arc::new(RwLock::new(DaemonState::new(
+            AppConfig::default(),
+            config_path.clone(),
+        )));
+        let target = normalize_rgb_config(RgbConfig {
+            enabled: true,
+            effect: RgbEffect::Fixed,
+            color_hex: "#112233".into(),
+            speed: 7,
+            brightness: 80,
+            sync_zones: true,
+            secondary_color_hex: None,
+            battery_reactive: false,
+        });
+
+        let barrier = Arc::new(Barrier::new(2));
+        let b733 = Arc::clone(&barrier);
+        let b403 = Arc::clone(&barrier);
+
+        let resp = timeout(
+            Duration::from_millis(500),
+            sync_rgb_parallel(
+                &state,
+                target.clone(),
+                async move {
+                    b733.wait().await;
+                    Ok(())
+                },
+                async move {
+                    b403.wait().await;
+                    Ok(())
+                },
+            ),
+        )
+        .await
+        .expect("parallel sync must not deadlock");
+
+        assert_eq!(resp.result, Ok(IpcPayload::Ack));
+        let guard = state.read().await;
+        assert_eq!(guard.status.g733.rgb, target);
+        assert_eq!(guard.status.g403.rgb, target);
+        let active = guard
+            .config
+            .profiles
+            .get(&guard.config.active_profile)
+            .expect("active profile");
+        assert_eq!(active.headset.rgb, target);
+        assert_eq!(active.mouse.rgb, target);
+        let _ = fs::remove_file(&config_path);
+    }
+
+    #[tokio::test]
+    async fn sync_rgb_parallel_tolerates_one_offline_device() {
+        use logihub_core::models::RgbEffect;
+
+        let config_path = temp_path("sync_one_offline", "toml");
+        let state = Arc::new(RwLock::new(DaemonState::new(
+            AppConfig::default(),
+            config_path.clone(),
+        )));
+        let initial_g403 = state.read().await.status.g403.rgb.clone();
+        let target = normalize_rgb_config(RgbConfig {
+            enabled: true,
+            effect: RgbEffect::Cycle,
+            color_hex: "#AA5500".into(),
+            speed: 4,
+            brightness: 90,
+            sync_zones: true,
+            secondary_color_hex: None,
+            battery_reactive: false,
+        });
+
+        let resp = sync_rgb_parallel(&state, target.clone(), async { Ok(()) }, async {
+            Err(LogiHubError::DeviceNotFound("g403 offline".into()))
+        })
+        .await;
+
+        assert_eq!(resp.result, Ok(IpcPayload::Ack));
+        let guard = state.read().await;
+        assert_eq!(guard.status.g733.rgb, target);
+        assert_eq!(guard.status.g403.rgb, initial_g403);
+        let _ = fs::remove_file(&config_path);
+    }
+
+    #[tokio::test]
+    async fn sync_rgb_parallel_reports_hardware_error_and_both_offline() {
+        let config_path = temp_path("sync_errors", "toml");
+        let state = Arc::new(RwLock::new(DaemonState::new(
+            AppConfig::default(),
+            config_path.clone(),
+        )));
+        let target = RgbConfig::default();
+
+        let hw_resp = sync_rgb_parallel(&state, target.clone(), async { Ok(()) }, async {
+            Err(LogiHubError::Hardware("ratbagd failed".into()))
+        })
+        .await;
+        assert_eq!(hw_resp.result.unwrap_err().code, "hardware_error");
+
+        let offline_resp = sync_rgb_parallel(
+            &state,
+            target,
+            async { Err(LogiHubError::DeviceNotFound("g733 offline".into())) },
+            async { Err(LogiHubError::DeviceNotFound("g403 offline".into())) },
+        )
+        .await;
+        assert_eq!(offline_resp.result.unwrap_err().code, "device_offline");
+        let _ = fs::remove_file(&config_path);
+    }
+
+    #[tokio::test]
+    async fn update_notification_settings_pushes_status_to_gui_subscriber() {
+        use logihub_core::models::NotificationSettings;
+
+        let socket_path = temp_path("gui_push_notif", "sock");
+        let config_path = temp_path("gui_push_notif_cfg", "toml");
+        let state = Arc::new(RwLock::new(DaemonState::new(
+            AppConfig::default(),
+            config_path.clone(),
+        )));
+        let (tx, rx) = watch::channel(false);
+        let srv_socket = socket_path.clone();
+        let srv_state = Arc::clone(&state);
+        let handle = tokio::spawn(async move { run_ipc_server(srv_socket, srv_state, rx).await });
+
+        for _ in 0..50 {
+            if socket_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let stream = UnixStream::connect(&socket_path)
+            .await
+            .expect("connect gui subscriber");
+        let (reader, mut writer) = stream.into_split();
+        writer
+            .write_all(
+                format!(
+                    "{}\n",
+                    serde_json::to_string(&IpcRequest::new(IpcCommand::SubscribeGui)).unwrap()
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write SubscribeGui");
+
+        let mut buf_reader = BufReader::new(reader);
+        let mut line = String::new();
+        buf_reader.read_line(&mut line).await.expect("initial push");
+        let init_resp: IpcResponse = serde_json::from_str(&line).expect("decode initial");
+        assert!(matches!(init_resp.result, Ok(IpcPayload::Status(_))));
+
+        let updated = NotificationSettings {
+            enabled: false,
+            thresholds: vec![15, 5],
+            notify_full: false,
+            notify_power_events: false,
+        };
+        let cmd_stream = UnixStream::connect(&socket_path)
+            .await
+            .expect("connect command client");
+        let (cmd_reader, mut cmd_writer) = cmd_stream.into_split();
+        cmd_writer
+            .write_all(
+                format!(
+                    "{}\n",
+                    serde_json::to_string(&IpcRequest::new(
+                        IpcCommand::UpdateNotificationSettings {
+                            settings: updated.clone(),
+                        }
+                    ))
+                    .unwrap()
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write UpdateNotificationSettings");
+        let mut cmd_buf = BufReader::new(cmd_reader);
+        let mut ack_line = String::new();
+        cmd_buf.read_line(&mut ack_line).await.expect("read ack");
+        let ack_resp: IpcResponse = serde_json::from_str(&ack_line).expect("decode ack");
+        assert_eq!(ack_resp.result, Ok(IpcPayload::Ack));
+
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(2), buf_reader.read_line(&mut line))
+            .await
+            .expect("push timeout")
+            .expect("read push");
+        let push_resp: IpcResponse = serde_json::from_str(&line).expect("decode push");
+        match push_resp.result {
+            Ok(IpcPayload::Status(status)) => assert_eq!(status.notifications, updated),
+            other => panic!("unexpected push payload: {other:?}"),
+        }
+
+        drop(writer);
+        drop(buf_reader);
+        let _ = tx.send(true);
+        handle
+            .await
+            .expect("join server")
+            .expect("server clean exit");
+        let _ = fs::remove_file(&config_path);
     }
 }
