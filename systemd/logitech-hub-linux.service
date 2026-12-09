@@ -8,9 +8,21 @@ Type=simple
 ExecStart=%h/.local/bin/logihub daemon
 Restart=on-failure
 RestartSec=3
+Environment=RUST_LOG=info
 NoNewPrivileges=true
 PrivateTmp=true
-Environment=RUST_LOG=info
+ProtectSystem=strict
+ConfigurationDirectory=logitech-hub-linux
+ReadWritePaths=-%h/.config -%h/.local/share %t
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+UMask=0077
 
 [Install]
 WantedBy=default.target

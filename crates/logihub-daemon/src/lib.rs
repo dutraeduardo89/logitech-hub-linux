@@ -42,7 +42,7 @@ use crate::registry::{is_usb_device_present, scan_connected_devices};
 use crate::state::DaemonState;
 
 /// Starts the Logitech Hub Linux background hardware daemon until `SIGINT`/`SIGTERM`.
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 pub async fn run_daemon() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -567,7 +567,11 @@ async fn run_audio_poll_loop(
 
         match tokio::task::spawn_blocking(|| WpctlAudioBackend::new().read_state()).await {
             Ok(Ok(audio)) => {
-                state.write().await.status.audio = audio;
+                let mut guard = state.write().await;
+                if guard.status.audio != audio {
+                    guard.status.audio = audio;
+                    guard.publish_status();
+                }
             }
             Ok(Err(err)) => {
                 debug!(error = %err, "wpctl audio poll failed");

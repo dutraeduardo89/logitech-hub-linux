@@ -171,7 +171,9 @@ export default function App() {
       try {
         await dispatchIpc(cmd);
         if (successMsg) setToast(successMsg);
-        await refreshSnapshot();
+        if (cmd.type === "reset_defaults" || !daemonOnline) {
+          await refreshSnapshot();
+        }
       } catch (err) {
         const msg = String(err);
         if (msg.includes("0x05") || msg.includes("device_offline")) {
@@ -181,7 +183,7 @@ export default function App() {
         }
       }
     },
-    [refreshSnapshot]
+    [daemonOnline, refreshSnapshot]
   );
 
   const selectedDevice: DetectedDevice | null = useMemo(() => {

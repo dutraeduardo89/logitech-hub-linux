@@ -10,8 +10,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  ci:
-    name: Rust & UI CI
+  rust:
+    name: Rust (fmt, clippy, test)
     runs-on: ubuntu-latest
 
     steps:
@@ -40,17 +40,10 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
-
-      - name: Install & Build Frontend (React + Tailwind)
+      - name: Prepare frontend dist placeholder for Tauri workspace check
         run: |
-          npm --prefix ui ci
-          npm --prefix ui run build
+          mkdir -p ui/dist
+          test -f ui/dist/index.html || echo '<!doctype html><html><body></body></html>' > ui/dist/index.html
 
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
@@ -60,3 +53,37 @@ jobs:
 
       - name: Run Workspace Tests
         run: cargo test --workspace
+
+  ui:
+    name: UI (React + Tailwind)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install & Build Frontend
+        run: |
+          npm --prefix ui ci
+          npm --prefix ui run build
+
+  ci:
+    name: Rust & UI CI
+    needs: [rust, ui]
+    if: always()
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Verify parallel CI jobs succeeded
+        if: needs.rust.result != 'success' || needs.ui.result != 'success'
+        run: exit 1
+
+      - name: CI gate passed
+        run: echo "All Rust and UI checks passed"

@@ -252,14 +252,18 @@ fn main() {
             let handle = app.handle().clone();
             std::thread::spawn(move || {
                 let socket = default_socket_path();
+                let mut was_disconnected = false;
                 loop {
-                    let res = subscribe_ipc_gui_events(&socket, |status| {
+                    let _res = subscribe_ipc_gui_events(&socket, |status| {
+                        if was_disconnected {
+                            was_disconnected = false;
+                            let _ = handle.emit("daemon-online", true);
+                        }
                         let _ = handle.emit("device-status", &status);
                         true
                     });
-                    if res.is_err() {
-                        let _ = handle.emit("daemon-online", false);
-                    }
+                    was_disconnected = true;
+                    let _ = handle.emit("daemon-online", false);
                     std::thread::sleep(Duration::from_secs(2));
                 }
             });

@@ -449,6 +449,7 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
             if let Err(err) = guard.config.save_to_path(&guard.config_path) {
                 warn!(error = %err, "failed to persist notification settings");
             }
+            guard.publish_status();
             IpcResponse::ok(IpcPayload::Ack)
         }
         IpcCommand::SetRgb { device, config } => {
@@ -1194,6 +1195,101 @@ mod tests {
         )
         .await;
         assert_eq!(offline_resp.result.unwrap_err().code, "device_offline");
+        let _ = fs::remove_file(&config_path);
+    }
+
+    #[tokio::test]
+    async fn update_notification_settings_pushes_status_to_gui_subscriber() {
+        use logihub_core::models::NotificationSettings;
+
+        let socket_path = temp_path("gui_push_notif", "sock");
+        let config_path = temp_path("gui_push_notif_cfg", "toml");
+        let state = Arc::new(RwLock::new(DaemonState::new(
+            AppConfig::default(),
+            config_path.clone(),
+        )));
+        let (tx, rx) = watch::channel(false);
+        let srv_socket = socket_path.clone();
+        let srv_state = Arc::clone(&state);
+        let handle = tokio::spawn(async move { run_ipc_server(srv_socket, srv_state, rx).await });
+
+        for _ in 0..50 {
+            if socket_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let stream = UnixStream::connect(&socket_path)
+            .await
+            .expect("connect gui subscriber");
+        let (reader, mut writer) = stream.into_split();
+        writer
+            .write_all(
+                format!(
+                    "{}\n",
+                    serde_json::to_string(&IpcRequest::new(IpcCommand::SubscribeGui)).unwrap()
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write SubscribeGui");
+
+        let mut buf_reader = BufReader::new(reader);
+        let mut line = String::new();
+        buf_reader.read_line(&mut line).await.expect("initial push");
+        let init_resp: IpcResponse = serde_json::from_str(&line).expect("decode initial");
+        assert!(matches!(init_resp.result, Ok(IpcPayload::Status(_))));
+
+        let updated = NotificationSettings {
+            enabled: false,
+            thresholds: vec![15, 5],
+            notify_full: false,
+            notify_power_events: false,
+        };
+        let cmd_stream = UnixStream::connect(&socket_path)
+            .await
+            .expect("connect command client");
+        let (cmd_reader, mut cmd_writer) = cmd_stream.into_split();
+        cmd_writer
+            .write_all(
+                format!(
+                    "{}\n",
+                    serde_json::to_string(&IpcRequest::new(
+                        IpcCommand::UpdateNotificationSettings {
+                            settings: updated.clone(),
+                        }
+                    ))
+                    .unwrap()
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write UpdateNotificationSettings");
+        let mut cmd_buf = BufReader::new(cmd_reader);
+        let mut ack_line = String::new();
+        cmd_buf.read_line(&mut ack_line).await.expect("read ack");
+        let ack_resp: IpcResponse = serde_json::from_str(&ack_line).expect("decode ack");
+        assert_eq!(ack_resp.result, Ok(IpcPayload::Ack));
+
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(2), buf_reader.read_line(&mut line))
+            .await
+            .expect("push timeout")
+            .expect("read push");
+        let push_resp: IpcResponse = serde_json::from_str(&line).expect("decode push");
+        match push_resp.result {
+            Ok(IpcPayload::Status(status)) => assert_eq!(status.notifications, updated),
+            other => panic!("unexpected push payload: {other:?}"),
+        }
+
+        drop(writer);
+        drop(buf_reader);
+        let _ = tx.send(true);
+        handle
+            .await
+            .expect("join server")
+            .expect("server clean exit");
         let _ = fs::remove_file(&config_path);
     }
 }
