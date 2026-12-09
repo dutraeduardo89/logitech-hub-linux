@@ -9,33 +9,13 @@ use crate::g403::RatbagG403Backend;
 use crate::g733::HidapiG733Backend;
 use crate::state::DaemonState;
 
-/// Applies ONLY the G403 HERO settings from `profile` via `ratbagd`.
+/// Applies ONLY the G403 HERO settings from `profile` via `ratbagd` in a single batched pass.
 pub async fn apply_g403_profile(
     profile: &Profile,
     state: &Arc<RwLock<DaemonState>>,
 ) -> Vec<String> {
-    let mut warnings = Vec::new();
-
     let g403 = RatbagG403Backend::new();
-    if !profile.mouse.dpi_stages.is_empty()
-        && let Err(err) = g403.set_dpi_stages(&profile.mouse.dpi_stages).await
-    {
-        warnings.push(format!("G403 dpi_stages: {err}"));
-    }
-    if let Err(err) = g403.set_active_dpi(profile.mouse.active_dpi).await {
-        warnings.push(format!("G403 active_dpi: {err}"));
-    }
-    if let Err(err) = g403.set_polling_rate(profile.mouse.polling_rate_hz).await {
-        warnings.push(format!("G403 polling_rate: {err}"));
-    }
-    for btn in &profile.mouse.buttons {
-        if let Err(err) = g403.set_button_mapping(btn.index, &btn.action).await {
-            warnings.push(format!("G403 button {}: {err}", btn.index));
-        }
-    }
-    if let Err(err) = g403.set_leds(&profile.mouse.rgb).await {
-        warnings.push(format!("G403 LEDs: {err}"));
-    }
+    let warnings = g403.apply_mouse_profile(&profile.mouse).await;
 
     let mut guard = state.write().await;
     if let Ok(mut refreshed) = g403.read_state().await {

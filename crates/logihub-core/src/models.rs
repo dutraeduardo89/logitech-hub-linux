@@ -134,6 +134,9 @@ pub struct G403State {
     pub polling_rate_hz: Option<u16>,
     /// Active onboard profile index, if known.
     pub active_profile: Option<u8>,
+    /// Zero-based onboard profile indices available and enabled on the hardware.
+    #[serde(default)]
+    pub available_profiles: Vec<u8>,
     /// Active RGB configuration.
     pub rgb: RgbConfig,
     /// Discovered button mappings.

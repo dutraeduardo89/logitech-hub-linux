@@ -321,12 +321,19 @@ export default function App() {
               `Polling rate: ${rate_hz} Hz`
             )
           }
-          onSetOnboardProfile={(index) =>
+          onSetOnboardProfile={(index) => {
+            const available = status.g403.available_profiles;
+            if (available && available.length > 0 && !available.includes(index)) {
+              return;
+            }
+            if (status.g403.active_profile === index) {
+              return;
+            }
             void send(
               { type: "set_g403_profile", index },
               `Onboard Slot ${index + 1} active`
-            )
-          }
+            );
+          }}
           onAssignButton={(index, action) =>
             void send(
               { type: "set_g403_button", index, action },
