@@ -15,7 +15,7 @@ const HYSTERESIS_PCT: u8 = 5;
 /// Battery threshold or power-state alert to present to the desktop user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BatteryAlert {
-    /// Discharging battery crossed a configured percentage milestone (e.g. 75, 50, 25, 10, 5).
+    /// Discharging battery crossed a configured percentage milestone (e.g. 90..=10, 5).
     Milestone(u8),
     /// Battery reached 100% / full charge.
     Full,
@@ -163,14 +163,10 @@ impl NotificationTracker {
     }
 }
 
-/// Sends a desktop notification for `alert` using `org.freedesktop.Notifications.Notify`.
-pub async fn send_desktop_notification(alert: &BatteryAlert) -> Result<(), LogiHubError> {
-    let conn = Connection::session()
-        .await
-        .map_err(|err| LogiHubError::Hardware(format!("session D-Bus unavailable: {err}")))?;
-
-    let (summary, body, urgency, icon) = match alert {
-        BatteryAlert::Milestone(pct) if *pct <= 10 => (
+/// Maps a `BatteryAlert` into `(summary, body, urgency, icon_name)`.
+pub fn notification_payload(alert: &BatteryAlert) -> (&'static str, String, u8, &'static str) {
+    match alert {
+        BatteryAlert::Milestone(pct) if *pct <= 5 => (
             "Logitech G733 Critical Battery",
             format!("Headset battery is critically low ({pct}%). Connect USB-C charger."),
             2u8,
@@ -200,7 +196,16 @@ pub async fn send_desktop_notification(alert: &BatteryAlert) -> Result<(), LogiH
             0u8,
             "audio-headset",
         ),
-    };
+    }
+}
+
+/// Sends a desktop notification for `alert` using `org.freedesktop.Notifications.Notify`.
+pub async fn send_desktop_notification(alert: &BatteryAlert) -> Result<(), LogiHubError> {
+    let conn = Connection::session()
+        .await
+        .map_err(|err| LogiHubError::Hardware(format!("session D-Bus unavailable: {err}")))?;
+
+    let (summary, body, urgency, icon) = notification_payload(alert);
 
     let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
     hints.insert("urgency", Value::from(urgency));
@@ -243,11 +248,17 @@ mod tests {
     }
 
     #[test]
+    fn default_thresholds_90_to_10_plus_5_critical() {
+        let cfg = NotificationSettings::default();
+        assert_eq!(cfg.thresholds, vec![90, 80, 70, 60, 50, 40, 30, 20, 10, 5]);
+    }
+
+    #[test]
     fn startup_and_reconnect_never_fire_stale_milestones() {
         let mut tracker = NotificationTracker::new();
-        let cfg = NotificationSettings::default(); // [75, 50, 25, 10, 5]
+        let cfg = NotificationSettings::default(); // [90, 80, ..., 10, 5]
 
-        // Startup at 52% must emit ZERO alerts (pre-latches 75%).
+        // Startup at 52% must emit ZERO alerts (pre-latches 90..=60%).
         assert!(
             tracker
                 .evaluate(&state(52, ChargingState::Discharging), &cfg)
@@ -269,7 +280,7 @@ mod tests {
                 .is_empty()
         );
 
-        // Wireless disconnect + reconnect at 48% must NOT fire 50% or 75%.
+        // Wireless disconnect + reconnect at 48% must NOT fire 50% or higher milestones.
         tracker.on_disconnect();
         assert!(
             tracker
@@ -281,51 +292,63 @@ mod tests {
     #[test]
     fn milestone_alerts_suppress_repeats_and_respect_hysteresis() {
         let mut tracker = NotificationTracker::new();
-        let cfg = NotificationSettings::default(); // [75, 50, 25, 10, 5]
+        let cfg = NotificationSettings::default(); // [90, 80, ..., 10, 5]
 
-        // Seed above 75% first, then actively cross downward.
+        // Seed above 90% first, then actively cross 90% -> 20% in 10% steps.
         assert!(
             tracker
-                .evaluate(&state(76, ChargingState::Discharging), &cfg)
+                .evaluate(&state(92, ChargingState::Discharging), &cfg)
                 .is_empty()
         );
+        for milestone in [90u8, 80, 70, 60, 50, 40, 30, 20] {
+            assert_eq!(
+                tracker.evaluate(&state(milestone, ChargingState::Discharging), &cfg),
+                vec![BatteryAlert::Milestone(milestone)]
+            );
+            assert!(
+                tracker
+                    .evaluate(&state(milestone - 1, ChargingState::Discharging), &cfg)
+                    .is_empty()
+            );
+        }
+
+        // Brief charge from 19% -> 24% (< 25% hysteresis) and unplug must NOT re-fire 20%.
         assert_eq!(
-            tracker.evaluate(&state(75, ChargingState::Discharging), &cfg),
-            vec![BatteryAlert::Milestone(75)]
-        );
-        assert!(
-            tracker
-                .evaluate(&state(74, ChargingState::Discharging), &cfg)
-                .is_empty()
-        );
-        assert_eq!(
-            tracker.evaluate(&state(50, ChargingState::Discharging), &cfg),
-            vec![BatteryAlert::Milestone(50)]
-        );
-        // Brief charge from 50% -> 52% (< 55% hysteresis) and unplug must NOT re-fire 50%.
-        assert_eq!(
-            tracker.evaluate(&state(52, ChargingState::Charging), &cfg),
+            tracker.evaluate(&state(24, ChargingState::Charging), &cfg),
             vec![BatteryAlert::PowerStateChanged { charging: true }]
         );
         assert_eq!(
-            tracker.evaluate(&state(52, ChargingState::Discharging), &cfg),
+            tracker.evaluate(&state(24, ChargingState::Discharging), &cfg),
             vec![BatteryAlert::PowerStateChanged { charging: false }]
         );
         assert!(
             tracker
-                .evaluate(&state(50, ChargingState::Discharging), &cfg)
+                .evaluate(&state(20, ChargingState::Discharging), &cfg)
                 .is_empty()
         );
 
-        // Recharging to 55% (50 + 5 hysteresis) re-arms 50%.
-        let _ = tracker.evaluate(&state(55, ChargingState::Charging), &cfg);
-        let _ = tracker.evaluate(&state(55, ChargingState::Discharging), &cfg);
+        // Recharging to 25% (20 + 5 hysteresis) re-arms 20%.
+        let _ = tracker.evaluate(&state(25, ChargingState::Charging), &cfg);
+        let _ = tracker.evaluate(&state(25, ChargingState::Discharging), &cfg);
         assert_eq!(
-            tracker.evaluate(&state(50, ChargingState::Discharging), &cfg),
-            vec![BatteryAlert::Milestone(50)]
+            tracker.evaluate(&state(20, ChargingState::Discharging), &cfg),
+            vec![BatteryAlert::Milestone(20)]
         );
 
-        // Jumping down to 10% emits only the lowest crossed milestone (10), then 5%.
+        // Cross 10%, verify 14% does not re-arm 10%, then 15% re-arms 10%, and finally 5% critical.
+        assert_eq!(
+            tracker.evaluate(&state(10, ChargingState::Discharging), &cfg),
+            vec![BatteryAlert::Milestone(10)]
+        );
+        let _ = tracker.evaluate(&state(14, ChargingState::Charging), &cfg);
+        let _ = tracker.evaluate(&state(14, ChargingState::Discharging), &cfg);
+        assert!(
+            tracker
+                .evaluate(&state(10, ChargingState::Discharging), &cfg)
+                .is_empty()
+        );
+        let _ = tracker.evaluate(&state(15, ChargingState::Charging), &cfg);
+        let _ = tracker.evaluate(&state(15, ChargingState::Discharging), &cfg);
         assert_eq!(
             tracker.evaluate(&state(10, ChargingState::Discharging), &cfg),
             vec![BatteryAlert::Milestone(10)]
@@ -334,6 +357,19 @@ mod tests {
             tracker.evaluate(&state(5, ChargingState::Discharging), &cfg),
             vec![BatteryAlert::Milestone(5)]
         );
+    }
+
+    #[test]
+    fn critical_5_pct_uses_urgency_2_and_10_pct_uses_urgency_1() {
+        let (summary_5, _, urgency_5, icon_5) = notification_payload(&BatteryAlert::Milestone(5));
+        let (summary_10, _, urgency_10, icon_10) =
+            notification_payload(&BatteryAlert::Milestone(10));
+        assert_eq!(urgency_5, 2);
+        assert_eq!(icon_5, "battery-caution");
+        assert!(summary_5.contains("Critical"));
+        assert_eq!(urgency_10, 1);
+        assert_eq!(icon_10, "battery-low");
+        assert!(!summary_10.contains("Critical"));
     }
 
     #[test]

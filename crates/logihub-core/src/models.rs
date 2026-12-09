@@ -183,7 +183,7 @@ pub struct AudioState {
 pub struct NotificationSettings {
     /// Whether desktop battery notifications are enabled.
     pub enabled: bool,
-    /// Discharge percentage milestones (e.g. `75, 50, 25, 10, 5`).
+    /// Discharge percentage milestones (e.g. `90, 80, ..., 10, 5`).
     pub thresholds: Vec<u8>,
     /// Notify when battery reaches 100% / Full.
     pub notify_full: bool,
@@ -195,7 +195,7 @@ impl Default for NotificationSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            thresholds: vec![75, 50, 25, 10, 5],
+            thresholds: vec![90, 80, 70, 60, 50, 40, 30, 20, 10, 5],
             notify_full: true,
             notify_power_events: true,
         }
