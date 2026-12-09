@@ -4,6 +4,7 @@
 //! zero-delay push updates and exits completely (0 MB RAM) when the window closes.
 
 mod helpers;
+mod single_instance;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -194,7 +195,25 @@ async fn set_startup_enabled(enabled: bool) -> Result<bool, String> {
     .map_err(|e| format!("startup task failed: {e}"))?
 }
 
+fn focus_main_window(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
 fn main() {
+    let instance_guard = match single_instance::acquire(&single_instance::default_gui_socket_path())
+    {
+        Ok(single_instance::AcquireOutcome::Primary(guard)) => Some(guard),
+        Ok(single_instance::AcquireOutcome::SecondaryNotified) => return,
+        Err(err) => {
+            eprintln!("warning: single-instance guard unavailable: {err}");
+            None
+        }
+    };
+
     // SAFETY: Called at process start on the single main thread before spawning threads or initializing GTK/WebKit.
     unsafe {
         if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
@@ -205,13 +224,30 @@ fn main() {
         }
     }
 
+    let focus_listener =
+        instance_guard
+            .as_ref()
+            .and_then(|guard| match guard.try_clone_listener() {
+                Ok(listener) => Some(listener),
+                Err(err) => {
+                    eprintln!("warning: failed to clone single-instance listener: {err}");
+                    None
+                }
+            });
+
     tauri::Builder::default()
-        .setup(|app| {
+        .setup(move |app| {
             if let Some(win) = app.get_webview_window("main")
                 && let Ok(icon) =
                     tauri::image::Image::from_bytes(include_bytes!("../icons/128x128.png"))
             {
                 let _ = win.set_icon(icon);
+            }
+            if let Some(listener) = focus_listener {
+                let focus_handle = app.handle().clone();
+                single_instance::spawn_focus_listener(listener, move || {
+                    focus_main_window(&focus_handle);
+                });
             }
             let handle = app.handle().clone();
             std::thread::spawn(move || {
@@ -229,6 +265,11 @@ fn main() {
             });
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { .. } = event {
+                window.app_handle().exit(0);
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
             dispatch_ipc,
@@ -239,4 +280,6 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Logitech Hub Linux GUI");
+
+    drop(instance_guard);
 }
