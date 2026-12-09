@@ -152,6 +152,13 @@ pub enum IpcCommand {
         /// TOML-serialized `Profile` text.
         toml_data: String,
     },
+    /// Export the full `config.toml` configuration as TOML.
+    ExportConfig,
+    /// Validate, persist, and apply a full `config.toml` configuration from TOML.
+    ImportConfig {
+        /// TOML-serialized `AppConfig` text.
+        toml_data: String,
+    },
     /// Reset all profiles, device settings, and notifications to factory defaults and reapply.
     ResetDefaults,
 }
@@ -200,6 +207,8 @@ pub enum IpcPayload {
     Profiles(Vec<String>),
     /// Exported TOML profile payload.
     ProfileToml(String),
+    /// Exported TOML full configuration payload (`config.toml`).
+    ConfigToml(String),
     /// Generic command acknowledgement.
     Ack,
 }

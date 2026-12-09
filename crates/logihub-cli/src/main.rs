@@ -371,7 +371,9 @@ fn print_payload(payload: &IpcPayload) {
                 println!("{name}");
             }
         }
-        IpcPayload::ProfileToml(toml_text) => println!("{toml_text}"),
+        IpcPayload::ProfileToml(toml_text) | IpcPayload::ConfigToml(toml_text) => {
+            println!("{toml_text}")
+        }
         IpcPayload::Battery(battery) => print_battery(battery),
         IpcPayload::Status(status) => {
             println!("Active profile: {}", status.active_profile);

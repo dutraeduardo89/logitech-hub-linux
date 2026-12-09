@@ -2,19 +2,24 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { WifiOff } from "lucide-react";
 import { DeviceDetail } from "./components/DeviceDetail";
 import { HomeGrid } from "./components/HomeGrid";
-import { SettingsModal } from "./components/SettingsModal";
+import { SettingsPanel } from "./components/SettingsPanel";
 import { SplashScreen } from "./components/SplashScreen";
 import { TopBar } from "./components/TopBar";
 import {
   dispatchIpc,
+  exportConfigToml,
   exportProfileToFile,
+  getAppInfo,
   getSnapshot,
+  importConfigFromFile,
+  importConfigToml,
   importProfileFromFile,
   subscribePushEvents,
 } from "./ipc";
 import {
   DEFAULT_DEVICE_STATUS,
   DEFAULT_UI_PREFERENCES,
+  type AppInfoDto,
   type DetectedDevice,
   type DeviceStatus,
   type IpcCommand,
@@ -53,6 +58,7 @@ export default function App() {
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [uiPrefs, setUiPrefs] = useState<UiPreferences>(loadUiPrefs);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [appInfo, setAppInfo] = useState<AppInfoDto | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [initialLoaded, setInitialLoaded] = useState(false);
   const [splashFading, setSplashFading] = useState(false);
@@ -125,6 +131,7 @@ export default function App() {
   }, [toast]);
 
   useEffect(() => {
+    void getAppInfo().then(setAppInfo);
     void refreshSnapshot();
     let cleanup: (() => void) | undefined;
     void subscribePushEvents(
@@ -262,14 +269,21 @@ export default function App() {
             ? selectedDevice.name.replace(/^Logitech\s+/i, "")
             : null
         }
+        settingsOpen={settingsOpen}
         activeProfile={status.active_profile}
         activeAutoApp={status.active_auto_app}
         profiles={profiles}
-        onBack={() => setSelectedDeviceId(null)}
+        onBack={() => {
+          if (settingsOpen) {
+            setSettingsOpen(false);
+          } else {
+            setSelectedDeviceId(null);
+          }
+        }}
         onLoadProfile={(name) =>
           void send({ type: "load_profile", name }, `Loaded profile: ${name}`)
         }
-        onOpenSettings={() => setSettingsOpen(true)}
+        onToggleSettings={() => setSettingsOpen((open) => !open)}
       />
 
       {/* Only show a subtle disconnect banner when the daemon is actually offline */}
@@ -298,7 +312,56 @@ export default function App() {
         </div>
       )}
 
-      {selectedDevice ? (
+      {settingsOpen ? (
+        <SettingsPanel
+          daemonOnline={daemonOnline}
+          activeProfile={status.active_profile}
+          profilesCount={profiles.length}
+          devicesCount={status.devices.length}
+          notifications={status.notifications}
+          uiPrefs={uiPrefs}
+          appInfo={appInfo}
+          onChangeUiPrefs={setUiPrefs}
+          onSaveNotifications={(settings: NotificationSettings) => {
+            void send(
+              { type: "update_notification_settings", settings },
+              "Saved notification settings"
+            );
+          }}
+          onExportConfig={exportConfigToml}
+          onImportConfigToml={async (tomlData: string) => {
+            const msg = await importConfigToml(tomlData);
+            await refreshSnapshot();
+            return msg;
+          }}
+          onImportConfigPath={async (path: string) => {
+            const msg = await importConfigFromFile(path);
+            await refreshSnapshot();
+            return msg;
+          }}
+          onExportProfile={() => {
+            void exportProfileToFile(status.active_profile)
+              .then((msg) => setToast(msg))
+              .catch((e) => setToast(`Export error: ${String(e)}`));
+          }}
+          onImportProfile={(path) => {
+            void importProfileFromFile(path)
+              .then((msg) => {
+                setToast(msg);
+                return refreshSnapshot();
+              })
+              .catch((e) => setToast(`Import error: ${String(e)}`));
+          }}
+          onResetDefaults={() => {
+            setUiPrefs(DEFAULT_UI_PREFERENCES);
+            void send(
+              { type: "reset_defaults" },
+              "Reset all settings & connected hardware to factory defaults"
+            );
+          }}
+          onNotifyToast={setToast}
+        />
+      ) : selectedDevice ? (
         <DeviceDetail
           device={selectedDevice}
           status={status}
@@ -398,44 +461,6 @@ export default function App() {
       {splashVisible && (
         <SplashScreen fadingOut={splashFading} ready={initialLoaded} />
       )}
-
-      <SettingsModal
-        open={settingsOpen}
-        activeProfile={status.active_profile}
-        notifications={status.notifications}
-        uiPrefs={uiPrefs}
-        onClose={() => setSettingsOpen(false)}
-        onChangeUiPrefs={setUiPrefs}
-        onSaveNotifications={(settings: NotificationSettings) => {
-          void send(
-            { type: "update_notification_settings", settings },
-            "Saved notification settings"
-          );
-          setSettingsOpen(false);
-        }}
-        onExportProfile={() => {
-          void exportProfileToFile(status.active_profile)
-            .then((msg) => setToast(msg))
-            .catch((e) => setToast(`Export error: ${String(e)}`));
-        }}
-        onImportProfile={(path) => {
-          void importProfileFromFile(path)
-            .then((msg) => {
-              setToast(msg);
-              return refreshSnapshot();
-            })
-            .catch((e) => setToast(`Import error: ${String(e)}`));
-        }}
-        onResetDefaults={() => {
-          setUiPrefs(DEFAULT_UI_PREFERENCES);
-          void send(
-            { type: "reset_defaults" },
-            "Reset all settings & connected hardware to factory defaults"
-          );
-          setSettingsOpen(false);
-        }}
-        onNotifyToast={setToast}
-      />
     </div>
   );
 }

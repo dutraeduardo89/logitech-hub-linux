@@ -2,7 +2,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   DEFAULT_DEVICE_STATUS,
+  type AppInfoDto,
   type DeviceStatus,
+  type ExportConfigResult,
   type IpcCommand,
   type SnapshotDto,
 } from "./types";
@@ -42,6 +44,38 @@ export async function importProfileFromFile(path: string): Promise<string> {
     throw new Error("Tauri runtime unavailable");
   }
   return invoke<string>("import_profile_from_file", { path });
+}
+
+export async function getAppInfo(): Promise<AppInfoDto | null> {
+  if (!isTauri()) {
+    return {
+      version: "dev",
+      socket_path: "$XDG_RUNTIME_DIR/logitech-hub-linux.sock",
+      config_path: "~/.config/logitech-hub-linux/config.toml",
+    };
+  }
+  return invoke<AppInfoDto>("get_app_info");
+}
+
+export async function exportConfigToml(): Promise<ExportConfigResult> {
+  if (!isTauri()) {
+    throw new Error("Tauri runtime unavailable");
+  }
+  return invoke<ExportConfigResult>("export_config_toml");
+}
+
+export async function importConfigToml(tomlData: string): Promise<string> {
+  if (!isTauri()) {
+    throw new Error("Tauri runtime unavailable");
+  }
+  return invoke<string>("import_config_toml", { tomlData });
+}
+
+export async function importConfigFromFile(path: string): Promise<string> {
+  if (!isTauri()) {
+    throw new Error("Tauri runtime unavailable");
+  }
+  return invoke<string>("import_config_from_file", { path });
 }
 
 export async function getStartupStatus(): Promise<boolean> {

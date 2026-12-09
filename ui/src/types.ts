@@ -128,6 +128,17 @@ export interface SnapshotDto {
   error: string | null;
 }
 
+export interface AppInfoDto {
+  version: string;
+  socket_path: string;
+  config_path: string;
+}
+
+export interface ExportConfigResult {
+  path: string;
+  toml: string;
+}
+
 export type IpcCommand =
   | { type: "ping" }
   | { type: "get_status" }
@@ -147,6 +158,8 @@ export type IpcCommand =
   | { type: "set_default_output"; id: number }
   | { type: "set_default_input"; id: number }
   | { type: "update_notification_settings"; settings: NotificationSettings }
+  | { type: "export_config" }
+  | { type: "import_config"; toml_data: string }
   | { type: "reset_defaults" };
 
 export function deviceImageUrl(imageKey: string): string {

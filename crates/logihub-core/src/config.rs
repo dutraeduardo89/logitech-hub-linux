@@ -1,8 +1,10 @@
 //! TOML configuration loading, saving, and defaults.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -155,19 +157,211 @@ impl AppConfig {
         }
     }
 
-    /// Persists the configuration as TOML to `path`, creating parent directories if needed.
-    pub fn save_to_path(&self, path: &Path) -> Result<(), LogiHubError> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
+    /// Validates configuration invariants and value bounds.
+    pub fn validate(&self) -> Result<(), LogiHubError> {
+        if self.active_profile.trim().is_empty() {
+            return Err(LogiHubError::Config(
+                "active_profile must not be empty".to_string(),
+            ));
+        }
+        if self.profiles.is_empty() {
+            return Err(LogiHubError::Config(
+                "profiles must contain at least one profile".to_string(),
+            ));
+        }
+        if !self.profiles.contains_key(&self.active_profile) {
+            return Err(LogiHubError::Config(format!(
+                "active_profile '{}' does not exist in profiles",
+                self.active_profile
+            )));
+        }
+        if !(1..=3600).contains(&self.poll_interval_secs) {
+            return Err(LogiHubError::Config(
+                "poll_interval_secs must be between 1 and 3600".to_string(),
+            ));
         }
 
-        let toml_text = toml::to_string_pretty(self)
-            .map_err(|err| LogiHubError::Serialization(err.to_string()))?;
-        fs::write(path, toml_text)?;
+        for (key, profile) in &self.profiles {
+            if profile.name.trim().is_empty() {
+                return Err(LogiHubError::Config(format!(
+                    "profile '{key}' must have a non-empty name"
+                )));
+            }
+            if profile.name != *key {
+                return Err(LogiHubError::Config(format!(
+                    "profile key '{key}' does not match profile.name '{}'",
+                    profile.name
+                )));
+            }
+            if profile.headset.sidetone > 100 {
+                return Err(LogiHubError::Config(format!(
+                    "profile '{key}': headset.sidetone must be <= 100"
+                )));
+            }
+            validate_rgb(&profile.headset.rgb, &format!("profile '{key}' headset"))?;
+
+            if !(1..=5).contains(&profile.mouse.dpi_stages.len()) {
+                return Err(LogiHubError::Config(format!(
+                    "profile '{key}': mouse.dpi_stages must have 1 to 5 entries"
+                )));
+            }
+            for &dpi in &profile.mouse.dpi_stages {
+                if !(100..=25600).contains(&dpi) {
+                    return Err(LogiHubError::Config(format!(
+                        "profile '{key}': mouse DPI stage {dpi} must be in 100..=25600"
+                    )));
+                }
+            }
+            if !profile.mouse.dpi_stages.contains(&profile.mouse.active_dpi) {
+                return Err(LogiHubError::Config(format!(
+                    "profile '{key}': mouse.active_dpi ({}) must be one of dpi_stages",
+                    profile.mouse.active_dpi
+                )));
+            }
+            if !matches!(profile.mouse.polling_rate_hz, 125 | 250 | 500 | 1000) {
+                return Err(LogiHubError::Config(format!(
+                    "profile '{key}': mouse.polling_rate_hz ({}) must be 125, 250, 500, or 1000",
+                    profile.mouse.polling_rate_hz
+                )));
+            }
+            validate_rgb(&profile.mouse.rgb, &format!("profile '{key}' mouse"))?;
+        }
+
+        for &threshold in &self.notifications.thresholds {
+            if !(1..=100).contains(&threshold) {
+                return Err(LogiHubError::Config(format!(
+                    "notifications.thresholds entry {threshold} must be in 1..=100"
+                )));
+            }
+        }
+
+        for (app, target) in &self.app_rules {
+            if app.trim().is_empty() || target.trim().is_empty() {
+                return Err(LogiHubError::Config(
+                    "app_rules entries must have non-empty app and profile names".to_string(),
+                ));
+            }
+            if !self.profiles.contains_key(target) {
+                return Err(LogiHubError::Config(format!(
+                    "app_rules target profile '{target}' for '{app}' does not exist"
+                )));
+            }
+        }
+
         Ok(())
     }
+
+    /// Serializes the configuration as pretty TOML.
+    pub fn to_pretty_toml(&self) -> Result<String, LogiHubError> {
+        toml::to_string_pretty(self).map_err(|err| LogiHubError::Serialization(err.to_string()))
+    }
+
+    /// Parses and strictly validates a TOML configuration document before accepting it.
+    pub fn from_validated_toml(toml_str: &str) -> Result<Self, LogiHubError> {
+        if toml_str.trim().is_empty() {
+            return Err(LogiHubError::Config("config TOML is empty".to_string()));
+        }
+        if toml_str.len() > 1_048_576 {
+            return Err(LogiHubError::Config(
+                "config TOML exceeds 1 MiB size limit".to_string(),
+            ));
+        }
+        let cfg = toml::from_str::<Self>(toml_str)
+            .map_err(|err| LogiHubError::Config(format!("invalid TOML syntax or fields: {err}")))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Atomically persists the configuration as TOML to `path` with `0600` permissions on Unix.
+    pub fn save_to_path(&self, path: &Path) -> Result<(), LogiHubError> {
+        let toml_text = self.to_pretty_toml()?;
+        write_atomic_secure(path, &toml_text)
+    }
+}
+
+/// Atomically writes `contents` to `path` via a unique sibling temp file and enforces `0600` on Unix.
+pub fn write_atomic_secure(path: &Path, contents: &str) -> Result<(), LogiHubError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config.toml");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
+
+    let write_res: Result<(), LogiHubError> = (|| {
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(contents.as_bytes())?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(LogiHubError::Io(err));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+
+    Ok(())
+}
+
+fn validate_rgb(rgb: &RgbConfig, context: &str) -> Result<(), LogiHubError> {
+    if !is_valid_hex_color(&rgb.color_hex) {
+        return Err(LogiHubError::Config(format!(
+            "{context}: rgb.color_hex '{}' must be #RRGGBB",
+            rgb.color_hex
+        )));
+    }
+    if let Some(secondary) = &rgb.secondary_color_hex
+        && !is_valid_hex_color(secondary)
+    {
+        return Err(LogiHubError::Config(format!(
+            "{context}: rgb.secondary_color_hex '{secondary}' must be #RRGGBB"
+        )));
+    }
+    if !(1..=10).contains(&rgb.speed) {
+        return Err(LogiHubError::Config(format!(
+            "{context}: rgb.speed ({}) must be in 1..=10",
+            rgb.speed
+        )));
+    }
+    if rgb.brightness > 100 {
+        return Err(LogiHubError::Config(format!(
+            "{context}: rgb.brightness ({}) must be <= 100",
+            rgb.brightness
+        )));
+    }
+    Ok(())
+}
+
+fn is_valid_hex_color(s: &str) -> bool {
+    s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 #[cfg(test)]
@@ -264,6 +458,90 @@ battery_reactive = false
         assert_eq!(prof.headset.rgb.secondary_color_hex, None);
         assert_eq!(prof.mouse.rgb.brightness, 100);
         assert!(prof.mouse.rgb.sync_zones);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn export_import_round_trip_validates() {
+        let mut cfg = AppConfig {
+            active_profile: "gaming".to_string(),
+            ..Default::default()
+        };
+        cfg.notifications.thresholds = vec![25, 10, 5];
+        let exported = cfg.to_pretty_toml().expect("export pretty toml");
+        let imported = AppConfig::from_validated_toml(&exported).expect("import valid toml");
+        assert_eq!(imported, cfg);
+    }
+
+    #[test]
+    fn import_rejects_empty_and_malformed_toml() {
+        assert!(matches!(
+            AppConfig::from_validated_toml("   \n\t "),
+            Err(LogiHubError::Config(_))
+        ));
+        assert!(matches!(
+            AppConfig::from_validated_toml("active_profile = [broken"),
+            Err(LogiHubError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn import_rejects_invalid_values() {
+        let bad_active = AppConfig {
+            active_profile: "ghost".to_string(),
+            ..Default::default()
+        };
+        let toml_bad_active = bad_active.to_pretty_toml().unwrap();
+        assert!(matches!(
+            AppConfig::from_validated_toml(&toml_bad_active),
+            Err(LogiHubError::Config(_))
+        ));
+
+        let mut bad_hex = AppConfig::default();
+        bad_hex
+            .profiles
+            .get_mut("default")
+            .unwrap()
+            .headset
+            .rgb
+            .color_hex = "00B8FC".to_string();
+        let toml_bad_hex = bad_hex.to_pretty_toml().unwrap();
+        assert!(matches!(
+            AppConfig::from_validated_toml(&toml_bad_hex),
+            Err(LogiHubError::Config(_))
+        ));
+
+        let mut bad_rate = AppConfig::default();
+        bad_rate
+            .profiles
+            .get_mut("default")
+            .unwrap()
+            .mouse
+            .polling_rate_hz = 333;
+        let toml_bad_rate = bad_rate.to_pretty_toml().unwrap();
+        assert!(matches!(
+            AppConfig::from_validated_toml(&toml_bad_rate),
+            Err(LogiHubError::Config(_))
+        ));
+
+        let mut bad_thresh = AppConfig::default();
+        bad_thresh.notifications.thresholds = vec![10, 150];
+        let toml_bad_thresh = bad_thresh.to_pretty_toml().unwrap();
+        assert!(matches!(
+            AppConfig::from_validated_toml(&toml_bad_thresh),
+            Err(LogiHubError::Config(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_to_path_sets_0600_and_is_atomic() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_file("atomic_0600");
+        let cfg = AppConfig::default();
+        cfg.save_to_path(&path).expect("atomic save");
+        let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
         let _ = fs::remove_file(&path);
     }
 }

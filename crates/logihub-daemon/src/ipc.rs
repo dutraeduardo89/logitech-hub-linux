@@ -336,6 +336,32 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
             guard.publish_status();
             IpcResponse::ok(IpcPayload::Ack)
         }
+        IpcCommand::ExportConfig => {
+            let guard = state.read().await;
+            match guard.config.to_pretty_toml() {
+                Ok(text) => IpcResponse::ok(IpcPayload::ConfigToml(text)),
+                Err(err) => IpcResponse::err("serialization_error", err.to_string()),
+            }
+        }
+        IpcCommand::ImportConfig { toml_data } => {
+            let imported = match AppConfig::from_validated_toml(&toml_data) {
+                Ok(cfg) => cfg,
+                Err(err) => return IpcResponse::err("invalid_config", err.to_string()),
+            };
+            let active_prof = {
+                let mut guard = state.write().await;
+                match apply_imported_config_in_state(&mut guard, imported) {
+                    Ok(prof) => prof,
+                    Err(err) => return error_to_ipc(err),
+                }
+            };
+            let warnings = apply_profile(&active_prof, state).await;
+            for w in warnings {
+                warn!(warning = %w, "non-fatal backend warning while applying imported config");
+            }
+            state.read().await.publish_status();
+            IpcResponse::ok(IpcPayload::Ack)
+        }
         IpcCommand::ResetDefaults => {
             let default_profile = {
                 let mut guard = state.write().await;
@@ -490,6 +516,40 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
             }
         }
     }
+}
+
+pub(crate) fn apply_imported_config_in_state(
+    guard: &mut DaemonState,
+    imported: AppConfig,
+) -> Result<logihub_core::models::Profile, LogiHubError> {
+    imported.save_to_path(&guard.config_path)?;
+    let active_prof = imported
+        .profiles
+        .get(&imported.active_profile)
+        .cloned()
+        .ok_or_else(|| {
+            LogiHubError::Config(format!(
+                "active_profile '{}' missing after validation",
+                imported.active_profile
+            ))
+        })?;
+
+    guard.config = imported;
+    guard.status.active_profile = active_prof.name.clone();
+    guard.status.active_auto_app = None;
+    guard.status.notifications = guard.config.notifications.clone();
+    guard.status.g733.sidetone = Some(active_prof.headset.sidetone);
+    guard.status.g733.inactive_timeout_min = Some(active_prof.headset.inactive_timeout_min);
+    guard.status.g733.rgb = active_prof.headset.rgb.clone();
+    guard.status.g403.rgb = active_prof.mouse.rgb.clone();
+    guard.status.g403.dpi_stages = active_prof.mouse.dpi_stages.clone();
+    guard.status.g403.active_dpi = Some(active_prof.mouse.active_dpi);
+    guard.status.g403.polling_rate_hz = Some(active_prof.mouse.polling_rate_hz);
+    if !active_prof.mouse.buttons.is_empty() {
+        guard.status.g403.buttons = active_prof.mouse.buttons.clone();
+    }
+    guard.publish_status();
+    Ok(active_prof)
 }
 
 pub(crate) fn reset_state_to_defaults(guard: &mut DaemonState) -> logihub_core::models::Profile {
@@ -1282,6 +1342,174 @@ mod tests {
             Ok(IpcPayload::Status(status)) => assert_eq!(status.notifications, updated),
             other => panic!("unexpected push payload: {other:?}"),
         }
+
+        drop(writer);
+        drop(buf_reader);
+        let _ = tx.send(true);
+        handle
+            .await
+            .expect("join server")
+            .expect("server clean exit");
+        let _ = fs::remove_file(&config_path);
+    }
+
+    #[tokio::test]
+    async fn export_config_and_invalid_import_preserve_existing_config() {
+        let socket_path = temp_path("cfg_export_invalid", "sock");
+        let config_path = temp_path("cfg_export_invalid", "toml");
+        let initial = AppConfig {
+            active_profile: "work".to_string(),
+            ..Default::default()
+        };
+        initial.save_to_path(&config_path).expect("save initial");
+
+        let state = Arc::new(RwLock::new(DaemonState::new(
+            initial.clone(),
+            config_path.clone(),
+        )));
+        let (tx, rx) = watch::channel(false);
+        let srv_socket = socket_path.clone();
+        let srv_state = Arc::clone(&state);
+        let handle = tokio::spawn(async move { run_ipc_server(srv_socket, srv_state, rx).await });
+
+        for _ in 0..50 {
+            if socket_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let export_resp = send_line(
+            &socket_path,
+            &serde_json::to_string(&IpcRequest::new(IpcCommand::ExportConfig)).unwrap(),
+        )
+        .await;
+        let exported_toml = match export_resp.result {
+            Ok(IpcPayload::ConfigToml(t)) => t,
+            other => panic!("expected ConfigToml, got {other:?}"),
+        };
+        assert_eq!(
+            AppConfig::from_validated_toml(&exported_toml).unwrap(),
+            initial
+        );
+
+        // Malformed TOML must fail cleanly without altering disk or memory.
+        let bad_resp = send_line(
+            &socket_path,
+            &serde_json::to_string(&IpcRequest::new(IpcCommand::ImportConfig {
+                toml_data: "active_profile = [broken".to_string(),
+            }))
+            .unwrap(),
+        )
+        .await;
+        match bad_resp.result {
+            Err(err) => assert_eq!(err.code, "invalid_config"),
+            other => panic!("expected invalid_config error, got {other:?}"),
+        }
+
+        // Semantically invalid config (unknown active_profile) must also fail cleanly.
+        let bad_semantic = send_line(
+            &socket_path,
+            &serde_json::to_string(&IpcRequest::new(IpcCommand::ImportConfig {
+                toml_data: exported_toml.replace(
+                    "active_profile = \"work\"",
+                    "active_profile = \"nonexistent\"",
+                ),
+            }))
+            .unwrap(),
+        )
+        .await;
+        match bad_semantic.result {
+            Err(err) => assert_eq!(err.code, "invalid_config"),
+            other => panic!("expected invalid_config error, got {other:?}"),
+        }
+
+        assert_eq!(state.read().await.config, initial);
+        let (on_disk, warn) = AppConfig::load_from_path(&config_path);
+        assert!(warn.is_none());
+        assert_eq!(on_disk, initial);
+
+        let _ = tx.send(true);
+        handle
+            .await
+            .expect("join server")
+            .expect("server clean exit");
+        let _ = fs::remove_file(&config_path);
+    }
+
+    #[tokio::test]
+    async fn apply_imported_config_persists_and_pushes_gui_status() {
+        let socket_path = temp_path("cfg_import_push", "sock");
+        let config_path = temp_path("cfg_import_push", "toml");
+        let initial = AppConfig::default();
+        initial.save_to_path(&config_path).expect("save initial");
+
+        let state = Arc::new(RwLock::new(DaemonState::new(initial, config_path.clone())));
+        let (tx, rx) = watch::channel(false);
+        let srv_socket = socket_path.clone();
+        let srv_state = Arc::clone(&state);
+        let handle = tokio::spawn(async move { run_ipc_server(srv_socket, srv_state, rx).await });
+
+        for _ in 0..50 {
+            if socket_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let stream = UnixStream::connect(&socket_path)
+            .await
+            .expect("connect gui subscriber");
+        let (reader, mut writer) = stream.into_split();
+        writer
+            .write_all(
+                format!(
+                    "{}\n",
+                    serde_json::to_string(&IpcRequest::new(IpcCommand::SubscribeGui)).unwrap()
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write SubscribeGui");
+
+        let mut buf_reader = BufReader::new(reader);
+        let mut line = String::new();
+        buf_reader.read_line(&mut line).await.expect("initial push");
+
+        let mut next_cfg = AppConfig {
+            active_profile: "gaming".to_string(),
+            ..Default::default()
+        };
+        next_cfg.notifications.enabled = false;
+        next_cfg.notifications.thresholds = vec![15, 5];
+        let toml_text = next_cfg.to_pretty_toml().unwrap();
+        let validated = AppConfig::from_validated_toml(&toml_text).unwrap();
+
+        {
+            let mut guard = state.write().await;
+            let active_prof =
+                apply_imported_config_in_state(&mut guard, validated).expect("apply imported");
+            assert_eq!(active_prof.name, "gaming");
+        }
+
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(2), buf_reader.read_line(&mut line))
+            .await
+            .expect("push timeout")
+            .expect("read push");
+        let push_resp: IpcResponse = serde_json::from_str(&line).expect("decode push");
+        match push_resp.result {
+            Ok(IpcPayload::Status(status)) => {
+                assert_eq!(status.active_profile, "gaming");
+                assert!(!status.notifications.enabled);
+                assert_eq!(status.notifications.thresholds, vec![15, 5]);
+            }
+            other => panic!("unexpected push payload: {other:?}"),
+        }
+
+        let (reloaded, warn) = AppConfig::load_from_path(&config_path);
+        assert!(warn.is_none());
+        assert_eq!(reloaded, next_cfg);
 
         drop(writer);
         drop(buf_reader);
