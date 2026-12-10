@@ -308,12 +308,9 @@ fn main() {
     };
 
     // SAFETY: Called at process start on the single main thread before spawning threads or initializing GTK/WebKit.
-    unsafe {
-        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
-            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
-        }
-        if std::env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE").is_none() {
-            std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
+    for (key, value) in helpers::missing_webkit_env_defaults(|k| std::env::var_os(k).is_some()) {
+        unsafe {
+            std::env::set_var(key, value);
         }
     }
 

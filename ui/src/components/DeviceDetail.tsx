@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { lazy, memo, Suspense, useCallback, useMemo, useState } from "react";
 import {
   BatteryCharging,
   Crosshair,
@@ -14,11 +14,22 @@ import {
   type DeviceStatus,
   type RgbConfig,
 } from "../types";
-import { AssignmentsPanel } from "./AssignmentsPanel";
-import { AudioPanel } from "./AudioPanel";
-import { LightsyncPanel } from "./LightsyncPanel";
-import { PowerPanel } from "./PowerPanel";
-import { SensitivityPanel } from "./SensitivityPanel";
+
+const AssignmentsPanel = lazy(() =>
+  import("./AssignmentsPanel").then((m) => ({ default: m.AssignmentsPanel }))
+);
+const AudioPanel = lazy(() =>
+  import("./AudioPanel").then((m) => ({ default: m.AudioPanel }))
+);
+const LightsyncPanel = lazy(() =>
+  import("./LightsyncPanel").then((m) => ({ default: m.LightsyncPanel }))
+);
+const PowerPanel = lazy(() =>
+  import("./PowerPanel").then((m) => ({ default: m.PowerPanel }))
+);
+const SensitivityPanel = lazy(() =>
+  import("./SensitivityPanel").then((m) => ({ default: m.SensitivityPanel }))
+);
 
 type RailTab = "lighting" | "assignments" | "sensitivity" | "audio" | "power";
 
@@ -108,48 +119,70 @@ const G403_CALLOUTS: {
   },
 ];
 
-export function DeviceDetail(props: DeviceDetailProps) {
-  const { device, status } = props;
+export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps) {
+  const { device, status, onSetRgb } = props;
   const isMouse = device.id === "g403" || device.category === "mouse";
 
   const [tab, setTab] = useState<RailTab>(isMouse ? "sensitivity" : "lighting");
   const [selectedButton, setSelectedButton] = useState<number>(0);
 
-  const railItems: { id: RailTab; label: string; icon: JSX.Element }[] = isMouse
-    ? [
-        {
-          id: "lighting",
-          label: "LIGHTSYNC",
-          icon: <Sun className="w-5 h-5" />,
-        },
-        {
-          id: "assignments",
-          label: "Assignments",
-          icon: <PlusSquare className="w-5 h-5" />,
-        },
-        {
-          id: "sensitivity",
-          label: "Sensitivity (DPI)",
-          icon: <Crosshair className="w-5 h-5" />,
-        },
-      ]
-    : [
-        {
-          id: "lighting",
-          label: "LIGHTSYNC",
-          icon: <Sun className="w-5 h-5" />,
-        },
-        {
-          id: "audio",
-          label: "Acoustics & Mic",
-          icon: <Volume2 className="w-5 h-5" />,
-        },
-        {
-          id: "power",
-          label: "Power & Battery",
-          icon: <BatteryCharging className="w-5 h-5" />,
-        },
-      ];
+  const railItems = useMemo<{ id: RailTab; label: string; icon: JSX.Element }[]>(
+    () =>
+      isMouse
+        ? [
+            {
+              id: "lighting",
+              label: "LIGHTSYNC",
+              icon: <Sun className="w-5 h-5" />,
+            },
+            {
+              id: "assignments",
+              label: "Assignments",
+              icon: <PlusSquare className="w-5 h-5" />,
+            },
+            {
+              id: "sensitivity",
+              label: "Sensitivity (DPI)",
+              icon: <Crosshair className="w-5 h-5" />,
+            },
+          ]
+        : [
+            {
+              id: "lighting",
+              label: "LIGHTSYNC",
+              icon: <Sun className="w-5 h-5" />,
+            },
+            {
+              id: "audio",
+              label: "Acoustics & Mic",
+              icon: <Volume2 className="w-5 h-5" />,
+            },
+            {
+              id: "power",
+              label: "Power & Battery",
+              icon: <BatteryCharging className="w-5 h-5" />,
+            },
+          ],
+    [isMouse]
+  );
+
+  const g403ButtonMap = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const btn of status.g403.buttons) {
+      map.set(btn.index, btn.action);
+    }
+    return map;
+  }, [status.g403.buttons]);
+
+  const handleApplyG403Rgb = useCallback(
+    (cfg: RgbConfig) => onSetRgb("g403", cfg),
+    [onSetRgb]
+  );
+
+  const handleApplyG733Rgb = useCallback(
+    (cfg: RgbConfig) => onSetRgb("g733", cfg),
+    [onSetRgb]
+  );
 
   const activeRgb = isMouse ? status.g403.rgb : status.g733.rgb;
   const glowColor =
@@ -198,54 +231,62 @@ export function DeviceDetail(props: DeviceDetailProps) {
         key={tab}
         className="w-[332px] shrink-0 bg-[#121216] border-r border-[#1F1F27] overflow-y-auto p-5 animate-ghub-view"
       >
-        {isMouse && tab === "sensitivity" && (
-          <SensitivityPanel
-            g403={status.g403}
-            onSelectDpi={props.onSelectDpi}
-            onApplyStages={props.onApplyDpiStages}
-            onSetPollingRate={props.onSetPollingRate}
-            onSetOnboardProfile={props.onSetOnboardProfile}
-          />
-        )}
-        {isMouse && tab === "assignments" && (
-          <AssignmentsPanel
-            g403={status.g403}
-            selectedButton={selectedButton}
-            onSelectButton={setSelectedButton}
-            onAssignButton={props.onAssignButton}
-          />
-        )}
-        {isMouse && tab === "lighting" && (
-          <LightsyncPanel
-            deviceId="g403"
-            config={status.g403.rgb}
-            onApply={(cfg) => props.onSetRgb("g403", cfg)}
-          />
-        )}
-        {!isMouse && tab === "lighting" && (
-          <LightsyncPanel
-            deviceId="g733"
-            config={status.g733.rgb}
-            onApply={(cfg) => props.onSetRgb("g733", cfg)}
-          />
-        )}
-        {!isMouse && tab === "audio" && (
-          <AudioPanel
-            audio={status.audio}
-            g733={status.g733}
-            onSetOutputVolume={props.onSetOutputVolume}
-            onToggleOutputMute={props.onToggleOutputMute}
-            onSetInputVolume={props.onSetInputVolume}
-            onToggleInputMute={props.onToggleInputMute}
-            onSetDefaultOutput={props.onSetDefaultOutput}
-            onSetDefaultInput={props.onSetDefaultInput}
-            onSetSidetone={props.onSetSidetone}
-            onSetEqPreset={props.onSetEqPreset}
-          />
-        )}
-        {!isMouse && tab === "power" && (
-          <PowerPanel g733={status.g733} onSetTimeout={props.onSetTimeout} />
-        )}
+        <Suspense
+          fallback={
+            <div className="py-8 text-center text-xs text-[#8A8A96]">
+              Loading panel…
+            </div>
+          }
+        >
+          {isMouse && tab === "sensitivity" && (
+            <SensitivityPanel
+              g403={status.g403}
+              onSelectDpi={props.onSelectDpi}
+              onApplyStages={props.onApplyDpiStages}
+              onSetPollingRate={props.onSetPollingRate}
+              onSetOnboardProfile={props.onSetOnboardProfile}
+            />
+          )}
+          {isMouse && tab === "assignments" && (
+            <AssignmentsPanel
+              g403={status.g403}
+              selectedButton={selectedButton}
+              onSelectButton={setSelectedButton}
+              onAssignButton={props.onAssignButton}
+            />
+          )}
+          {isMouse && tab === "lighting" && (
+            <LightsyncPanel
+              deviceId="g403"
+              config={status.g403.rgb}
+              onApply={handleApplyG403Rgb}
+            />
+          )}
+          {!isMouse && tab === "lighting" && (
+            <LightsyncPanel
+              deviceId="g733"
+              config={status.g733.rgb}
+              onApply={handleApplyG733Rgb}
+            />
+          )}
+          {!isMouse && tab === "audio" && (
+            <AudioPanel
+              audio={status.audio}
+              g733={status.g733}
+              onSetOutputVolume={props.onSetOutputVolume}
+              onToggleOutputMute={props.onToggleOutputMute}
+              onSetInputVolume={props.onSetInputVolume}
+              onToggleInputMute={props.onToggleInputMute}
+              onSetDefaultOutput={props.onSetDefaultOutput}
+              onSetDefaultInput={props.onSetDefaultInput}
+              onSetSidetone={props.onSetSidetone}
+              onSetEqPreset={props.onSetEqPreset}
+            />
+          )}
+          {!isMouse && tab === "power" && (
+            <PowerPanel g733={status.g733} onSetTimeout={props.onSetTimeout} />
+          )}
+        </Suspense>
       </section>
 
       {/* Right Device Showcase */}
@@ -261,6 +302,8 @@ export function DeviceDetail(props: DeviceDetailProps) {
             <img
               src={deviceImageUrl(device.image_key)}
               alt={device.name}
+              loading="lazy"
+              decoding="async"
               draggable={false}
               className="h-[400px] w-auto object-contain select-none"
             />
@@ -294,8 +337,7 @@ export function DeviceDetail(props: DeviceDetailProps) {
             {G403_CALLOUTS.map((c) => {
               const isSelected = selectedButton === c.index;
               const mapped =
-                status.g403.buttons.find((b) => b.index === c.index)?.action ??
-                `button ${c.index + 1}`;
+                g403ButtonMap.get(c.index) ?? `button ${c.index + 1}`;
               return (
                 <div key={c.code}>
                   {/* Dot on mouse button */}
@@ -342,6 +384,8 @@ export function DeviceDetail(props: DeviceDetailProps) {
             <img
               src={deviceImageUrl(device.image_key)}
               alt={device.name}
+              loading="lazy"
+              decoding="async"
               draggable={false}
               className="w-[380px] h-[380px] object-contain select-none"
             />
@@ -387,4 +431,4 @@ export function DeviceDetail(props: DeviceDetailProps) {
       </main>
     </div>
   );
-}
+});

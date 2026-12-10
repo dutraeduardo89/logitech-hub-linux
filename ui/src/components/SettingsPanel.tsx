@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   Bell,
@@ -139,7 +139,7 @@ function ToggleSwitch({
   );
 }
 
-export function SettingsPanel({
+export const SettingsPanel = memo(function SettingsPanel({
   daemonOnline,
   activeProfile,
   profilesCount,
@@ -881,4 +881,4 @@ export function SettingsPanel({
       </main>
     </div>
   );
-}
+});

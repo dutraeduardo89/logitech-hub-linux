@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   ChevronDown,
@@ -19,7 +19,7 @@ interface TopBarProps {
   onToggleSettings: () => void;
 }
 
-export function TopBar({
+export const TopBar = memo(function TopBar({
   selectedDeviceName,
   settingsOpen,
   activeProfile,
@@ -70,6 +70,7 @@ export function TopBar({
             <img
               src={logoHeaderUrl}
               alt="Logitech Hub Linux"
+              decoding="async"
               draggable={false}
               className="h-8 w-auto object-contain select-none"
             />
@@ -164,4 +165,4 @@ export function TopBar({
       </div>
     </header>
   );
-}
+});
