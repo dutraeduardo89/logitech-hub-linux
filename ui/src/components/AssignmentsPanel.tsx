@@ -22,6 +22,12 @@ const COMMANDS: { action: string; label: string; category: CategoryTab }[] = [
   { action: "disabled", label: "Disabled", category: "SYSTEM" },
 ];
 
+/**
+ * Interactive G403 HERO onboard button remapping panel.
+ *
+ * Syncs live with `status.g403.buttons` pushed over daemon IPC and writes changes
+ * through the hybrid HID++ 2.0 (`0x8100`) / `ratbagd` backend.
+ */
 export function AssignmentsPanel({
   g403,
   selectedButton,
@@ -33,7 +39,7 @@ export function AssignmentsPanel({
 
   const currentAction =
     g403.buttons.find((b) => b.index === selectedButton)?.action ??
-    `button ${selectedButton + 1}`;
+    (selectedButton === 5 ? "dpi_cycle_up" : `button ${selectedButton + 1}`);
 
   const filtered = COMMANDS.filter((c) => {
     if (tab !== "ALL" && c.category !== tab) return false;
@@ -53,7 +59,7 @@ export function AssignmentsPanel({
           Assignments
         </h2>
         <p className="text-xs text-[#9A9AA6] mt-0.5">
-          Select a target button on the mouse, then pick a command.
+          Remap onboard buttons via HID++ 2.0 / ratbagd.
         </p>
       </div>
 

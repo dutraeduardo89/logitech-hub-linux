@@ -8,14 +8,18 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use logihub_core::error::LogiHubError;
-use logihub_core::models::{ButtonMapping, G403State, MouseSettings, RgbConfig, RgbEffect};
+use logihub_core::models::{
+    ButtonMapping, G403State, MouseSettings, RgbConfig, RgbEffect, validate_button_action,
+};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 use zbus::Connection;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 use crate::hid_actor::{HidActorHandle, HidppTarget};
-use crate::hidpp20::{BoxFuture, G403_HIDPP_TARGET, HidppAsyncTransport, HidppClient};
+use crate::hidpp20::{
+    BoxFuture, G403_HIDPP_TARGET, HidppAsyncTransport, HidppClient, encode_onboard_button_binding,
+};
 use crate::rgb::{normalize_rgb_config, parse_hex_color};
 
 const RATBAG_BUS: &str = "org.freedesktop.ratbag1";
@@ -685,22 +689,23 @@ pub fn decode_button_mapping(val: &Value<'_>) -> String {
 }
 
 /// Encodes an action string into `(action_type, code)` for `ratbagd` `Button.Mapping`.
+///
+/// Enforces the canonical action whitelist (`button 1`..`button 5`, `dpi_cycle_up`,
+/// `dpi_cycle_down`, `disabled`) via [`validate_button_action`].
 pub fn encode_button_mapping(action: &str) -> Result<(u32, u32), LogiHubError> {
-    let norm = action.trim().to_ascii_lowercase();
-    match norm.as_str() {
-        "disabled" | "none" => Ok((0, 0)),
-        "dpi_cycle_up" | "resolution-cycle-up" => Ok((2, SPECIAL_RESOLUTION_CYCLE_UP)),
-        "dpi_cycle_down" | "resolution-cycle-down" => Ok((2, SPECIAL_RESOLUTION_CYCLE_DOWN)),
+    let canonical = validate_button_action(action)?;
+    match canonical.as_str() {
+        "disabled" => Ok((0, 0)),
+        "dpi_cycle_up" => Ok((2, SPECIAL_RESOLUTION_CYCLE_UP)),
+        "dpi_cycle_down" => Ok((2, SPECIAL_RESOLUTION_CYCLE_DOWN)),
         _ => {
-            if let Some(rest) = norm.strip_prefix("button ")
-                && let Ok(num) = rest.trim().parse::<u32>()
-                && (1..=16).contains(&num)
-            {
-                return Ok((1, num));
-            }
-            Err(LogiHubError::Unsupported(format!(
-                "unsupported button action '{action}' (expected: button 1..5, dpi_cycle_up, dpi_cycle_down, disabled)"
-            )))
+            let num: u32 = canonical
+                .strip_prefix("button ")
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| {
+                    LogiHubError::Unsupported(format!("unsupported button action '{action}'"))
+                })?;
+            Ok((1, num))
         }
     }
 }
@@ -1318,6 +1323,13 @@ impl G403FallbackBackend for RatbagG403Backend {
 }
 
 /// Native HID++ 2.0 G403 HERO backend running over [`HidppAsyncTransport`] (`HidActorHandle`).
+///
+/// Invariants:
+/// - All mutating operations serialize under `g403_op_lock()` to avoid interleaved flash/register writes.
+/// - Hardware state is diff-checked before touching flash; identical values record a no-op without burning
+///   EEPROM endurance or `EepromCommitGuard` burst budget.
+/// - Flash commits (`0x8100` profile switches, LED writes, and onboard button sector commits) always pass
+///   through [`EepromCommitGuard`] (`350ms` minimum spacing, `6` commits / `10s` sliding window).
 pub struct NativeHidppG403Backend<T: HidppAsyncTransport> {
     transport: T,
     target: HidppTarget,
@@ -1394,6 +1406,8 @@ impl<T: HidppAsyncTransport> NativeHidppG403Backend<T> {
         }
         dpi_stages.push(dpi);
 
+        let buttons = client.read_onboard_buttons().await.unwrap_or_default();
+
         Ok(G403State {
             connected: true,
             dpi_stages,
@@ -1402,7 +1416,7 @@ impl<T: HidppAsyncTransport> NativeHidppG403Backend<T> {
             active_profile,
             available_profiles,
             rgb: RgbConfig::default(),
-            buttons: Vec::new(),
+            buttons,
         })
     }
 
@@ -1502,8 +1516,66 @@ impl<T: HidppAsyncTransport> NativeHidppG403Backend<T> {
         Ok(())
     }
 
+    /// Remaps a single onboard mouse button via `0x8100` with diff check + `EepromCommitGuard`.
+    pub async fn set_button_mapping(&self, index: u8, action: &str) -> Result<(), LogiHubError> {
+        // Validate action upfront before acquiring hardware locks or reading flash sectors.
+        let _ = encode_onboard_button_binding(action)?;
+        let _op_guard = g403_op_lock().lock().await;
+        let mut client = HidppClient::new(&self.transport, self.target);
+
+        match client
+            .prepare_onboard_buttons_patch(&[(index, action)])
+            .await?
+        {
+            None => {
+                self.record_noop("native_set_button_mapping").await;
+                Ok(())
+            }
+            Some((sector_id, patched_sector)) => {
+                run_with_eeprom_guard(self.guard_mutex(), || async {
+                    client
+                        .write_onboard_sector(sector_id, &patched_sector)
+                        .await
+                })
+                .await
+            }
+        }
+    }
+
+    /// Applies multiple onboard button mappings in one CRC-verified flash commit if changed.
+    pub async fn set_button_mappings_batch(
+        &self,
+        buttons: &[ButtonMapping],
+    ) -> Result<(), LogiHubError> {
+        if buttons.is_empty() {
+            return Ok(());
+        }
+        let mut updates = Vec::with_capacity(buttons.len());
+        for btn in buttons {
+            let _ = encode_onboard_button_binding(&btn.action)?;
+            updates.push((btn.index, btn.action.as_str()));
+        }
+
+        let _op_guard = g403_op_lock().lock().await;
+        let mut client = HidppClient::new(&self.transport, self.target);
+        match client.prepare_onboard_buttons_patch(&updates).await? {
+            None => {
+                self.record_noop("native_apply_profile:buttons").await;
+                Ok(())
+            }
+            Some((sector_id, patched_sector)) => {
+                run_with_eeprom_guard(self.guard_mutex(), || async {
+                    client
+                        .write_onboard_sector(sector_id, &patched_sector)
+                        .await
+                })
+                .await
+            }
+        }
+    }
+
     /// Applies DPI, polling rate, and RGB from `mouse` natively with diff checks and `EepromCommitGuard`.
-    pub async fn apply_mouse_profile(&self, mouse: &MouseSettings) -> Result<(), LogiHubError> {
+    async fn apply_mouse_profile_core(&self, mouse: &MouseSettings) -> Result<(), LogiHubError> {
         validate_dpi_stages(&[mouse.active_dpi])?;
         validate_polling_rate(mouse.polling_rate_hz, &[125, 250, 500, 1000])?;
 
@@ -1537,6 +1609,13 @@ impl<T: HidppAsyncTransport> NativeHidppG403Backend<T> {
         }
 
         Ok(())
+    }
+
+    /// Applies DPI, polling rate, RGB, and onboard button mappings from `mouse` natively.
+    #[allow(dead_code)]
+    pub async fn apply_mouse_profile(&self, mouse: &MouseSettings) -> Result<(), LogiHubError> {
+        self.apply_mouse_profile_core(mouse).await?;
+        self.set_button_mappings_batch(&mouse.buttons).await
     }
 }
 
@@ -1682,29 +1761,53 @@ impl<N: HidppAsyncTransport, F: G403FallbackBackend> G403HybridBackend<N, F> {
         self.fallback.set_leds(config).await
     }
 
-    /// Remaps a mouse button (delegates to `ratbagd` until Block 3 native onboard remapping).
+    /// Remaps a mouse button via native HID++ 2.0 (`0x8100`) first, falling back to `ratbagd`.
+    ///
+    /// Rejects invalid actions upfront and never falls back to `ratbagd` when `EepromCommitGuard`
+    /// trips its burst protection (`RateLimited`).
     pub async fn set_button_mapping(&self, index: u8, action: &str) -> Result<(), LogiHubError> {
-        debug!(
-            index,
-            "G403 button remapping using ratbagd fallback (Block 3 target)"
-        );
-        self.fallback.set_button_mapping(index, action).await
+        let canonical = validate_button_action(action)?;
+        if let Some(ref native) = self.native {
+            match native.set_button_mapping(index, &canonical).await {
+                Ok(()) => {
+                    self.note_native_active();
+                    return Ok(());
+                }
+                Err(err) if is_eeprom_rate_limited_error(&err) => return Err(err),
+                Err(err) => self.note_fallback_active(Some(&err)),
+            }
+        }
+        self.fallback.set_button_mapping(index, &canonical).await
     }
 
-    /// Applies an entire [`MouseSettings`] natively first, falling back to `ratbagd`.
+    /// Applies an entire [`MouseSettings`] natively first (including atomic `0x8100` button batch),
+    /// falling back to `ratbagd` for unsupported/offline hardware without bypassing `EepromCommitGuard`.
     pub async fn apply_mouse_profile(&self, mouse: &MouseSettings) -> Vec<String> {
         let mut warnings = Vec::new();
         if let Some(ref native) = self.native {
-            match native.apply_mouse_profile(mouse).await {
+            match native.apply_mouse_profile_core(mouse).await {
                 Ok(()) => {
                     self.note_native_active();
-                    for btn in &mouse.buttons {
-                        if let Err(err) = self
-                            .fallback
-                            .set_button_mapping(btn.index, &btn.action)
-                            .await
-                        {
-                            warnings.push(format!("G403 button {}: {err}", btn.index));
+                    if !mouse.buttons.is_empty() {
+                        match native.set_button_mappings_batch(&mouse.buttons).await {
+                            Ok(()) => return warnings,
+                            Err(err) if is_eeprom_rate_limited_error(&err) => {
+                                warnings.push(format!("G403 commit: {err}"));
+                                return warnings;
+                            }
+                            Err(err) => {
+                                self.note_fallback_active(Some(&err));
+                                for btn in &mouse.buttons {
+                                    if let Err(fb_err) = self
+                                        .fallback
+                                        .set_button_mapping(btn.index, &btn.action)
+                                        .await
+                                    {
+                                        warnings
+                                            .push(format!("G403 button {}: {fb_err}", btn.index));
+                                    }
+                                }
+                            }
                         }
                     }
                     return warnings;
@@ -2214,5 +2317,159 @@ mod tests {
             *hybrid2.fallback.button_calls.lock().unwrap(),
             vec![(4, "dpi_cycle_up".to_string())]
         );
+    }
+
+    fn build_g403_sector(bindings: &[[u8; 4]]) -> Vec<u8> {
+        use crate::hidpp20::{ONBOARD_BUTTON_ENTRY_SIZE, ONBOARD_BUTTON_TABLE_OFFSET, crc16_ccitt};
+        let mut sector = vec![0u8; 64];
+        for (i, b) in bindings.iter().enumerate() {
+            let off = ONBOARD_BUTTON_TABLE_OFFSET + i * ONBOARD_BUTTON_ENTRY_SIZE;
+            sector[off..off + 4].copy_from_slice(b);
+        }
+        let crc_off = sector.len() - 2;
+        let [hi, lo] = crc16_ccitt(&sector[..crc_off]).to_be_bytes();
+        sector[crc_off] = hi;
+        sector[crc_off + 1] = lo;
+        sector
+    }
+
+    #[tokio::test]
+    async fn hybrid_button_remap_prefers_native_skips_noop_and_respects_eeprom_guard() {
+        let sector = build_g403_sector(&[
+            [0x80, 0x01, 0x01, 0x00],
+            [0x80, 0x01, 0x02, 0x00],
+            [0x80, 0x01, 0x04, 0x00],
+            [0x80, 0x01, 0x08, 0x00],
+            [0x80, 0x01, 0x10, 0x00],
+            [0x90, 0x03, 0x00, 0x00],
+        ]);
+
+        let transport = MockHidppMouseTransport::new();
+        let guard = Arc::new(Mutex::new(EepromCommitGuard::new(
+            Duration::from_millis(0),
+            Duration::from_secs(10),
+            1,
+        )));
+
+        // 1) No-op remap (button 5 is already dpi_cycle_up) -> no EEPROM commit, no fallback
+        transport.push_ok(0x00, 0x0a, &[0x08, 0, 0]); // resolve 0x8100 -> 0x08
+        transport.push_ok(0x08, 0x0a, &[1, 1, 1, 0, 0x00, 64, 4, 3, 6, 2]);
+        transport.push_ok(0x08, 0x4a, &[0x00, 0x01]);
+        for chunk in sector.chunks(16) {
+            transport.push_ok(0x08, 0x5a, chunk);
+        }
+
+        let fallback = MockFallback::default();
+        let native = NativeHidppG403Backend::with_eeprom_guard(transport.clone(), guard.clone());
+        let hybrid = G403HybridBackend::with_backends(Some(native), fallback);
+
+        // Invalid button action is rejected before touching native or fallback
+        assert!(hybrid.set_button_mapping(4, "button 9").await.is_err());
+        assert_eq!(transport.call_count(), 0);
+        assert!(hybrid.fallback.button_calls.lock().unwrap().is_empty());
+
+        hybrid.set_button_mapping(5, "dpi_cycle_up").await.unwrap();
+        assert_eq!(guard.lock().await.stats(), (0, 1));
+        assert!(hybrid.fallback.button_calls.lock().unwrap().is_empty());
+
+        // 2) Real remap -> commits once via 0x8100 fn6..fn8
+        transport.push_ok(0x00, 0x0a, &[0x08, 0, 0]);
+        transport.push_ok(0x08, 0x0a, &[1, 1, 1, 0, 0x00, 64, 4, 3, 6, 2]);
+        transport.push_ok(0x08, 0x4a, &[0x00, 0x01]);
+        for chunk in sector.chunks(16) {
+            transport.push_ok(0x08, 0x5a, chunk);
+        }
+        transport.push_ok(0x08, 0x6a, &[]);
+        for _ in 0..4 {
+            transport.push_ok(0x08, 0x7a, &[]);
+        }
+        transport.push_ok(0x08, 0x8a, &[]);
+
+        hybrid
+            .set_button_mapping(4, "dpi_cycle_down")
+            .await
+            .unwrap();
+        assert_eq!(guard.lock().await.stats(), (1, 1));
+        assert!(hybrid.fallback.button_calls.lock().unwrap().is_empty());
+
+        // 3) 2nd write hits EepromCommitGuard burst limit (1/10s) and must NOT fall back to ratbagd
+        transport.push_ok(0x00, 0x0a, &[0x08, 0, 0]);
+        transport.push_ok(0x08, 0x0a, &[1, 1, 1, 0, 0x00, 64, 4, 3, 6, 2]);
+        transport.push_ok(0x08, 0x4a, &[0x00, 0x01]);
+        for chunk in sector.chunks(16) {
+            transport.push_ok(0x08, 0x5a, chunk);
+        }
+        let err = hybrid.set_button_mapping(4, "disabled").await.unwrap_err();
+        assert!(is_eeprom_rate_limited_error(&err));
+        assert!(hybrid.fallback.button_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn hybrid_apply_mouse_profile_batches_buttons_natively_and_falls_back_when_offline() {
+        let sector = build_g403_sector(&[
+            [0x80, 0x01, 0x01, 0x00],
+            [0x80, 0x01, 0x02, 0x00],
+            [0x80, 0x01, 0x04, 0x00],
+            [0x80, 0x01, 0x08, 0x00],
+            [0x80, 0x01, 0x10, 0x00],
+            [0x90, 0x03, 0x00, 0x00],
+        ]);
+        let transport = MockHidppMouseTransport::new();
+        let guard = Arc::new(Mutex::new(EepromCommitGuard::new(
+            Duration::from_millis(0),
+            Duration::from_secs(10),
+            6,
+        )));
+
+        // DPI matches (800), polling matches (1000), RGB writes once, buttons batch-write once
+        transport.push_ok(0x00, 0x0a, &[0x03, 0, 1]); // 0x2201
+        transport.push_ok(0x03, 0x2a, &[0x00, 0x03, 0x20, 0x03, 0x20]); // 800 DPI
+        transport.push_ok(0x00, 0x0a, &[0x05, 0, 0]); // 0x8060
+        transport.push_ok(0x05, 0x1a, &[0x01]); // 1000 Hz
+        transport.push_ok(0x00, 0x0a, &[0x09, 0, 0]); // 0x8071
+        transport.push_ok(0x09, 0x0a, &[0xFF, 0x00, 0x01]);
+        transport.push_ok(0x09, 0x5a, &[]);
+        transport.push_ok(0x09, 0x1a, &[]);
+        // batch buttons: resolve 0x8100 -> 0x08, desc, active, 4 chunks, fn6, 4x fn7, fn8
+        transport.push_ok(0x00, 0x0a, &[0x08, 0, 0]);
+        transport.push_ok(0x08, 0x0a, &[1, 1, 1, 0, 0x00, 64, 4, 3, 6, 2]);
+        transport.push_ok(0x08, 0x4a, &[0x00, 0x01]);
+        for chunk in sector.chunks(16) {
+            transport.push_ok(0x08, 0x5a, chunk);
+        }
+        transport.push_ok(0x08, 0x6a, &[]);
+        for _ in 0..4 {
+            transport.push_ok(0x08, 0x7a, &[]);
+        }
+        transport.push_ok(0x08, 0x8a, &[]);
+
+        let mouse = MouseSettings {
+            active_dpi: 800,
+            polling_rate_hz: 1000,
+            buttons: vec![
+                ButtonMapping {
+                    index: 3,
+                    action: "dpi_cycle_down".into(),
+                },
+                ButtonMapping {
+                    index: 4,
+                    action: "disabled".into(),
+                },
+            ],
+            ..MouseSettings::default()
+        };
+
+        let hybrid = G403HybridBackend::with_backends(
+            Some(NativeHidppG403Backend::with_eeprom_guard(
+                transport.clone(),
+                guard.clone(),
+            )),
+            MockFallback::default(),
+        );
+        let warnings = hybrid.apply_mouse_profile(&mouse).await;
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        // 1 commit for RGB + 1 batched commit for both buttons; 2 no-ops (DPI + polling)
+        assert_eq!(guard.lock().await.stats(), (2, 2));
+        assert!(hybrid.fallback.button_calls.lock().unwrap().is_empty());
     }
 }

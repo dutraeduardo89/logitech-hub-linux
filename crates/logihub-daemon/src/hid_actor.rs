@@ -13,7 +13,10 @@ use tracing::{debug, info};
 use crate::g733::{G733Backend, G733RawBattery, HidapiG733Backend};
 use crate::hidpp20::HidapiRawTransport;
 
-/// Target descriptor for generic HID++ 2.0 devices (prepared for Block 2 mouse drivers).
+/// Target descriptor for generic HID++ 2.0 devices (G403 HERO, future mice/keyboards).
+///
+/// Keyed by `(vendor_id, product_id, usage_page, device_index)` inside `HidapiRawTransport` so
+/// each physical interface owns a single persistent `/dev/hidraw` handle on the actor thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HidppTarget {
     /// USB vendor ID (e.g. `0x046d` for Logitech).
@@ -62,7 +65,10 @@ pub trait G733ActorTransport: G733Backend + Send + 'static {
     fn is_connected(&self) -> bool;
 }
 
-/// Generic HID++ 2.0 frame transport prepared for Block 2 mouse drivers.
+/// Generic HID++ 2.0 frame transport owned exclusively by the dedicated actor OS thread.
+///
+/// Implementations keep `/dev/hidraw` file descriptors open across requests and drop/reopen them
+/// on `Hardware`/`DeviceNotFound` errors, `udev` topology changes, or `PrepareForSleep` events.
 pub trait HidppRawTransport: Send + 'static {
     /// Exchanges a single HID++ 2.0 request/response frame with `target`.
     fn exchange(
@@ -308,6 +314,11 @@ impl HidActorHandle {
     }
 }
 
+/// Dedicated OS-thread event loop that serializes all synchronous `/dev/hidraw` I/O.
+///
+/// Invariant: no Tokio `current_thread` task ever performs blocking `hidapi` read/write calls;
+/// on `suspended = true` (from `systemd-logind` `PrepareForSleep`), open handles are immediately
+/// dropped and subsequent commands fail fast until resume.
 fn actor_thread<T: G733ActorTransport, R: HidppRawTransport>(
     mut g733: T,
     mut raw: R,

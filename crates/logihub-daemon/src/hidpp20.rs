@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use hidapi::{HidApi, HidDevice};
 use logihub_core::error::LogiHubError;
-use logihub_core::models::{RgbConfig, RgbEffect};
+use logihub_core::models::{ButtonMapping, RgbConfig, RgbEffect, validate_button_action};
 use tracing::{debug, trace, warn};
 
 use crate::g733::{build_g733_led_params_with_brightness, speed_to_period_ms};
@@ -643,6 +643,186 @@ pub struct OnboardProfileSlot {
     pub active: bool,
 }
 
+/// Byte offset of the primary button binding table inside a `0x8100` profile sector.
+pub const ONBOARD_BUTTON_TABLE_OFFSET: usize = 0x20;
+/// Size in bytes of each encoded button binding entry in `0x8100` flash sectors.
+pub const ONBOARD_BUTTON_ENTRY_SIZE: usize = 4;
+/// Maximum physical button slots accepted by the onboard table parser/writer.
+pub const MAX_ONBOARD_BUTTONS: u8 = 16;
+
+/// HID++ 2.0 `0x8100` standard HID button binding category (`HIDPP20_BUTTON_HID_TYPE`).
+pub const HIDPP20_BUTTON_HID_TYPE: u8 = 0x80;
+/// HID++ 2.0 `0x8100` subtype for disabled/no-op button bindings (`HIDPP20_BUTTON_HID_TYPE_NOOP`).
+pub const HIDPP20_BUTTON_HID_TYPE_NOOP: u8 = 0x00;
+/// HID++ 2.0 `0x8100` subtype for mouse button bitmasks (`HIDPP20_BUTTON_HID_TYPE_MOUSE`).
+pub const HIDPP20_BUTTON_HID_TYPE_MOUSE: u8 = 0x01;
+/// HID++ 2.0 `0x8100` device-special action category (`HIDPP20_BUTTON_SPECIAL`).
+pub const HIDPP20_BUTTON_SPECIAL: u8 = 0x90;
+/// HID++ 2.0 `0x8100` special subtype for DPI cycle up (`HIDPP20_BUTTON_SPECIAL_NEXT_DPI`).
+pub const HIDPP20_BUTTON_SPECIAL_NEXT_DPI: u8 = 0x03;
+/// HID++ 2.0 `0x8100` special subtype for DPI cycle down (`HIDPP20_BUTTON_SPECIAL_PREV_DPI`).
+pub const HIDPP20_BUTTON_SPECIAL_PREV_DPI: u8 = 0x04;
+/// Legacy `0x8100` disabled button marker (`HIDPP20_BUTTON_DISABLED`).
+pub const HIDPP20_BUTTON_DISABLED: u8 = 0xFF;
+
+/// Computes CRC-16/CCITT-FALSE (`init = 0xFFFF`, `poly = 0x1021`, MSB-first, no final XOR).
+///
+/// Logitech `0x8100` profile sectors store this checksum big-endian in their final two bytes;
+/// firmware rejects any sector commit whose trailer CRC does not match the preceding payload.
+pub fn crc16_ccitt(data: &[u8]) -> u16 {
+    let mut crc = 0xFFFFu16;
+    for &byte in data {
+        crc ^= u16::from(byte) << 8;
+        for _ in 0..8 {
+            if (crc & 0x8000) != 0 {
+                crc = (crc << 1) ^ 0x1021;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+/// Validates and encodes a canonical button action into its 4-byte `0x8100` onboard binding.
+///
+/// Mouse button masks (`button 1`..`button 5`) are encoded as a little-endian `u16` bitmask
+/// `1 << (btn - 1)` at bytes `2..4` under `[0x80, 0x01, ..]`. Disabled bindings emit
+/// `[0x80, 0x00, 0x00, 0x00]` rather than `[0x00, ..]` so firmware never misreads them as macros.
+pub fn encode_onboard_button_binding(action: &str) -> Result<[u8; 4], LogiHubError> {
+    let canonical = validate_button_action(action)?;
+    match canonical.as_str() {
+        "disabled" => Ok([
+            HIDPP20_BUTTON_HID_TYPE,
+            HIDPP20_BUTTON_HID_TYPE_NOOP,
+            0x00,
+            0x00,
+        ]),
+        "dpi_cycle_up" => Ok([
+            HIDPP20_BUTTON_SPECIAL,
+            HIDPP20_BUTTON_SPECIAL_NEXT_DPI,
+            0x00,
+            0x00,
+        ]),
+        "dpi_cycle_down" => Ok([
+            HIDPP20_BUTTON_SPECIAL,
+            HIDPP20_BUTTON_SPECIAL_PREV_DPI,
+            0x00,
+            0x00,
+        ]),
+        _ => {
+            let num: u8 = canonical
+                .strip_prefix("button ")
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| {
+                    LogiHubError::Unsupported(format!("unsupported button action '{action}'"))
+                })?;
+            let mask = 1u16 << (num - 1);
+            let [lo, hi] = mask.to_le_bytes();
+            Ok([
+                HIDPP20_BUTTON_HID_TYPE,
+                HIDPP20_BUTTON_HID_TYPE_MOUSE,
+                lo,
+                hi,
+            ])
+        }
+    }
+}
+
+/// Decodes a 4-byte `0x8100` onboard button binding into the canonical UI/IPC action string.
+pub fn decode_onboard_button_binding(raw: [u8; 4]) -> String {
+    match raw {
+        [HIDPP20_BUTTON_DISABLED, _, _, _]
+        | [HIDPP20_BUTTON_HID_TYPE, HIDPP20_BUTTON_HID_TYPE_NOOP, _, _] => "disabled".to_string(),
+        [
+            HIDPP20_BUTTON_HID_TYPE,
+            HIDPP20_BUTTON_HID_TYPE_MOUSE,
+            lo,
+            hi,
+        ] => {
+            let mask = u16::from_le_bytes([lo, hi]);
+            if mask != 0 && mask.is_power_of_two() {
+                format!("button {}", mask.trailing_zeros() + 1)
+            } else {
+                "unknown".to_string()
+            }
+        }
+        [
+            HIDPP20_BUTTON_SPECIAL,
+            HIDPP20_BUTTON_SPECIAL_NEXT_DPI,
+            _,
+            _,
+        ] => "dpi_cycle_up".to_string(),
+        [
+            HIDPP20_BUTTON_SPECIAL,
+            HIDPP20_BUTTON_SPECIAL_PREV_DPI,
+            _,
+            _,
+        ] => "dpi_cycle_down".to_string(),
+        [HIDPP20_BUTTON_SPECIAL, code, _, _] => format!("special:{code}"),
+        [0x00, _, _, _] => "macro".to_string(),
+        _ => "unknown".to_string(),
+    }
+}
+
+/// Verifies sector CRC-16/CCITT, applies anti-no-op diffs on button entries, and updates the CRC.
+///
+/// Returns `Ok(true)` if at least one binding changed, `Ok(false)` if the flash sector already
+/// matches `updates` (no-op), or `Err(LogiHubError::Unsupported(_))` when bounds or the existing
+/// sector checksum fail (preventing blind writes to unfamiliar flash layouts).
+pub fn patch_onboard_buttons_in_sector(
+    sector: &mut [u8],
+    button_count: u8,
+    updates: &[(u8, [u8; 4])],
+) -> Result<bool, LogiHubError> {
+    if button_count == 0 || button_count > MAX_ONBOARD_BUTTONS {
+        return Err(LogiHubError::Unsupported(format!(
+            "unsupported onboard button count {button_count} (expected 1..={MAX_ONBOARD_BUTTONS})"
+        )));
+    }
+    let min_len =
+        ONBOARD_BUTTON_TABLE_OFFSET + usize::from(button_count) * ONBOARD_BUTTON_ENTRY_SIZE + 2;
+    if sector.len() < min_len {
+        return Err(LogiHubError::Unsupported(format!(
+            "onboard profile sector too small ({} bytes, need at least {min_len})",
+            sector.len()
+        )));
+    }
+
+    let crc_offset = sector.len() - 2;
+    let stored_crc = u16::from_be_bytes([sector[crc_offset], sector[crc_offset + 1]]);
+    let computed_crc = crc16_ccitt(&sector[..crc_offset]);
+    if stored_crc != computed_crc {
+        return Err(LogiHubError::Unsupported(format!(
+            "onboard sector CRC mismatch (stored 0x{stored_crc:04x}, computed 0x{computed_crc:04x})"
+        )));
+    }
+
+    let mut changed = false;
+    for &(index, binding) in updates {
+        if index >= button_count {
+            return Err(LogiHubError::Unsupported(format!(
+                "button index {index} out of range (device exposes {button_count} buttons)"
+            )));
+        }
+        let offset = ONBOARD_BUTTON_TABLE_OFFSET + usize::from(index) * ONBOARD_BUTTON_ENTRY_SIZE;
+        if sector[offset..offset + ONBOARD_BUTTON_ENTRY_SIZE] != binding {
+            sector[offset..offset + ONBOARD_BUTTON_ENTRY_SIZE].copy_from_slice(&binding);
+            changed = true;
+        }
+    }
+
+    if !changed {
+        return Ok(false);
+    }
+
+    let new_crc = crc16_ccitt(&sector[..crc_offset]);
+    let [hi, lo] = new_crc.to_be_bytes();
+    sector[crc_offset] = hi;
+    sector[crc_offset + 1] = lo;
+    Ok(true)
+}
+
 /// Async HID++ 2.0 client with dynamic `IRoot` (`0x0000`) discovery and feature caching.
 pub struct HidppClient<T: HidppAsyncTransport> {
     target: HidppTarget,
@@ -1073,6 +1253,154 @@ impl<T: HidppAsyncTransport> HidppClient<T> {
         }
         Ok(slots)
     }
+
+    /// Reads an entire `0x8100` onboard sector in 16-byte chunks and validates its CRC-16/CCITT trailer.
+    ///
+    /// Rejects sectors outside `64..=512` bytes or with a checksum mismatch so callers never
+    /// decode or overwrite an uninitialized/unfamiliar flash sector layout.
+    pub async fn read_onboard_sector(
+        &mut self,
+        sector_id: u16,
+        sector_size: usize,
+    ) -> Result<Vec<u8>, LogiHubError> {
+        if !(64..=512).contains(&sector_size) {
+            return Err(LogiHubError::Unsupported(format!(
+                "unsupported onboard sector size {sector_size} bytes"
+            )));
+        }
+        let mut sector = Vec::with_capacity(sector_size);
+        let chunks = sector_size.div_ceil(16);
+        for chunk_idx in 0..chunks {
+            let offset = u16::try_from(chunk_idx * 16).map_err(|_| {
+                LogiHubError::Config("onboard memory sector offset overflow".into())
+            })?;
+            let chunk = self.read_onboard_memory(sector_id, offset).await?;
+            sector.extend_from_slice(&chunk);
+        }
+        sector.truncate(sector_size);
+
+        let crc_offset = sector.len() - 2;
+        let stored_crc = u16::from_be_bytes([sector[crc_offset], sector[crc_offset + 1]]);
+        let computed_crc = crc16_ccitt(&sector[..crc_offset]);
+        if stored_crc != computed_crc {
+            return Err(LogiHubError::Unsupported(format!(
+                "onboard sector 0x{sector_id:04x} CRC mismatch (stored 0x{stored_crc:04x}, computed 0x{computed_crc:04x})"
+            )));
+        }
+        Ok(sector)
+    }
+
+    /// Streams a full `0x8100` sector to onboard flash and commits once (`fn 6` -> N×`fn 7` -> `fn 8`).
+    ///
+    /// Writing the modified bindings and updated CRC-16/CCITT trailer under a single `fn 8`
+    /// commit ensures firmware never validates an intermediate half-patched sector. Callers MUST
+    /// enforce `EepromCommitGuard` before calling this method.
+    pub async fn write_onboard_sector(
+        &mut self,
+        sector_id: u16,
+        sector: &[u8],
+    ) -> Result<(), LogiHubError> {
+        if sector.is_empty() || sector.len() > 512 {
+            return Err(LogiHubError::Config(format!(
+                "invalid onboard sector write length {} bytes",
+                sector.len()
+            )));
+        }
+        let len_u16 = u16::try_from(sector.len())
+            .map_err(|_| LogiHubError::Config("onboard sector length exceeds u16".into()))?;
+        let [s_hi, s_lo] = sector_id.to_be_bytes();
+        let [l_hi, l_lo] = len_u16.to_be_bytes();
+
+        // fn 6: initiate write session at (sector_id, offset = 0x0000, total_len)
+        self.call_feature(
+            FEATURE_ONBOARD_PROFILES,
+            6,
+            &[s_hi, s_lo, 0x00, 0x00, l_hi, l_lo],
+        )
+        .await?;
+
+        // fn 7: stream consecutive 16-byte chunks padded with flash-erased 0xFF bytes
+        for chunk in sector.chunks(16) {
+            let mut block = [0xFFu8; 16];
+            block[..chunk.len()].copy_from_slice(chunk);
+            self.call_feature(FEATURE_ONBOARD_PROFILES, 7, &block)
+                .await?;
+        }
+
+        // fn 8: commit staged sector and trigger firmware CRC verification
+        self.call_feature(FEATURE_ONBOARD_PROFILES, 8, &[]).await?;
+        Ok(())
+    }
+
+    /// Reads and decodes button mappings from the currently active `0x8100` onboard profile sector.
+    pub async fn read_onboard_buttons(&mut self) -> Result<Vec<ButtonMapping>, LogiHubError> {
+        let desc = self.get_onboard_profiles_desc().await?;
+        if desc.button_count == 0 || desc.button_count > MAX_ONBOARD_BUTTONS {
+            return Err(LogiHubError::Unsupported(format!(
+                "unsupported onboard button count {}",
+                desc.button_count
+            )));
+        }
+        let min_sector_len = ONBOARD_BUTTON_TABLE_OFFSET
+            + usize::from(desc.button_count) * ONBOARD_BUTTON_ENTRY_SIZE
+            + 2;
+        if usize::from(desc.sector_size) < min_sector_len {
+            return Err(LogiHubError::Unsupported(format!(
+                "onboard sector size {} smaller than button table ({min_sector_len})",
+                desc.sector_size
+            )));
+        }
+
+        let active_sector = self.get_active_profile_sector().await?;
+        let sector = self
+            .read_onboard_sector(active_sector, usize::from(desc.sector_size))
+            .await?;
+
+        let mut buttons = Vec::with_capacity(usize::from(desc.button_count));
+        for index in 0..desc.button_count {
+            let off = ONBOARD_BUTTON_TABLE_OFFSET + usize::from(index) * ONBOARD_BUTTON_ENTRY_SIZE;
+            let raw = [
+                sector[off],
+                sector[off + 1],
+                sector[off + 2],
+                sector[off + 3],
+            ];
+            buttons.push(ButtonMapping {
+                index,
+                action: decode_onboard_button_binding(raw),
+            });
+        }
+        Ok(buttons)
+    }
+
+    /// Validates button updates, reads & verifies the active `0x8100` sector, and prepares a patch.
+    ///
+    /// Returns `Ok(None)` when all requested mappings already match hardware state (anti-no-op),
+    /// or `Ok(Some((sector_id, patched_sector)))` ready for a guarded [`Self::write_onboard_sector`].
+    pub async fn prepare_onboard_buttons_patch(
+        &mut self,
+        updates: &[(u8, &str)],
+    ) -> Result<Option<(u16, Vec<u8>)>, LogiHubError> {
+        let mut encoded = Vec::with_capacity(updates.len());
+        for &(index, action) in updates {
+            encoded.push((index, encode_onboard_button_binding(action)?));
+        }
+        if encoded.is_empty() {
+            return Ok(None);
+        }
+
+        let desc = self.get_onboard_profiles_desc().await?;
+        let active_sector = self.get_active_profile_sector().await?;
+        let mut sector = self
+            .read_onboard_sector(active_sector, usize::from(desc.sector_size))
+            .await?;
+
+        if patch_onboard_buttons_in_sector(&mut sector, desc.button_count, &encoded)? {
+            Ok(Some((active_sector, sector)))
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 /// Builds the 16-byte parameter payload for HID++ `0x8071` `setClusterEffect` (`fn 1`).
@@ -1448,5 +1776,200 @@ mod tests {
         assert_eq!(reqs[4].3, vec![0x00, 0x02]);
         assert_eq!(reqs[5].3, vec![0x00, 0x02, 0x00, 0x10, 0x00, 0x02]);
         assert_eq!(&reqs[6].3[..3], &[0xDE, 0xAD, 0xFF]);
+    }
+
+    fn build_valid_sector(size: usize, bindings: &[[u8; 4]]) -> Vec<u8> {
+        let mut sector = vec![0u8; size];
+        sector[0] = 1; // 1000Hz
+        for (idx, binding) in bindings.iter().enumerate() {
+            let off = ONBOARD_BUTTON_TABLE_OFFSET + idx * ONBOARD_BUTTON_ENTRY_SIZE;
+            sector[off..off + 4].copy_from_slice(binding);
+        }
+        let crc_off = size - 2;
+        let [hi, lo] = crc16_ccitt(&sector[..crc_off]).to_be_bytes();
+        sector[crc_off] = hi;
+        sector[crc_off + 1] = lo;
+        sector
+    }
+
+    #[test]
+    fn button_binding_codec_validates_and_roundtrips() {
+        assert_eq!(crc16_ccitt(b"123456789"), 0x29B1);
+
+        assert_eq!(
+            encode_onboard_button_binding("button 1").unwrap(),
+            [0x80, 0x01, 0x01, 0x00]
+        );
+        assert_eq!(
+            encode_onboard_button_binding("Button 5").unwrap(),
+            [0x80, 0x01, 0x10, 0x00]
+        );
+        assert_eq!(
+            encode_onboard_button_binding("dpi_cycle_up").unwrap(),
+            [0x90, 0x03, 0x00, 0x00]
+        );
+        assert_eq!(
+            encode_onboard_button_binding("resolution-cycle-down").unwrap(),
+            [0x90, 0x04, 0x00, 0x00]
+        );
+        assert_eq!(
+            encode_onboard_button_binding("disabled").unwrap(),
+            [0x80, 0x00, 0x00, 0x00]
+        );
+
+        assert_eq!(
+            decode_onboard_button_binding([0x80, 0x01, 0x01, 0x00]),
+            "button 1"
+        );
+        assert_eq!(
+            decode_onboard_button_binding([0x80, 0x01, 0x10, 0x00]),
+            "button 5"
+        );
+        assert_eq!(
+            decode_onboard_button_binding([0x90, 0x03, 0x00, 0x00]),
+            "dpi_cycle_up"
+        );
+        assert_eq!(
+            decode_onboard_button_binding([0x90, 0x04, 0x00, 0x00]),
+            "dpi_cycle_down"
+        );
+        assert_eq!(
+            decode_onboard_button_binding([0x80, 0x00, 0x00, 0x00]),
+            "disabled"
+        );
+        assert_eq!(
+            decode_onboard_button_binding([0xFF, 0x00, 0x00, 0x00]),
+            "disabled"
+        );
+
+        // Reject invalid actions
+        for bad in ["", "button 0", "button 6", "macro_evil", "button x"] {
+            assert!(
+                encode_onboard_button_binding(bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn patch_onboard_buttons_enforces_crc_bounds_and_noop_diff() {
+        let defaults = [
+            [0x80, 0x01, 0x01, 0x00],
+            [0x80, 0x01, 0x02, 0x00],
+            [0x80, 0x01, 0x04, 0x00],
+            [0x80, 0x01, 0x08, 0x00],
+            [0x80, 0x01, 0x10, 0x00],
+            [0x90, 0x03, 0x00, 0x00],
+        ];
+        let mut sector = build_valid_sector(64, &defaults);
+
+        // No-op returns Ok(false)
+        assert!(
+            !patch_onboard_buttons_in_sector(&mut sector, 6, &[(5, [0x90, 0x03, 0x00, 0x00])])
+                .unwrap()
+        );
+
+        // Out-of-bounds button index rejected
+        assert!(
+            patch_onboard_buttons_in_sector(&mut sector, 6, &[(6, [0x80, 0x00, 0x00, 0x00])])
+                .is_err()
+        );
+
+        // Valid change updates binding and recomputes valid CRC-16/CCITT
+        assert!(
+            patch_onboard_buttons_in_sector(&mut sector, 6, &[(4, [0x90, 0x04, 0x00, 0x00])])
+                .unwrap()
+        );
+        let off4 = ONBOARD_BUTTON_TABLE_OFFSET + 4 * ONBOARD_BUTTON_ENTRY_SIZE;
+        assert_eq!(&sector[off4..off4 + 4], &[0x90, 0x04, 0x00, 0x00]);
+        let crc_off = sector.len() - 2;
+        assert_eq!(
+            u16::from_be_bytes([sector[crc_off], sector[crc_off + 1]]),
+            crc16_ccitt(&sector[..crc_off])
+        );
+
+        // Corrupt CRC rejected before patching
+        sector[crc_off] ^= 0xFF;
+        assert!(
+            patch_onboard_buttons_in_sector(&mut sector, 6, &[(0, [0x80, 0x00, 0x00, 0x00])])
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn client_reads_patches_and_writes_onboard_buttons_atomically() {
+        let sector = build_valid_sector(
+            64,
+            &[
+                [0x80, 0x01, 0x01, 0x00],
+                [0x80, 0x01, 0x02, 0x00],
+                [0x80, 0x01, 0x04, 0x00],
+                [0x80, 0x01, 0x08, 0x00],
+                [0x80, 0x01, 0x10, 0x00],
+                [0x90, 0x03, 0x00, 0x00],
+            ],
+        );
+
+        let transport = MockHidppTransport::new();
+        // Resolve 0x8100 -> 0x0A
+        transport.push_frame(0x00, 0x0a, &[0x0A, 0x00, 0x00]);
+        // read_onboard_buttons: desc (sector_size=64, 6 buttons), active_sector=1, 4x16B chunks
+        transport.push_frame(0x0A, 0x0a, &[1, 1, 1, 0, 0x00, 64, 4, 3, 6, 2]);
+        transport.push_frame(0x0A, 0x4a, &[0x00, 0x01]);
+        for chunk in sector.chunks(16) {
+            transport.push_frame(0x0A, 0x5a, chunk);
+        }
+
+        let mut client = HidppClient::new(transport.clone(), G403_HIDPP_TARGET);
+        let btns = client.read_onboard_buttons().await.unwrap();
+        assert_eq!(btns.len(), 6);
+        assert_eq!(btns[0].action, "button 1");
+        assert_eq!(btns[4].action, "button 5");
+        assert_eq!(btns[5].action, "dpi_cycle_up");
+
+        // No-op prepare returns None without needing write frames
+        transport.push_frame(0x0A, 0x0a, &[1, 1, 1, 0, 0x00, 64, 4, 3, 6, 2]);
+        transport.push_frame(0x0A, 0x4a, &[0x00, 0x01]);
+        for chunk in sector.chunks(16) {
+            transport.push_frame(0x0A, 0x5a, chunk);
+        }
+        assert!(
+            client
+                .prepare_onboard_buttons_patch(&[(5, "dpi_cycle_up")])
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Actual change prepares sector patch and writes atomically (1x fn6 + 4x fn7 + 1x fn8)
+        transport.push_frame(0x0A, 0x0a, &[1, 1, 1, 0, 0x00, 64, 4, 3, 6, 2]);
+        transport.push_frame(0x0A, 0x4a, &[0x00, 0x01]);
+        for chunk in sector.chunks(16) {
+            transport.push_frame(0x0A, 0x5a, chunk);
+        }
+        let (sector_id, patched) = client
+            .prepare_onboard_buttons_patch(&[(5, "disabled")])
+            .await
+            .unwrap()
+            .expect("expected sector patch");
+        assert_eq!(sector_id, 0x0001);
+
+        transport.push_frame(0x0A, 0x6a, &[]);
+        for _ in 0..4 {
+            transport.push_frame(0x0A, 0x7a, &[]);
+        }
+        transport.push_frame(0x0A, 0x8a, &[]);
+        client
+            .write_onboard_sector(sector_id, &patched)
+            .await
+            .unwrap();
+
+        let reqs = transport.requests();
+        // Last 6 requests are fn6, 4x fn7, fn8
+        let tail = &reqs[reqs.len() - 6..];
+        assert_eq!(tail[0].2, make_fn_sw(6, DEFAULT_SOFTWARE_ID));
+        assert_eq!(tail[0].3, vec![0x00, 0x01, 0x00, 0x00, 0x00, 64]);
+        assert_eq!(tail[1].2, make_fn_sw(7, DEFAULT_SOFTWARE_ID));
+        assert_eq!(tail[5].2, make_fn_sw(8, DEFAULT_SOFTWARE_ID));
     }
 }

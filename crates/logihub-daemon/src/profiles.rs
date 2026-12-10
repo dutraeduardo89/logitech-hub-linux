@@ -24,9 +24,28 @@ pub async fn apply_g403_profile(
     let mut guard = state.write().await;
     if let Some(mut refreshed) = refreshed_opt {
         refreshed.rgb = profile.mouse.rgb.clone();
+        if !profile.mouse.buttons.is_empty() {
+            // Merge persisted profile button overrides over live state when hardware read omits them.
+            if refreshed.buttons.is_empty() {
+                refreshed.buttons = profile.mouse.buttons.clone();
+            } else {
+                for btn in &profile.mouse.buttons {
+                    if let Some(existing) =
+                        refreshed.buttons.iter_mut().find(|b| b.index == btn.index)
+                    {
+                        existing.action = btn.action.clone();
+                    } else {
+                        refreshed.buttons.push(btn.clone());
+                    }
+                }
+            }
+        }
         guard.status.g403 = refreshed;
     } else {
         guard.status.g403.rgb = profile.mouse.rgb.clone();
+        if !profile.mouse.buttons.is_empty() {
+            guard.status.g403.buttons = profile.mouse.buttons.clone();
+        }
     }
 
     warnings
@@ -360,6 +379,34 @@ mod tests {
 
         let cleared = apply_easyeffects_preset(None, &state).await;
         assert!(cleared.is_empty());
+        let _ = fs::remove_file(&cfg_path);
+    }
+
+    #[tokio::test]
+    async fn apply_profile_preserves_and_applies_mouse_button_mappings_per_profile() {
+        use logihub_core::models::ButtonMapping;
+
+        let cfg_path = temp_cfg("mouse_buttons_profile");
+        let mut cfg = AppConfig::default();
+        if let Some(gaming) = cfg.profiles.get_mut("gaming") {
+            gaming.mouse.buttons = vec![ButtonMapping {
+                index: 4,
+                action: "dpi_cycle_up".into(),
+            }];
+        }
+        let gaming = cfg.profiles.get("gaming").unwrap().clone();
+        let state = Arc::new(RwLock::new(DaemonState::new(cfg, cfg_path.clone())));
+
+        let _warnings = apply_profile(&gaming, &state).await;
+
+        let guard = state.read().await;
+        assert_eq!(
+            guard.status.g403.buttons,
+            vec![ButtonMapping {
+                index: 4,
+                action: "dpi_cycle_up".into(),
+            }]
+        );
         let _ = fs::remove_file(&cfg_path);
     }
 }

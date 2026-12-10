@@ -10,7 +10,9 @@ use std::time::Duration;
 use logihub_core::config::AppConfig;
 use logihub_core::error::LogiHubError;
 use logihub_core::ipc::{IPC_PROTOCOL_VERSION, IpcCommand, IpcPayload, IpcRequest, IpcResponse};
-use logihub_core::models::{ButtonMapping, RgbConfig, validate_eq_preset_name};
+use logihub_core::models::{
+    ButtonMapping, RgbConfig, validate_button_action, validate_eq_preset_name,
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{RwLock, watch};
@@ -451,17 +453,21 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
             .await
         }
         IpcCommand::SetG403Button { index, action } => {
-            let action_for_persist = action.clone();
+            let canonical = match validate_button_action(&action) {
+                Ok(a) => a,
+                Err(err) => return error_to_ipc(err),
+            };
+            let action_for_hw = canonical.clone();
             let hid_actor = state.read().await.hid_actor.clone();
             handle_g403_op(
                 state,
                 async move {
                     G403HybridBackend::new(hid_actor)
-                        .set_button_mapping(index, &action)
+                        .set_button_mapping(index, &action_for_hw)
                         .await
                 },
                 move |guard| {
-                    persist_g403_button(guard, index, action_for_persist);
+                    persist_g403_button(guard, index, canonical);
                 },
             )
             .await
@@ -623,6 +629,7 @@ pub(crate) fn apply_imported_config_in_state(
     guard.status.g403.dpi_stages = active_prof.mouse.dpi_stages.clone();
     guard.status.g403.active_dpi = Some(active_prof.mouse.active_dpi);
     guard.status.g403.polling_rate_hz = Some(active_prof.mouse.polling_rate_hz);
+    guard.status.g403.buttons = active_prof.mouse.buttons.clone();
     if !active_prof.mouse.buttons.is_empty() {
         guard.status.g403.buttons = active_prof.mouse.buttons.clone();
     }
@@ -677,6 +684,7 @@ pub(crate) fn reset_state_to_defaults(guard: &mut DaemonState) -> logihub_core::
     guard.status.g403.dpi_stages = active_prof.mouse.dpi_stages.clone();
     guard.status.g403.active_dpi = Some(active_prof.mouse.active_dpi);
     guard.status.g403.polling_rate_hz = Some(active_prof.mouse.polling_rate_hz);
+    guard.status.g403.buttons = active_prof.mouse.buttons.clone();
     if let Err(err) = guard.config.save_to_path(&guard.config_path) {
         warn!(error = %err, "failed to persist factory default config");
     }
@@ -929,7 +937,23 @@ pub(crate) fn persist_g403_polling_rate(guard: &mut DaemonState, rate_hz: u16) {
     }
 }
 
+/// Persists a G403 button mapping to the active profile in `config.toml` and mirrors it
+/// into `status.g403.buttons` so the subsequent `publish_status()` immediately updates subscribers.
 pub(crate) fn persist_g403_button(guard: &mut DaemonState, index: u8, action: String) {
+    if let Some(existing) = guard
+        .status
+        .g403
+        .buttons
+        .iter_mut()
+        .find(|b| b.index == index)
+    {
+        existing.action = action.clone();
+    } else {
+        guard.status.g403.buttons.push(ButtonMapping {
+            index,
+            action: action.clone(),
+        });
+    }
     if let Some(profile) = guard.config.profiles.get_mut(&guard.config.active_profile) {
         if let Some(existing) = profile.mouse.buttons.iter_mut().find(|b| b.index == index) {
             existing.action = action;
@@ -954,6 +978,9 @@ where
             let mut guard = state.write().await;
             if let Some(mut refreshed) = refreshed_opt {
                 refreshed.rgb = guard.status.g403.rgb.clone();
+                if refreshed.buttons.is_empty() {
+                    refreshed.buttons = guard.status.g403.buttons.clone();
+                }
                 guard.status.g403 = refreshed;
             }
             persist(&mut guard);

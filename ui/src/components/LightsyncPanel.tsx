@@ -177,7 +177,7 @@ export function LightsyncPanel({
         </h2>
         <p className="text-xs text-[#9A9AA6] mt-0.5">
           {deviceId === "g403"
-            ? "Primary wheel & logo lighting via ratbagd"
+            ? "Primary wheel & logo lighting via HID++ 2.0 / ratbagd"
             : "Dual-zone front & upper light bars via HID++ 2.0"}
         </p>
       </div>

@@ -135,7 +135,7 @@ pub enum IpcCommand {
         /// PipeWire source node ID.
         id: u32,
     },
-    /// Remap a G403 HERO button via `ratbagd`.
+    /// Remap a G403 HERO button via native HID++ 2.0 (`0x8100`) with `ratbagd` fallback.
     SetG403Button {
         /// Zero-based button index.
         index: u8,

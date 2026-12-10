@@ -124,7 +124,7 @@ pub struct G733State {
 /// Live state of the Logitech G403 HERO mouse.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct G403State {
-    /// Whether the mouse is currently detected by ratbagd.
+    /// Whether the mouse is currently detected via HID++ 2.0 or `ratbagd`.
     pub connected: bool,
     /// Configured DPI stages in DPI.
     pub dpi_stages: Vec<u16>,
@@ -194,6 +194,30 @@ pub struct AudioState {
     /// Non-fatal audio/PipeWire/EasyEffects availability warning.
     #[serde(default)]
     pub warning: Option<String>,
+}
+
+/// Canonicalizes and validates a mouse button remapping action string.
+///
+/// Accepts `button 1`..`button 5`, `dpi_cycle_up` (`resolution-cycle-up`),
+/// `dpi_cycle_down` (`resolution-cycle-down`), and `disabled` (`none`).
+pub fn validate_button_action(action: &str) -> Result<String, crate::error::LogiHubError> {
+    let norm = action.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "disabled" | "none" => Ok("disabled".to_string()),
+        "dpi_cycle_up" | "resolution-cycle-up" => Ok("dpi_cycle_up".to_string()),
+        "dpi_cycle_down" | "resolution-cycle-down" => Ok("dpi_cycle_down".to_string()),
+        _ => {
+            if let Some(rest) = norm.strip_prefix("button ")
+                && let Ok(num) = rest.trim().parse::<u8>()
+                && (1..=5).contains(&num)
+            {
+                return Ok(format!("button {num}"));
+            }
+            Err(crate::error::LogiHubError::Unsupported(format!(
+                "unsupported button action '{action}' (expected: button 1..5, dpi_cycle_up, dpi_cycle_down, disabled)"
+            )))
+        }
+    }
 }
 
 /// Validates and sanitizes an EasyEffects EQ preset name against flag injection and path traversal.
