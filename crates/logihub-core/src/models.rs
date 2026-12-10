@@ -47,6 +47,10 @@ pub enum RgbEffect {
     Off,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_rgb_brightness() -> u8 {
     100
 }
@@ -124,7 +128,7 @@ pub struct G733State {
 /// Live state of the Logitech G403 HERO mouse.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct G403State {
-    /// Whether the mouse is currently detected by ratbagd.
+    /// Whether the mouse is currently detected via HID++ 2.0 or `ratbagd`.
     pub connected: bool,
     /// Configured DPI stages in DPI.
     pub dpi_stages: Vec<u16>,
@@ -194,6 +198,30 @@ pub struct AudioState {
     /// Non-fatal audio/PipeWire/EasyEffects availability warning.
     #[serde(default)]
     pub warning: Option<String>,
+}
+
+/// Canonicalizes and validates a mouse button remapping action string.
+///
+/// Accepts `button 1`..`button 5`, `dpi_cycle_up` (`resolution-cycle-up`),
+/// `dpi_cycle_down` (`resolution-cycle-down`), and `disabled` (`none`).
+pub fn validate_button_action(action: &str) -> Result<String, crate::error::LogiHubError> {
+    let norm = action.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "disabled" | "none" => Ok("disabled".to_string()),
+        "dpi_cycle_up" | "resolution-cycle-up" => Ok("dpi_cycle_up".to_string()),
+        "dpi_cycle_down" | "resolution-cycle-down" => Ok("dpi_cycle_down".to_string()),
+        _ => {
+            if let Some(rest) = norm.strip_prefix("button ")
+                && let Ok(num) = rest.trim().parse::<u8>()
+                && (1..=5).contains(&num)
+            {
+                return Ok(format!("button {num}"));
+            }
+            Err(crate::error::LogiHubError::Unsupported(format!(
+                "unsupported button action '{action}' (expected: button 1..5, dpi_cycle_up, dpi_cycle_down, disabled)"
+            )))
+        }
+    }
 }
 
 /// Validates and sanitizes an EasyEffects EQ preset name against flag injection and path traversal.
@@ -327,6 +355,9 @@ pub struct Profile {
     /// Optional EasyEffects EQ preset to load when this profile activates.
     #[serde(default)]
     pub easyeffects_preset: Option<String>,
+    /// Whether LIGHTSYNC RGB settings are synchronized across all connected devices.
+    #[serde(default)]
+    pub sync_lightsync_devices: bool,
 }
 
 /// Hardware category for an auto-detected Logitech peripheral.
@@ -380,6 +411,29 @@ pub struct DetectedDevice {
     pub capabilities: Vec<String>,
 }
 
+/// Single rule mapping an active application/window matcher to a target profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoProfileRule {
+    /// Case-insensitive process name, executable, or window class/title substring matcher.
+    pub app_matcher: String,
+    /// Target profile name from `AppConfig::profiles`.
+    pub profile_name: String,
+    /// Whether this rule is enabled for automatic switching.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Auto-Profile Switching settings persisted in `config.toml` and synced in `DeviceStatus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AutoProfileSettings {
+    /// Master switch enabling automatic profile switching by active window or process.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Ordered list of application rules evaluated top-to-bottom (first match wins).
+    #[serde(default)]
+    pub rules: Vec<AutoProfileRule>,
+}
+
 /// Aggregate hardware and profile status returned by the daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct DeviceStatus {
@@ -393,12 +447,18 @@ pub struct DeviceStatus {
     /// Active notification preferences.
     #[serde(default)]
     pub notifications: NotificationSettings,
+    /// Auto-Profile Switching preferences and ordered rules.
+    #[serde(default)]
+    pub auto_profile: AutoProfileSettings,
     /// Auto-detected connected Logitech peripherals.
     #[serde(default)]
     pub devices: Vec<DetectedDevice>,
     /// Process name that triggered an automatic profile switch, if any.
     #[serde(default)]
     pub active_auto_app: Option<String>,
+    /// Whether cross-device LIGHTSYNC RGB synchronization is enabled for the active profile.
+    #[serde(default)]
+    pub sync_lightsync_devices: bool,
     /// Currently active profile name.
     pub active_profile: String,
 }

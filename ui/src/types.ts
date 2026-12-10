@@ -104,6 +104,19 @@ export interface NotificationSettings {
   notify_power_events: boolean;
 }
 
+/** Single rule mapping an active application matcher to a target profile. */
+export interface AutoProfileRule {
+  app_matcher: string;
+  profile_name: string;
+  enabled: boolean;
+}
+
+/** Auto-Profile Switching preferences and ordered rule list. */
+export interface AutoProfileSettings {
+  enabled: boolean;
+  rules: AutoProfileRule[];
+}
+
 export interface DetectedDevice {
   id: string;
   name: string;
@@ -121,8 +134,10 @@ export interface DeviceStatus {
   g403: G403State;
   audio: AudioState;
   notifications: NotificationSettings;
+  auto_profile: AutoProfileSettings;
   devices: DetectedDevice[];
   active_auto_app: string | null;
+  sync_lightsync_devices?: boolean;
   active_profile: string;
 }
 
@@ -155,6 +170,11 @@ export type IpcCommand =
   | { type: "set_g403_profile"; index: number }
   | { type: "set_g403_button"; index: number; action: string }
   | { type: "set_rgb"; device: string; config: RgbConfig }
+  | {
+      type: "set_sync_lightsync_devices";
+      enabled: boolean;
+      source_device?: string | null;
+    }
   | { type: "load_profile"; name: string }
   | { type: "set_output_volume"; volume: number }
   | { type: "set_output_mute"; muted: boolean }
@@ -166,6 +186,7 @@ export type IpcCommand =
   | { type: "set_default_output"; id: number }
   | { type: "set_default_input"; id: number }
   | { type: "update_notification_settings"; settings: NotificationSettings }
+  | { type: "update_auto_profile_settings"; settings: AutoProfileSettings }
   | { type: "export_config" }
   | { type: "import_config"; toml_data: string }
   | { type: "reset_defaults" };
@@ -295,7 +316,12 @@ export const DEFAULT_DEVICE_STATUS: DeviceStatus = {
     notify_full: true,
     notify_power_events: true,
   },
+  auto_profile: {
+    enabled: false,
+    rules: [],
+  },
   devices: [],
   active_auto_app: null,
+  sync_lightsync_devices: false,
   active_profile: "default",
 };

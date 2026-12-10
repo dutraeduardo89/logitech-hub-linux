@@ -1,10 +1,14 @@
 import { useEffect, useRef, useState } from "react";
-import { Link2, Unlink2 } from "lucide-react";
+import { Layers, Link2, Unlink2 } from "lucide-react";
 import type { RgbConfig, RgbEffect } from "../types";
 
+/** Props for the per-device and cross-device LIGHTSYNC lighting panel. */
 interface LightsyncPanelProps {
   deviceId: "g733" | "g403";
   config: RgbConfig;
+  syncDevices: boolean;
+  bothRgbConnected: boolean;
+  onToggleSyncDevices: (enabled: boolean, sourceDevice: "g733" | "g403") => void;
   onApply: (next: RgbConfig) => void;
 }
 
@@ -78,9 +82,16 @@ function hsvToHex(h: number, s: number, v: number): string {
   return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
 }
 
+/**
+ * LIGHTSYNC RGB control panel supporting per-zone lighting, animation speed (`1..=10`),
+ * brightness (`0..=100`), and cross-device `SYNC ALL DEVICES` synchronization.
+ */
 export function LightsyncPanel({
   deviceId,
   config,
+  syncDevices,
+  bothRgbConnected,
+  onToggleSyncDevices,
   onApply,
 }: LightsyncPanelProps) {
   const [draft, setDraft] = useState<RgbConfig>(() => normalizeDraft(config));
@@ -177,9 +188,67 @@ export function LightsyncPanel({
         </h2>
         <p className="text-xs text-[#9A9AA6] mt-0.5">
           {deviceId === "g403"
-            ? "Primary wheel & logo lighting via ratbagd"
+            ? "Primary wheel & logo lighting via HID++ 2.0 / ratbagd"
             : "Dual-zone front & upper light bars via HID++ 2.0"}
         </p>
+      </div>
+
+      {/* Cross-Device LIGHTSYNC Sync Toggle */}
+      <div className="p-3 rounded-lg bg-[#17171E] border border-[#24242E] space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <div className="space-y-0.5">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-white flex items-center gap-1.5">
+              <Layers
+                className={`w-3.5 h-3.5 ${
+                  syncDevices ? "text-[#00B8FC]" : "text-[#9A9AA6]"
+                }`}
+              />
+              <span>SYNC ALL DEVICES</span>
+            </span>
+            <p className="text-[11px] text-[#8A8A96] leading-snug">
+              Mirror effect, color, brightness &amp; speed across mouse and headset
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={syncDevices}
+            aria-label="Sync All Devices"
+            onClick={() => onToggleSyncDevices(!syncDevices, deviceId)}
+            style={
+              syncDevices ? { backgroundColor: "var(--ghub-accent)" } : undefined
+            }
+            className={`w-10 h-5 shrink-0 rounded-full transition-colors p-0.5 cursor-pointer ${
+              syncDevices ? "" : "bg-[#2A2A34]"
+            }`}
+          >
+            <span
+              className={`block w-4 h-4 rounded-full bg-white transition-transform ${
+                syncDevices ? "translate-x-5" : "translate-x-0"
+              }`}
+            />
+          </button>
+        </div>
+        {syncDevices && (
+          <div className="pt-0.5">
+            <span
+              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider border ${
+                bothRgbConnected
+                  ? "bg-[#00B8FC]/15 border-[#00B8FC]/35 text-[#00B8FC]"
+                  : "bg-[#22222C] border-[#32323F] text-[#B0B0BC]"
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  bothRgbConnected ? "bg-[#00B8FC]" : "bg-[#8A8A96]"
+                }`}
+              />
+              {bothRgbConnected
+                ? "MOUSE + HEADSET SYNCED"
+                : "CROSS-DEVICE SYNC ON"}
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Zone Controls + Sync Lighting Zones Toggle */}
@@ -266,11 +335,21 @@ export function LightsyncPanel({
           }}
           className="w-full h-9 px-3 rounded-md bg-[#1A1A21] border border-[#2C2C36] text-xs font-medium text-white outline-none focus:border-[#00B8FC] cursor-pointer"
         >
-          {EFFECTS.map((ef) => (
-            <option key={ef.value} value={ef.value} className="bg-[#141418]">
-              {ef.label}
-            </option>
-          ))}
+          {EFFECTS.map((ef) => {
+            const disabled = syncDevices && ef.value === "battery_reactive";
+            return (
+              <option
+                key={ef.value}
+                value={ef.value}
+                disabled={disabled}
+                className="bg-[#141418]"
+              >
+                {disabled
+                  ? `${ef.label} (disable Sync All first)`
+                  : ef.label}
+              </option>
+            );
+          })}
         </select>
       </div>
 
@@ -411,36 +490,38 @@ export function LightsyncPanel({
         </div>
       )}
 
-      {/* Rate Slider (ms period readout matching official G HUB) */}
+      {/* Speed Slider (1-10 + ms period readout matching hardware cadence) */}
       {showRate && (
         <div className="space-y-2 pt-1">
           <div className="flex items-center justify-between text-xs">
             <label
-              htmlFor="lightsync-rate"
+              htmlFor="lightsync-speed"
               className="text-[11px] font-semibold uppercase tracking-wider text-[#9A9AA6]"
             >
-              Rate
+              Speed
             </label>
             <span className="font-mono text-[#00B8FC] font-semibold tabular-nums">
-              {speedToRateMs(draft.speed)} ms
+              {draft.speed}/10 · {speedToRateMs(draft.speed)} ms
             </span>
           </div>
           <input
-            id="lightsync-rate"
+            id="lightsync-speed"
             type="range"
             min={1}
             max={10}
+            step={1}
             value={draft.speed}
             onChange={(e) =>
               setDraft((prev) => ({ ...prev, speed: Number(e.target.value) }))
             }
             onMouseUp={() => emit(draft)}
             onTouchEnd={() => emit(draft)}
+            onKeyUp={() => emit(draft)}
             className="w-full ghub-range"
           />
           <div className="flex justify-between text-[10px] text-[#6E6E7A] font-mono">
-            <span>Slow (10000 ms)</span>
-            <span>Fast (1000 ms)</span>
+            <span>1 · Slow (10000 ms)</span>
+            <span>10 · Fast (1000 ms)</span>
           </div>
         </div>
       )}
@@ -484,7 +565,7 @@ export function LightsyncPanel({
         style={{ backgroundColor: "var(--ghub-accent)" }}
         className="w-full h-9 rounded-md text-[#08080A] text-xs font-bold tracking-wide uppercase transition-opacity hover:opacity-90 cursor-pointer"
       >
-        Apply Lighting
+        {syncDevices ? "Apply Synced Lighting" : "Apply Lighting"}
       </button>
     </div>
   );
