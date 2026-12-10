@@ -28,11 +28,16 @@ pub struct DaemonState {
 impl DaemonState {
     /// Creates initial daemon state from loaded `config` and its `config_path`.
     pub fn new(config: AppConfig, config_path: PathBuf) -> Self {
-        let status = DeviceStatus {
+        let active_eq_preset = config
+            .profiles
+            .get(&config.active_profile)
+            .and_then(|p| p.easyeffects_preset.clone());
+        let mut status = DeviceStatus {
             active_profile: config.active_profile.clone(),
             notifications: config.notifications.clone(),
             ..DeviceStatus::default()
         };
+        status.audio.active_eq_preset = active_eq_preset;
         let (events_tx, _) = broadcast::channel(32);
         Self {
             config,

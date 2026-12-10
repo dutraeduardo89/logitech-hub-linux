@@ -10,7 +10,7 @@ use std::time::Duration;
 use logihub_core::config::AppConfig;
 use logihub_core::error::LogiHubError;
 use logihub_core::ipc::{IPC_PROTOCOL_VERSION, IpcCommand, IpcPayload, IpcRequest, IpcResponse};
-use logihub_core::models::{ButtonMapping, RgbConfig};
+use logihub_core::models::{ButtonMapping, RgbConfig, validate_eq_preset_name};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{RwLock, watch};
@@ -336,6 +336,32 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
             guard.publish_status();
             IpcResponse::ok(IpcPayload::Ack)
         }
+        IpcCommand::ExportConfig => {
+            let guard = state.read().await;
+            match guard.config.to_pretty_toml() {
+                Ok(text) => IpcResponse::ok(IpcPayload::ConfigToml(text)),
+                Err(err) => IpcResponse::err("serialization_error", err.to_string()),
+            }
+        }
+        IpcCommand::ImportConfig { toml_data } => {
+            let imported = match AppConfig::from_validated_toml(&toml_data) {
+                Ok(cfg) => cfg,
+                Err(err) => return IpcResponse::err("invalid_config", err.to_string()),
+            };
+            let active_prof = {
+                let mut guard = state.write().await;
+                match apply_imported_config_in_state(&mut guard, imported) {
+                    Ok(prof) => prof,
+                    Err(err) => return error_to_ipc(err),
+                }
+            };
+            let warnings = apply_profile(&active_prof, state).await;
+            for w in warnings {
+                warn!(warning = %w, "non-fatal backend warning while applying imported config");
+            }
+            state.read().await.publish_status();
+            IpcResponse::ok(IpcPayload::Ack)
+        }
         IpcCommand::ResetDefaults => {
             let default_profile = {
                 let mut guard = state.write().await;
@@ -407,39 +433,82 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
             .await
         }
         IpcCommand::SetOutputVolume { volume } => {
-            handle_audio_op(state, move || {
-                WpctlAudioBackend::new().set_output_volume(volume)
-            })
+            let clamped = volume.min(100);
+            handle_audio_op(
+                state,
+                move || WpctlAudioBackend::new().set_output_volume(clamped),
+                move |profile, _audio| {
+                    profile.headset.output_volume = Some(clamped);
+                },
+            )
             .await
         }
         IpcCommand::SetOutputMute { muted } => {
-            handle_audio_op(state, move || {
-                WpctlAudioBackend::new().set_output_mute(muted)
-            })
+            handle_audio_op(
+                state,
+                move || WpctlAudioBackend::new().set_output_mute(muted),
+                move |profile, _audio| {
+                    profile.headset.output_muted = Some(muted);
+                },
+            )
+            .await
+        }
+        IpcCommand::ToggleOutputMute => {
+            handle_audio_op(
+                state,
+                || WpctlAudioBackend::new().toggle_output_mute(),
+                |profile, audio| {
+                    profile.headset.output_muted = Some(audio.output_muted);
+                },
+            )
             .await
         }
         IpcCommand::SetInputVolume { volume } => {
-            handle_audio_op(state, move || {
-                WpctlAudioBackend::new().set_input_volume(volume)
-            })
+            let clamped = volume.min(100);
+            handle_audio_op(
+                state,
+                move || WpctlAudioBackend::new().set_input_volume(clamped),
+                move |profile, _audio| {
+                    profile.headset.mic_volume = Some(clamped);
+                },
+            )
             .await
         }
         IpcCommand::SetInputMute { muted } => {
-            handle_audio_op(state, move || {
-                WpctlAudioBackend::new().set_input_mute(muted)
-            })
+            handle_audio_op(
+                state,
+                move || WpctlAudioBackend::new().set_input_mute(muted),
+                move |profile, _audio| {
+                    profile.headset.mic_muted = Some(muted);
+                },
+            )
             .await
         }
+        IpcCommand::ToggleInputMute => {
+            handle_audio_op(
+                state,
+                || WpctlAudioBackend::new().toggle_input_mute(),
+                |profile, audio| {
+                    profile.headset.mic_muted = Some(audio.input_muted);
+                },
+            )
+            .await
+        }
+        IpcCommand::SetEqPreset { preset } => handle_set_eq_preset(state, preset).await,
         IpcCommand::SetDefaultOutput { id } => {
-            handle_audio_op(state, move || {
-                WpctlAudioBackend::new().set_default_output(id)
-            })
+            handle_audio_op(
+                state,
+                move || WpctlAudioBackend::new().set_default_output(id),
+                |_, _| {},
+            )
             .await
         }
         IpcCommand::SetDefaultInput { id } => {
-            handle_audio_op(state, move || {
-                WpctlAudioBackend::new().set_default_input(id)
-            })
+            handle_audio_op(
+                state,
+                move || WpctlAudioBackend::new().set_default_input(id),
+                |_, _| {},
+            )
             .await
         }
         IpcCommand::UpdateNotificationSettings { settings } => {
@@ -492,6 +561,41 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
     }
 }
 
+pub(crate) fn apply_imported_config_in_state(
+    guard: &mut DaemonState,
+    imported: AppConfig,
+) -> Result<logihub_core::models::Profile, LogiHubError> {
+    imported.save_to_path(&guard.config_path)?;
+    let active_prof = imported
+        .profiles
+        .get(&imported.active_profile)
+        .cloned()
+        .ok_or_else(|| {
+            LogiHubError::Config(format!(
+                "active_profile '{}' missing after validation",
+                imported.active_profile
+            ))
+        })?;
+
+    guard.config = imported;
+    guard.status.active_profile = active_prof.name.clone();
+    guard.status.active_auto_app = None;
+    guard.status.notifications = guard.config.notifications.clone();
+    guard.status.g733.sidetone = Some(active_prof.headset.sidetone.min(100));
+    guard.status.g733.inactive_timeout_min = Some(active_prof.headset.inactive_timeout_min);
+    guard.status.g733.rgb = active_prof.headset.rgb.clone();
+    guard.status.audio.active_eq_preset = active_prof.easyeffects_preset.clone();
+    guard.status.g403.rgb = active_prof.mouse.rgb.clone();
+    guard.status.g403.dpi_stages = active_prof.mouse.dpi_stages.clone();
+    guard.status.g403.active_dpi = Some(active_prof.mouse.active_dpi);
+    guard.status.g403.polling_rate_hz = Some(active_prof.mouse.polling_rate_hz);
+    if !active_prof.mouse.buttons.is_empty() {
+        guard.status.g403.buttons = active_prof.mouse.buttons.clone();
+    }
+    guard.publish_status();
+    Ok(active_prof)
+}
+
 pub(crate) fn reset_state_to_defaults(guard: &mut DaemonState) -> logihub_core::models::Profile {
     let mut cfg = AppConfig::default();
     if let Some(default_prof) = cfg.profiles.get_mut("default") {
@@ -531,7 +635,10 @@ pub(crate) fn reset_state_to_defaults(guard: &mut DaemonState) -> logihub_core::
     guard.status.active_profile = "default".to_string();
     guard.status.active_auto_app = None;
     guard.status.notifications = guard.config.notifications.clone();
+    guard.status.g733.sidetone = Some(active_prof.headset.sidetone.min(100));
+    guard.status.g733.inactive_timeout_min = Some(active_prof.headset.inactive_timeout_min);
     guard.status.g733.rgb = active_prof.headset.rgb.clone();
+    guard.status.audio.active_eq_preset = active_prof.easyeffects_preset.clone();
     guard.status.g403.rgb = active_prof.mouse.rgb.clone();
     guard.status.g403.dpi_stages = active_prof.mouse.dpi_stages.clone();
     guard.status.g403.active_dpi = Some(active_prof.mouse.active_dpi);
@@ -638,9 +745,10 @@ pub(crate) fn persist_rgb_in_state(guard: &mut DaemonState, device: &str, config
     persist_rgb_devices(guard, &[device], &config);
 }
 
-async fn handle_audio_op<F>(state: &Arc<RwLock<DaemonState>>, op: F) -> IpcResponse
+async fn handle_audio_op<F, P>(state: &Arc<RwLock<DaemonState>>, op: F, persist: P) -> IpcResponse
 where
     F: FnOnce() -> Result<(), LogiHubError> + Send + 'static,
+    P: FnOnce(&mut logihub_core::models::Profile, &logihub_core::models::AudioState),
 {
     let res = tokio::task::spawn_blocking(move || {
         op()?;
@@ -648,13 +756,96 @@ where
     })
     .await;
     match res {
-        Ok(Ok(audio)) => {
+        Ok(Ok(mut audio)) => {
             let mut guard = state.write().await;
+            let active = guard.config.active_profile.clone();
+            if let Some(profile) = guard.config.profiles.get_mut(&active) {
+                persist(profile, &audio);
+                audio.active_eq_preset = profile.easyeffects_preset.clone();
+            } else {
+                audio.active_eq_preset = guard.status.audio.active_eq_preset.clone();
+            }
             guard.status.audio = audio;
+            if let Err(err) = guard.config.save_to_path(&guard.config_path) {
+                warn!(error = %err, "failed to persist audio setting");
+            }
             guard.publish_status();
             IpcResponse::ok(IpcPayload::Ack)
         }
-        Ok(Err(err)) => error_to_ipc(err),
+        Ok(Err(err)) => {
+            if matches!(err, LogiHubError::Unsupported(_)) {
+                let mut guard = state.write().await;
+                guard.status.audio.pipewire_available = false;
+                guard.status.audio.warning = Some(err.to_string());
+                guard.publish_status();
+            }
+            error_to_ipc(err)
+        }
+        Err(err) => IpcResponse::err("hardware_error", err.to_string()),
+    }
+}
+
+async fn handle_set_eq_preset(
+    state: &Arc<RwLock<DaemonState>>,
+    preset: Option<String>,
+) -> IpcResponse {
+    let validated = match preset.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match validate_eq_preset_name(raw) {
+            Ok(valid) => Some(valid),
+            Err(err) => return IpcResponse::err("invalid_preset", err.to_string()),
+        },
+        None => None,
+    };
+
+    let for_task = validated.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let backend = WpctlAudioBackend::new();
+        let apply_res = backend.apply_eq_preset(for_task.as_deref());
+        (apply_res, backend.read_state().ok())
+    })
+    .await;
+
+    match res {
+        Ok((Ok(applied), refreshed)) => {
+            let mut guard = state.write().await;
+            if let Some(mut audio) = refreshed {
+                audio.active_eq_preset = applied.clone();
+                guard.status.audio = audio;
+            } else {
+                guard.status.audio.active_eq_preset = applied.clone();
+                guard.status.audio.warning = None;
+            }
+            let active = guard.config.active_profile.clone();
+            if let Some(profile) = guard.config.profiles.get_mut(&active) {
+                profile.easyeffects_preset = applied;
+            }
+            if let Err(err) = guard.config.save_to_path(&guard.config_path) {
+                warn!(error = %err, "failed to persist EQ preset");
+            }
+            guard.publish_status();
+            IpcResponse::ok(IpcPayload::Ack)
+        }
+        Ok((Err(LogiHubError::Unsupported(_)), refreshed)) => {
+            let mut guard = state.write().await;
+            if let Some(audio) = refreshed {
+                guard.status.audio = audio;
+            }
+            guard.status.audio.easyeffects_available = false;
+            guard.status.audio.active_eq_preset = validated.clone();
+            guard.status.audio.warning = validated.as_ref().map(|p| {
+                format!("EasyEffects is not installed; EQ preset '{p}' saved to profile only")
+            });
+            let active = guard.config.active_profile.clone();
+            if let Some(profile) = guard.config.profiles.get_mut(&active) {
+                profile.easyeffects_preset = validated;
+            }
+            if let Err(err) = guard.config.save_to_path(&guard.config_path) {
+                warn!(error = %err, "failed to persist EQ preset");
+            }
+            guard.publish_status();
+            IpcResponse::ok(IpcPayload::Ack)
+        }
+        Ok((Err(err), _)) => error_to_ipc(err),
         Err(err) => IpcResponse::err("hardware_error", err.to_string()),
     }
 }
@@ -1291,5 +1482,195 @@ mod tests {
             .expect("join server")
             .expect("server clean exit");
         let _ = fs::remove_file(&config_path);
+    }
+
+    #[tokio::test]
+    async fn export_config_and_invalid_import_preserve_existing_config() {
+        let socket_path = temp_path("cfg_export_invalid", "sock");
+        let config_path = temp_path("cfg_export_invalid", "toml");
+        let initial = AppConfig {
+            active_profile: "work".to_string(),
+            ..Default::default()
+        };
+        initial.save_to_path(&config_path).expect("save initial");
+
+        let state = Arc::new(RwLock::new(DaemonState::new(
+            initial.clone(),
+            config_path.clone(),
+        )));
+        let (tx, rx) = watch::channel(false);
+        let srv_socket = socket_path.clone();
+        let srv_state = Arc::clone(&state);
+        let handle = tokio::spawn(async move { run_ipc_server(srv_socket, srv_state, rx).await });
+
+        for _ in 0..50 {
+            if socket_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let export_resp = send_line(
+            &socket_path,
+            &serde_json::to_string(&IpcRequest::new(IpcCommand::ExportConfig)).unwrap(),
+        )
+        .await;
+        let exported_toml = match export_resp.result {
+            Ok(IpcPayload::ConfigToml(t)) => t,
+            other => panic!("expected ConfigToml, got {other:?}"),
+        };
+        assert_eq!(
+            AppConfig::from_validated_toml(&exported_toml).unwrap(),
+            initial
+        );
+
+        // Malformed TOML must fail cleanly without altering disk or memory.
+        let bad_resp = send_line(
+            &socket_path,
+            &serde_json::to_string(&IpcRequest::new(IpcCommand::ImportConfig {
+                toml_data: "active_profile = [broken".to_string(),
+            }))
+            .unwrap(),
+        )
+        .await;
+        match bad_resp.result {
+            Err(err) => assert_eq!(err.code, "invalid_config"),
+            other => panic!("expected invalid_config error, got {other:?}"),
+        }
+
+        // Semantically invalid config (unknown active_profile) must also fail cleanly.
+        let bad_semantic = send_line(
+            &socket_path,
+            &serde_json::to_string(&IpcRequest::new(IpcCommand::ImportConfig {
+                toml_data: exported_toml.replace(
+                    "active_profile = \"work\"",
+                    "active_profile = \"nonexistent\"",
+                ),
+            }))
+            .unwrap(),
+        )
+        .await;
+        match bad_semantic.result {
+            Err(err) => assert_eq!(err.code, "invalid_config"),
+            other => panic!("expected invalid_config error, got {other:?}"),
+        }
+
+        assert_eq!(state.read().await.config, initial);
+        let (on_disk, warn) = AppConfig::load_from_path(&config_path);
+        assert!(warn.is_none());
+        assert_eq!(on_disk, initial);
+
+        let _ = tx.send(true);
+        handle
+            .await
+            .expect("join server")
+            .expect("server clean exit");
+        let _ = fs::remove_file(&config_path);
+    }
+
+    #[tokio::test]
+    async fn apply_imported_config_persists_and_pushes_gui_status() {
+        let socket_path = temp_path("cfg_import_push", "sock");
+        let config_path = temp_path("cfg_import_push", "toml");
+        let initial = AppConfig::default();
+        initial.save_to_path(&config_path).expect("save initial");
+
+        let state = Arc::new(RwLock::new(DaemonState::new(initial, config_path.clone())));
+        let (tx, rx) = watch::channel(false);
+        let srv_socket = socket_path.clone();
+        let srv_state = Arc::clone(&state);
+        let handle = tokio::spawn(async move { run_ipc_server(srv_socket, srv_state, rx).await });
+
+        for _ in 0..50 {
+            if socket_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let stream = UnixStream::connect(&socket_path)
+            .await
+            .expect("connect gui subscriber");
+        let (reader, mut writer) = stream.into_split();
+        writer
+            .write_all(
+                format!(
+                    "{}\n",
+                    serde_json::to_string(&IpcRequest::new(IpcCommand::SubscribeGui)).unwrap()
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write SubscribeGui");
+
+        let mut buf_reader = BufReader::new(reader);
+        let mut line = String::new();
+        buf_reader.read_line(&mut line).await.expect("initial push");
+
+        let mut next_cfg = AppConfig {
+            active_profile: "gaming".to_string(),
+            ..Default::default()
+        };
+        next_cfg.notifications.enabled = false;
+        next_cfg.notifications.thresholds = vec![15, 5];
+        let toml_text = next_cfg.to_pretty_toml().unwrap();
+        let validated = AppConfig::from_validated_toml(&toml_text).unwrap();
+
+        {
+            let mut guard = state.write().await;
+            let active_prof =
+                apply_imported_config_in_state(&mut guard, validated).expect("apply imported");
+            assert_eq!(active_prof.name, "gaming");
+        }
+
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(2), buf_reader.read_line(&mut line))
+            .await
+            .expect("push timeout")
+            .expect("read push");
+        let push_resp: IpcResponse = serde_json::from_str(&line).expect("decode push");
+        match push_resp.result {
+            Ok(IpcPayload::Status(status)) => {
+                assert_eq!(status.active_profile, "gaming");
+                assert!(!status.notifications.enabled);
+                assert_eq!(status.notifications.thresholds, vec![15, 5]);
+            }
+            other => panic!("unexpected push payload: {other:?}"),
+        }
+
+        let (reloaded, warn) = AppConfig::load_from_path(&config_path);
+        assert!(warn.is_none());
+        assert_eq!(reloaded, next_cfg);
+
+        drop(writer);
+        drop(buf_reader);
+        let _ = tx.send(true);
+        handle
+            .await
+            .expect("join server")
+            .expect("server clean exit");
+        let _ = fs::remove_file(&config_path);
+    }
+
+    #[tokio::test]
+    async fn dispatch_set_eq_preset_rejects_invalid_names() {
+        let cfg_path = temp_path("eq_reject", "toml");
+        let state = Arc::new(RwLock::new(DaemonState::new(
+            AppConfig::default(),
+            cfg_path.clone(),
+        )));
+
+        for bad in ["--version", "../etc/passwd", "foo/bar", "bad;cmd"] {
+            let resp = dispatch_command(
+                IpcCommand::SetEqPreset {
+                    preset: Some(bad.to_string()),
+                },
+                &state,
+            )
+            .await;
+            let err = resp.result.expect_err("invalid EQ preset must error");
+            assert_eq!(err.code, "invalid_preset");
+        }
+        let _ = fs::remove_file(&cfg_path);
     }
 }

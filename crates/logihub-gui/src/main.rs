@@ -9,6 +9,7 @@ mod single_instance;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use logihub_core::config::{default_config_path, write_atomic_secure};
 use logihub_core::ipc::{
     IpcCommand, IpcPayload, IpcRequest, default_socket_path, send_ipc_request,
     subscribe_ipc_gui_events,
@@ -23,6 +24,19 @@ struct SnapshotDto {
     status: DeviceStatus,
     profiles: Vec<String>,
     error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AppInfoDto {
+    version: String,
+    socket_path: String,
+    config_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ExportConfigResult {
+    path: String,
+    toml: String,
 }
 
 fn fetch_snapshot_blocking(socket_path: &Path) -> SnapshotDto {
@@ -95,7 +109,7 @@ async fn dispatch_ipc(command: IpcCommand) -> Result<String, String> {
         match resp.result {
             Ok(IpcPayload::Ack) => Ok("Applied".to_string()),
             Ok(IpcPayload::Pong) => Ok("Pong".to_string()),
-            Ok(IpcPayload::ProfileToml(toml)) => Ok(toml),
+            Ok(IpcPayload::ProfileToml(toml)) | Ok(IpcPayload::ConfigToml(toml)) => Ok(toml),
             Ok(_) => Ok("Updated".to_string()),
             Err(err) => Err(format!("[{}] {}", err.code, err.message)),
         }
@@ -150,6 +164,85 @@ async fn import_profile_from_file(path: String) -> Result<String, String> {
     })
     .await
     .map_err(|e| format!("import task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn get_app_info() -> AppInfoDto {
+    AppInfoDto {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        socket_path: default_socket_path().display().to_string(),
+        config_path: default_config_path().display().to_string(),
+    }
+}
+
+#[tauri::command]
+async fn export_config_toml() -> Result<ExportConfigResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let socket = default_socket_path();
+        let resp = send_ipc_request(&socket, &IpcRequest::new(IpcCommand::ExportConfig))
+            .map_err(|e| e.to_string())?;
+        let toml_data = match resp.result {
+            Ok(IpcPayload::ConfigToml(t)) => t,
+            Ok(_) => return Err("unexpected IPC payload for config export".to_string()),
+            Err(err) => return Err(format!("[{}] {}", err.code, err.message)),
+        };
+        let dir = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".local/share/logitech-hub-linux/exports");
+        let out_path = dir.join("config.toml");
+        write_atomic_secure(&out_path, &toml_data).map_err(|e| e.to_string())?;
+        Ok(ExportConfigResult {
+            path: out_path.display().to_string(),
+            toml: toml_data,
+        })
+    })
+    .await
+    .map_err(|e| format!("config export task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn import_config_toml(toml_data: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let socket = default_socket_path();
+        let resp = send_ipc_request(
+            &socket,
+            &IpcRequest::new(IpcCommand::ImportConfig { toml_data }),
+        )
+        .map_err(|e| e.to_string())?;
+        match resp.result {
+            Ok(IpcPayload::Ack) => Ok("Configuration validated, saved, and applied".to_string()),
+            Ok(_) => Ok("Configuration imported".to_string()),
+            Err(err) => Err(format!("[{}] {}", err.code, err.message)),
+        }
+    })
+    .await
+    .map_err(|e| format!("config import task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn import_config_from_file(path: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let meta = std::fs::metadata(&path).map_err(|e| format!("failed to stat {path}: {e}"))?;
+        if meta.len() > 1_048_576 {
+            return Err("config.toml exceeds 1 MiB size limit".to_string());
+        }
+        let toml_data =
+            std::fs::read_to_string(&path).map_err(|e| format!("failed to read {path}: {e}"))?;
+        let socket = default_socket_path();
+        let resp = send_ipc_request(
+            &socket,
+            &IpcRequest::new(IpcCommand::ImportConfig { toml_data }),
+        )
+        .map_err(|e| e.to_string())?;
+        match resp.result {
+            Ok(IpcPayload::Ack) => Ok(format!("Imported config.toml from {path}")),
+            Ok(_) => Ok("Configuration imported".to_string()),
+            Err(err) => Err(format!("[{}] {}", err.code, err.message)),
+        }
+    })
+    .await
+    .map_err(|e| format!("config import task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -215,12 +308,9 @@ fn main() {
     };
 
     // SAFETY: Called at process start on the single main thread before spawning threads or initializing GTK/WebKit.
-    unsafe {
-        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
-            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
-        }
-        if std::env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE").is_none() {
-            std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
+    for (key, value) in helpers::missing_webkit_env_defaults(|k| std::env::var_os(k).is_some()) {
+        unsafe {
+            std::env::set_var(key, value);
         }
     }
 
@@ -279,6 +369,10 @@ fn main() {
             dispatch_ipc,
             export_profile_to_file,
             import_profile_from_file,
+            get_app_info,
+            export_config_toml,
+            import_config_toml,
+            import_config_from_file,
             get_startup_status,
             set_startup_enabled
         ])

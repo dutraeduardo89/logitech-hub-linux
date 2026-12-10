@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   ChevronDown,
@@ -10,22 +10,24 @@ import logoHeaderUrl from "../assets/logo-header.webp";
 
 interface TopBarProps {
   selectedDeviceName: string | null;
+  settingsOpen: boolean;
   activeProfile: string;
   activeAutoApp: string | null;
   profiles: string[];
   onBack: () => void;
   onLoadProfile: (name: string) => void;
-  onOpenSettings: () => void;
+  onToggleSettings: () => void;
 }
 
-export function TopBar({
+export const TopBar = memo(function TopBar({
   selectedDeviceName,
+  settingsOpen,
   activeProfile,
   activeAutoApp,
   profiles,
   onBack,
   onLoadProfile,
-  onOpenSettings,
+  onToggleSettings,
 }: TopBarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -43,22 +45,24 @@ export function TopBar({
   const displayProfile =
     activeProfile.charAt(0).toUpperCase() + activeProfile.slice(1);
 
+  const headerTitle = settingsOpen ? "App Settings" : selectedDeviceName;
+
   return (
     <header className="h-14 shrink-0 px-5 flex items-center justify-between bg-[#08080A] border-b border-[#1C1C22]">
       {/* Left: Brand or Back */}
       <div className="flex items-center gap-3 min-w-0">
-        {selectedDeviceName ? (
+        {headerTitle ? (
           <button
             type="button"
             onClick={onBack}
             className="flex items-center gap-2.5 text-[#D1D1DA] hover:text-white transition-colors cursor-pointer group"
-            title="Back to Devices"
+            title={settingsOpen ? "Back" : "Back to Devices"}
           >
             <span className="w-8 h-8 rounded-lg bg-[#141418] border border-[#26262E] group-hover:border-[#00B8FC]/60 flex items-center justify-center transition-colors">
               <ArrowLeft className="w-4 h-4" />
             </span>
             <span className="text-sm font-semibold tracking-wide uppercase truncate">
-              {selectedDeviceName}
+              {headerTitle}
             </span>
           </button>
         ) : (
@@ -66,6 +70,7 @@ export function TopBar({
             <img
               src={logoHeaderUrl}
               alt="Logitech Hub Linux"
+              decoding="async"
               draggable={false}
               className="h-8 w-auto object-contain select-none"
             />
@@ -137,14 +142,27 @@ export function TopBar({
         {/* Settings gear */}
         <button
           type="button"
-          onClick={onOpenSettings}
-          title="App Settings & Profiles"
-          aria-label="App Settings & Profiles"
-          className="w-9 h-9 rounded-md bg-[#141418] hover:bg-[#1C1C22] border border-[#26262E] flex items-center justify-center text-[#9A9AA6] hover:text-white transition-colors cursor-pointer"
+          onClick={onToggleSettings}
+          title="App Settings & Backup"
+          aria-label="App Settings & Backup"
+          aria-pressed={settingsOpen}
+          style={
+            settingsOpen
+              ? {
+                  borderColor: "var(--ghub-accent)",
+                  color: "var(--ghub-accent)",
+                }
+              : undefined
+          }
+          className={`w-9 h-9 rounded-md border flex items-center justify-center transition-colors cursor-pointer ${
+            settingsOpen
+              ? "bg-[#1A1A22]"
+              : "bg-[#141418] hover:bg-[#1C1C22] border-[#26262E] text-[#9A9AA6] hover:text-white"
+          }`}
         >
           <Settings className="w-4 h-4" />
         </button>
       </div>
     </header>
   );
-}
+});

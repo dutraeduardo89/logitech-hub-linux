@@ -1,12 +1,13 @@
 //! StatusNotifierItem (`ksni`) tray implementation and status formatting helpers.
 
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{self, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 
 use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
-use ksni::{MenuItem, Tray};
+use ksni::{MenuItem, ToolTip, Tray};
 use logihub_core::ipc::{IpcCommand, IpcRequest, send_ipc_request};
 use logihub_core::models::{ChargingState, DeviceStatus, RgbConfig, RgbEffect};
 
@@ -21,21 +22,29 @@ pub struct TrayState {
     pub profiles: Vec<String>,
 }
 
-/// Formats the compact tray label (e.g. `82%`, `82%+`, `100%`, `--`).
+/// Formats the compact tray label (e.g. `82%`, `82%+`, `100%`, `CHG`, `FULL`, `--`).
 pub fn format_tray_label(state: &TrayState) -> String {
     if !state.daemon_online || !state.status.g733.connected {
         return "--".to_string();
     }
-    let Some(pct) = state.status.g733.battery.percentage else {
-        return "--".to_string();
-    };
-    match state.status.g733.battery.charging {
-        ChargingState::Charging => format!("{pct}%+"),
-        _ => format!("{pct}%"),
+    let battery = &state.status.g733.battery;
+    match battery.percentage {
+        Some(pct) => {
+            if battery.charging == ChargingState::Charging {
+                format!("{pct}%+")
+            } else {
+                format!("{pct}%")
+            }
+        }
+        None => match battery.charging {
+            ChargingState::Charging => "CHG".to_string(),
+            ChargingState::Full => "FULL".to_string(),
+            _ => "--".to_string(),
+        },
     }
 }
 
-/// Formats the G733 status line for the tray menu.
+/// Formats the G733 status line for the tray menu and tooltip.
 pub fn format_g733_line(state: &TrayState) -> String {
     if !state.daemon_online {
         return "Daemon: Offline (reconnecting...)".to_string();
@@ -44,15 +53,15 @@ pub fn format_g733_line(state: &TrayState) -> String {
     if !g733.connected {
         return "G733: Offline".to_string();
     }
-    let pct = g733
-        .battery
-        .percentage
-        .map_or_else(|| "n/a".to_string(), |p| format!("{p}%"));
     let charging = match g733.battery.charging {
         ChargingState::Discharging => "Discharging",
         ChargingState::Charging => "Charging",
-        ChargingState::Full => "Full",
+        ChargingState::Full => "Fully Charged",
         ChargingState::Unknown => "Unknown",
+    };
+    let base = match g733.battery.percentage {
+        Some(pct) => format!("G733: {pct}% ({charging})"),
+        None => format!("G733: {charging}"),
     };
     if let Some(mins) = g733.battery.estimated_minutes {
         let hours = mins / 60;
@@ -63,31 +72,73 @@ pub fn format_g733_line(state: &TrayState) -> String {
             "left"
         };
         if hours > 0 {
-            format!("G733: {pct} ({charging}) • ~{hours}h {rem_mins}m {suffix}")
+            format!("{base} • ~{hours}h {rem_mins}m {suffix}")
         } else {
-            format!("G733: {pct} ({charging}) • ~{rem_mins}m {suffix}")
+            format!("{base} • ~{rem_mins}m {suffix}")
         }
     } else {
-        format!("G733: {pct} ({charging})")
+        base
     }
 }
 
-/// Formats the G403 HERO status line for the tray menu.
+/// Formats the G403 HERO status line for the tray menu and tooltip.
 pub fn format_g403_line(state: &TrayState) -> String {
     if !state.daemon_online || !state.status.g403.connected {
         return "G403 HERO: Offline".to_string();
     }
-    let dpi = state
-        .status
-        .g403
-        .active_dpi
-        .map_or_else(|| "n/a".to_string(), |d| format!("{d} DPI"));
-    let rate = state
-        .status
-        .g403
-        .polling_rate_hz
-        .map_or_else(|| "n/a".to_string(), |r| format!("{r} Hz"));
-    format!("G403 HERO: {dpi} • {rate}")
+    let g403 = &state.status.g403;
+    let mut parts = Vec::new();
+    if let Some(dpi) = g403.active_dpi {
+        parts.push(format!("{dpi} DPI"));
+    }
+    if let Some(rate) = g403.polling_rate_hz {
+        parts.push(format!("{rate} Hz"));
+    }
+    if let Some(idx) = g403.active_profile {
+        parts.push(format!("Slot {}", idx + 1));
+    }
+    let summary = if parts.is_empty() {
+        "Connected".to_string()
+    } else {
+        parts.join(" • ")
+    };
+    format!("G403 HERO: {summary}")
+}
+
+/// Returns the active profile label, defaulting to `"default"` when empty.
+pub fn active_profile_label(state: &TrayState) -> &str {
+    if state.status.active_profile.is_empty() {
+        "default"
+    } else {
+        &state.status.active_profile
+    }
+}
+
+/// Formats the StatusNotifierItem tooltip title and multiline description.
+pub fn format_tooltip(state: &TrayState) -> (String, String) {
+    if !state.daemon_online {
+        return (
+            "Logitech Hub Linux".to_string(),
+            "Daemon: Offline (reconnecting...)".to_string(),
+        );
+    }
+    let title = format!("Logitech Hub Linux ({})", format_tray_label(state));
+    let description = format!(
+        "{}\n{}\nProfile: {}",
+        format_g733_line(state),
+        format_g403_line(state),
+        active_profile_label(state),
+    );
+    (title, description)
+}
+
+/// Builds `(profile_name, is_active)` pairs for the profile selector menu.
+pub fn build_profile_entries(state: &TrayState) -> Vec<(String, bool)> {
+    state
+        .profiles
+        .iter()
+        .map(|name| (name.clone(), name == &state.status.active_profile))
+        .collect()
 }
 
 /// Chooses an appropriate freedesktop icon name for the current G733 battery state.
@@ -132,16 +183,23 @@ impl Tray for LogiHubTray {
         tray_icon_name(&self.state).to_string()
     }
 
+    fn tool_tip(&self) -> ToolTip {
+        let (title, description) = format_tooltip(&self.state);
+        ToolTip {
+            icon_name: tray_icon_name(&self.state).to_string(),
+            title,
+            description,
+            ..Default::default()
+        }
+    }
+
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let profile_items: Vec<MenuItem<Self>> = self
-            .state
-            .profiles
-            .iter()
-            .map(|name| {
+        let profile_items: Vec<MenuItem<Self>> = build_profile_entries(&self.state)
+            .into_iter()
+            .map(|(name, checked)| {
                 let target = name.clone();
-                let checked = self.state.status.active_profile == *name;
                 CheckmarkItem {
-                    label: name.clone(),
+                    label: name,
                     checked,
                     activate: Box::new(move |this: &mut Self| {
                         let req = IpcRequest::new(IpcCommand::LoadProfile {
@@ -157,11 +215,14 @@ impl Tray for LogiHubTray {
             })
             .collect();
 
+        let active_profile = active_profile_label(&self.state).to_string();
         let led_submenu = SubMenu {
             label: "Lighting".to_string(),
+            enabled: self.state.daemon_online,
             submenu: vec![
                 StandardItem {
                     label: "LEDs Off".to_string(),
+                    enabled: self.state.daemon_online,
                     activate: Box::new(|this: &mut Self| {
                         let off = RgbConfig {
                             enabled: false,
@@ -178,7 +239,20 @@ impl Tray for LogiHubTray {
                 }
                 .into(),
                 StandardItem {
+                    label: "Restore Profile".to_string(),
+                    enabled: self.state.daemon_online,
+                    activate: Box::new(move |this: &mut Self| {
+                        let req = IpcRequest::new(IpcCommand::LoadProfile {
+                            name: active_profile.clone(),
+                        });
+                        let _ = send_ipc_request(&this.socket_path, &req);
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                StandardItem {
                     label: "Battery Reactive".to_string(),
+                    enabled: self.state.daemon_online,
                     activate: Box::new(|this: &mut Self| {
                         let reactive = RgbConfig {
                             enabled: true,
@@ -199,6 +273,12 @@ impl Tray for LogiHubTray {
             ..Default::default()
         };
 
+        let profile_menu_label = if self.state.daemon_online {
+            format!("Profile ({})", active_profile_label(&self.state))
+        } else {
+            "Profile (Offline)".to_string()
+        };
+
         vec![
             StandardItem {
                 label: format_g733_line(&self.state),
@@ -214,8 +294,8 @@ impl Tray for LogiHubTray {
             .into(),
             MenuItem::Separator,
             SubMenu {
-                label: format!("Profile ({})", self.state.status.active_profile),
-                enabled: !profile_items.is_empty(),
+                label: profile_menu_label,
+                enabled: self.state.daemon_online && !profile_items.is_empty(),
                 submenu: profile_items,
                 ..Default::default()
             }
@@ -234,6 +314,7 @@ impl Tray for LogiHubTray {
                 label: "Quit Tray".to_string(),
                 activate: Box::new(|this: &mut Self| {
                     this.running.store(false, Ordering::SeqCst);
+                    process::exit(0);
                 }),
                 ..Default::default()
             }
@@ -242,14 +323,21 @@ impl Tray for LogiHubTray {
     }
 }
 
+/// Spawns `logihub-gui` off the tray thread; `logihub-gui` handles single-instance focus via its `0600` socket.
 fn launch_gui() {
-    let sibling = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|dir| dir.join("logihub-gui")))
-        .filter(|p| p.exists());
+    thread::spawn(|| {
+        let sibling = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|dir| dir.join("logihub-gui")))
+            .filter(|p| p.exists());
 
-    let program = sibling.unwrap_or_else(|| PathBuf::from("logihub-gui"));
-    let _ = Command::new(program).spawn();
+        let program = sibling.unwrap_or_else(|| PathBuf::from("logihub-gui"));
+        let _ = Command::new(program)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    });
 }
 
 #[cfg(test)]
@@ -257,17 +345,8 @@ mod tests {
     use super::*;
     use logihub_core::models::{BatteryState, G403State, G733State};
 
-    #[test]
-    fn label_and_lines_handle_offline_and_online_states() {
-        let offline = TrayState::default();
-        assert_eq!(format_tray_label(&offline), "--");
-        assert_eq!(
-            format_g733_line(&offline),
-            "Daemon: Offline (reconnecting...)"
-        );
-        assert_eq!(format_g403_line(&offline), "G403 HERO: Offline");
-
-        let online = TrayState {
+    fn online_state() -> TrayState {
+        TrayState {
             daemon_online: true,
             status: DeviceStatus {
                 g733: G733State {
@@ -284,42 +363,133 @@ mod tests {
                     connected: true,
                     active_dpi: Some(800),
                     polling_rate_hz: Some(1000),
+                    active_profile: Some(1),
                     ..Default::default()
                 },
-                active_profile: "default".to_string(),
+                active_profile: "gaming".to_string(),
                 ..Default::default()
             },
             profiles: vec!["default".to_string(), "gaming".to_string()],
-        };
+        }
+    }
 
+    #[test]
+    fn offline_daemon_formats_label_lines_and_tooltip() {
+        let offline = TrayState::default();
+        assert_eq!(format_tray_label(&offline), "--");
+        assert_eq!(
+            format_g733_line(&offline),
+            "Daemon: Offline (reconnecting...)"
+        );
+        assert_eq!(format_g403_line(&offline), "G403 HERO: Offline");
+        assert_eq!(tray_icon_name(&offline), "audio-headset");
+        assert_eq!(
+            format_tooltip(&offline),
+            (
+                "Logitech Hub Linux".to_string(),
+                "Daemon: Offline (reconnecting...)".to_string(),
+            )
+        );
+    }
+
+    #[test]
+    fn online_discharging_formats_lines_and_tooltip() {
+        let online = online_state();
         assert_eq!(format_tray_label(&online), "82%");
         assert_eq!(
             format_g733_line(&online),
             "G733: 82% (Discharging) • ~14h 0m left"
         );
-        assert_eq!(format_g403_line(&online), "G403 HERO: 800 DPI • 1000 Hz");
+        assert_eq!(
+            format_g403_line(&online),
+            "G403 HERO: 800 DPI • 1000 Hz • Slot 2"
+        );
         assert_eq!(tray_icon_name(&online), "battery-full");
+
+        let (title, desc) = format_tooltip(&online);
+        assert_eq!(title, "Logitech Hub Linux (82%)");
+        assert_eq!(
+            desc,
+            "G733: 82% (Discharging) • ~14h 0m left\nG403 HERO: 800 DPI • 1000 Hz • Slot 2\nProfile: gaming"
+        );
     }
 
     #[test]
-    fn charging_label_appends_plus() {
-        let state = TrayState {
-            daemon_online: true,
-            status: DeviceStatus {
-                g733: G733State {
-                    connected: true,
-                    battery: BatteryState {
-                        percentage: Some(55),
-                        charging: ChargingState::Charging,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
+    fn charging_and_fully_charged_states() {
+        let mut charging = online_state();
+        charging.status.g733.battery = BatteryState {
+            percentage: Some(55),
+            charging: ChargingState::Charging,
+            estimated_minutes: Some(45),
             ..Default::default()
         };
-        assert_eq!(format_tray_label(&state), "55%+");
-        assert_eq!(tray_icon_name(&state), "battery-good-charging");
+        assert_eq!(format_tray_label(&charging), "55%+");
+        assert_eq!(
+            format_g733_line(&charging),
+            "G733: 55% (Charging) • ~45m to full"
+        );
+        assert_eq!(tray_icon_name(&charging), "battery-good-charging");
+
+        let mut full = online_state();
+        full.status.g733.battery = BatteryState {
+            percentage: Some(100),
+            charging: ChargingState::Full,
+            ..Default::default()
+        };
+        assert_eq!(format_tray_label(&full), "100%");
+        assert_eq!(format_g733_line(&full), "G733: 100% (Fully Charged)");
+        assert_eq!(tray_icon_name(&full), "battery-full-charged");
+    }
+
+    #[test]
+    fn missing_live_percentage_never_shows_frozen_value() {
+        let mut state = online_state();
+        state.status.g733.battery = BatteryState {
+            percentage: None,
+            charging: ChargingState::Charging,
+            ..Default::default()
+        };
+        assert_eq!(format_tray_label(&state), "CHG");
+        assert_eq!(format_g733_line(&state), "G733: Charging");
+
+        state.status.g733.battery.charging = ChargingState::Full;
+        assert_eq!(format_tray_label(&state), "FULL");
+        assert_eq!(format_g733_line(&state), "G733: Fully Charged");
+
+        state.status.g733.battery.charging = ChargingState::Unknown;
+        assert_eq!(format_tray_label(&state), "--");
+        assert_eq!(format_g733_line(&state), "G733: Unknown");
+    }
+
+    #[test]
+    fn g403_connected_without_telemetry_and_profile_entries() {
+        let mut state = online_state();
+        state.status.g403 = G403State {
+            connected: true,
+            ..Default::default()
+        };
+        assert_eq!(format_g403_line(&state), "G403 HERO: Connected");
+        assert_eq!(
+            build_profile_entries(&state),
+            vec![("default".to_string(), false), ("gaming".to_string(), true),]
+        );
+    }
+
+    #[test]
+    fn tray_icon_thresholds_map_correctly() {
+        let mut state = online_state();
+        state.status.g733.battery.charging = ChargingState::Discharging;
+
+        state.status.g733.battery.percentage = Some(10);
+        assert_eq!(tray_icon_name(&state), "battery-caution");
+
+        state.status.g733.battery.percentage = Some(25);
+        assert_eq!(tray_icon_name(&state), "battery-low");
+
+        state.status.g733.battery.percentage = Some(65);
+        assert_eq!(tray_icon_name(&state), "battery-good");
+
+        state.status.g733.battery.percentage = None;
+        assert_eq!(tray_icon_name(&state), "audio-headset");
     }
 }

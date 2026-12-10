@@ -64,13 +64,18 @@ pub fn run_tray() {
     };
 
     while running.load(Ordering::SeqCst) {
-        let profiles = fetch_profiles(&socket_path);
+        let mut profiles = fetch_profiles(&socket_path);
         let sub_res = subscribe_ipc_events(&socket_path, |status| {
-            let profs = if profiles.is_empty() {
-                fetch_profiles(&socket_path)
-            } else {
-                profiles.clone()
-            };
+            if profiles.is_empty()
+                || (!status.active_profile.is_empty()
+                    && !profiles.iter().any(|p| p == &status.active_profile))
+            {
+                let refreshed = fetch_profiles(&socket_path);
+                if !refreshed.is_empty() {
+                    profiles = refreshed;
+                }
+            }
+            let profs = profiles.clone();
             handle.update(|tray| {
                 tray.state = TrayState {
                     daemon_online: true,
@@ -84,7 +89,8 @@ pub fn run_tray() {
         if !running.load(Ordering::SeqCst) {
             break;
         }
-        if sub_res.is_err() {
+        // Reset to offline on both socket errors and clean EOF (daemon restart) before reconnecting.
+        if sub_res.is_err() || sub_res.is_ok() {
             handle.update(|tray| {
                 tray.state = TrayState::default();
             });

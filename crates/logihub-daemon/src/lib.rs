@@ -566,8 +566,17 @@ async fn run_audio_poll_loop(
         }
 
         match tokio::task::spawn_blocking(|| WpctlAudioBackend::new().read_state()).await {
-            Ok(Ok(audio)) => {
+            Ok(Ok(mut audio)) => {
                 let mut guard = state.write().await;
+                let profile_eq = guard
+                    .config
+                    .profiles
+                    .get(&guard.config.active_profile)
+                    .and_then(|p| p.easyeffects_preset.clone());
+                audio.active_eq_preset = profile_eq;
+                if guard.status.audio.warning.is_some() && audio.warning.is_none() {
+                    audio.warning = guard.status.audio.warning.clone();
+                }
                 if guard.status.audio != audio {
                     guard.status.audio = audio;
                     guard.publish_status();
