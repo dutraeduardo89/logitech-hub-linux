@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::LogiHubError;
 use crate::models::{
-    HeadsetSettings, MouseSettings, NotificationSettings, Profile, RgbConfig, RgbEffect,
-    validate_eq_preset_name,
+    AutoProfileRule, AutoProfileSettings, HeadsetSettings, MouseSettings, NotificationSettings,
+    Profile, RgbConfig, RgbEffect, validate_eq_preset_name,
 };
 
 /// Top-level persisted application configuration.
@@ -26,8 +26,11 @@ pub struct AppConfig {
     /// Desktop battery notification preferences.
     #[serde(default)]
     pub notifications: NotificationSettings,
-    /// Process-name -> profile-name auto-switching rules (e.g. `"cs2" = "gaming"`).
+    /// Auto-Profile Switching preferences and ordered application rules.
     #[serde(default)]
+    pub auto_profile: AutoProfileSettings,
+    /// Legacy process-name -> profile-name rules (migrated to `auto_profile` on load).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub app_rules: BTreeMap<String, String>,
 }
 
@@ -109,6 +112,7 @@ impl Default for AppConfig {
             poll_interval_secs: 15,
             profiles,
             notifications: NotificationSettings::default(),
+            auto_profile: AutoProfileSettings::default(),
             app_rules: BTreeMap::new(),
         }
     }
@@ -149,7 +153,10 @@ impl AppConfig {
         };
 
         match toml::from_str::<Self>(&contents) {
-            Ok(cfg) => (cfg, None),
+            Ok(mut cfg) => {
+                cfg.migrate_legacy_app_rules();
+                (cfg, None)
+            }
             Err(err) => (
                 Self::default(),
                 Some(format!(
@@ -258,19 +265,33 @@ impl AppConfig {
         }
 
         for (app, target) in &self.app_rules {
-            if app.trim().is_empty() || target.trim().is_empty() {
-                return Err(LogiHubError::Config(
-                    "app_rules entries must have non-empty app and profile names".to_string(),
-                ));
-            }
-            if !self.profiles.contains_key(target) {
-                return Err(LogiHubError::Config(format!(
-                    "app_rules target profile '{target}' for '{app}' does not exist"
-                )));
-            }
+            validate_auto_rule_fields(app, target, &self.profiles, "app_rules")?;
         }
+        validate_auto_profile_settings(&self.auto_profile, &self.profiles)?;
 
         Ok(())
+    }
+
+    /// Migrates legacy `[app_rules]` entries into `auto_profile` when `auto_profile.rules` is empty.
+    pub fn migrate_legacy_app_rules(&mut self) {
+        if self.auto_profile.rules.is_empty() && !self.app_rules.is_empty() {
+            for (app, target) in std::mem::take(&mut self.app_rules) {
+                self.auto_profile.rules.push(AutoProfileRule {
+                    app_matcher: app,
+                    profile_name: target,
+                    enabled: true,
+                });
+            }
+            self.auto_profile.enabled = true;
+        }
+    }
+
+    /// Validates and normalizes `settings` against the profiles currently defined in `self`.
+    pub fn normalize_auto_profile(
+        &self,
+        settings: &AutoProfileSettings,
+    ) -> Result<AutoProfileSettings, LogiHubError> {
+        validate_auto_profile_settings(settings, &self.profiles)
     }
 
     /// Serializes the configuration as pretty TOML.
@@ -288,8 +309,9 @@ impl AppConfig {
                 "config TOML exceeds 1 MiB size limit".to_string(),
             ));
         }
-        let cfg = toml::from_str::<Self>(toml_str)
+        let mut cfg = toml::from_str::<Self>(toml_str)
             .map_err(|err| LogiHubError::Config(format!("invalid TOML syntax or fields: {err}")))?;
+        cfg.migrate_legacy_app_rules();
         cfg.validate()?;
         Ok(cfg)
     }
@@ -384,6 +406,77 @@ fn validate_rgb(rgb: &RgbConfig, context: &str) -> Result<(), LogiHubError> {
 
 fn is_valid_hex_color(s: &str) -> bool {
     s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+const MAX_AUTO_PROFILE_RULES: usize = 64;
+const MAX_AUTO_PROFILE_MATCHER_LEN: usize = 128;
+
+fn validate_auto_rule_fields(
+    app_matcher: &str,
+    profile_name: &str,
+    profiles: &BTreeMap<String, Profile>,
+    context: &str,
+) -> Result<(String, String), LogiHubError> {
+    let matcher = app_matcher.trim();
+    let target = profile_name.trim();
+    if matcher.is_empty() || target.is_empty() {
+        return Err(LogiHubError::Config(format!(
+            "{context} entries must have non-empty app_matcher and profile_name"
+        )));
+    }
+    if matcher.len() > MAX_AUTO_PROFILE_MATCHER_LEN {
+        return Err(LogiHubError::Config(format!(
+            "{context} app_matcher '{matcher}' exceeds {MAX_AUTO_PROFILE_MATCHER_LEN} bytes"
+        )));
+    }
+    if matcher.chars().any(|c| c.is_control()) || target.chars().any(|c| c.is_control()) {
+        return Err(LogiHubError::Config(format!(
+            "{context} entries must not contain control characters"
+        )));
+    }
+    if !profiles.contains_key(target) {
+        return Err(LogiHubError::Config(format!(
+            "{context} target profile '{target}' for '{matcher}' does not exist"
+        )));
+    }
+    Ok((matcher.to_string(), target.to_string()))
+}
+
+/// Validates and normalizes `AutoProfileSettings` against existing `profiles`.
+pub fn validate_auto_profile_settings(
+    settings: &AutoProfileSettings,
+    profiles: &BTreeMap<String, Profile>,
+) -> Result<AutoProfileSettings, LogiHubError> {
+    if settings.rules.len() > MAX_AUTO_PROFILE_RULES {
+        return Err(LogiHubError::Config(format!(
+            "auto_profile.rules exceeds maximum of {MAX_AUTO_PROFILE_RULES} rules"
+        )));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(settings.rules.len());
+    let mut normalized_rules = Vec::with_capacity(settings.rules.len());
+    for rule in &settings.rules {
+        let (matcher, target) = validate_auto_rule_fields(
+            &rule.app_matcher,
+            &rule.profile_name,
+            profiles,
+            "auto_profile",
+        )?;
+        let key = matcher.to_lowercase();
+        if !seen.insert(key) {
+            return Err(LogiHubError::Config(format!(
+                "duplicate auto_profile rule matcher '{matcher}'"
+            )));
+        }
+        normalized_rules.push(AutoProfileRule {
+            app_matcher: matcher,
+            profile_name: target,
+            enabled: rule.enabled,
+        });
+    }
+    Ok(AutoProfileSettings {
+        enabled: settings.enabled,
+        rules: normalized_rules,
+    })
 }
 
 #[cfg(test)]
@@ -565,5 +658,131 @@ battery_reactive = false
         let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_config_without_auto_profile_and_with_app_rules_migrates_cleanly() {
+        let legacy_toml = r##"
+active_profile = "default"
+poll_interval_secs = 15
+
+[profiles.default]
+name = "default"
+
+[profiles.default.headset]
+sidetone = 20
+inactive_timeout_min = 15
+
+[profiles.default.headset.rgb]
+enabled = true
+effect = "fixed"
+color_hex = "#00B8FC"
+speed = 5
+battery_reactive = false
+
+[profiles.default.mouse]
+dpi_stages = [400, 800, 1600, 3200]
+active_dpi = 800
+polling_rate_hz = 1000
+
+[profiles.default.mouse.rgb]
+enabled = true
+effect = "fixed"
+color_hex = "#00B8FC"
+speed = 5
+battery_reactive = false
+
+[profiles.gaming]
+name = "gaming"
+
+[profiles.gaming.headset]
+sidetone = 35
+inactive_timeout_min = 30
+
+[profiles.gaming.headset.rgb]
+enabled = true
+effect = "cycle"
+color_hex = "#00B8FC"
+speed = 7
+battery_reactive = false
+
+[profiles.gaming.mouse]
+dpi_stages = [400, 800, 1600]
+active_dpi = 800
+polling_rate_hz = 1000
+
+[profiles.gaming.mouse.rgb]
+enabled = true
+effect = "breathing"
+color_hex = "#FF5500"
+speed = 6
+battery_reactive = false
+
+[app_rules]
+cs2 = "gaming"
+"##;
+        let cfg = AppConfig::from_validated_toml(legacy_toml).expect("migrate legacy app_rules");
+        assert!(cfg.auto_profile.enabled);
+        assert!(cfg.app_rules.is_empty());
+        assert_eq!(
+            cfg.auto_profile.rules,
+            vec![AutoProfileRule {
+                app_matcher: "cs2".to_string(),
+                profile_name: "gaming".to_string(),
+                enabled: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn auto_profile_validation_rejects_invalid_rules() {
+        let mut cfg = AppConfig::default();
+
+        // Empty matcher
+        cfg.auto_profile.rules = vec![AutoProfileRule {
+            app_matcher: "   ".to_string(),
+            profile_name: "gaming".to_string(),
+            enabled: true,
+        }];
+        assert!(matches!(cfg.validate(), Err(LogiHubError::Config(_))));
+
+        // Control char
+        cfg.auto_profile.rules = vec![AutoProfileRule {
+            app_matcher: "cs2\nrm".to_string(),
+            profile_name: "gaming".to_string(),
+            enabled: true,
+        }];
+        assert!(matches!(cfg.validate(), Err(LogiHubError::Config(_))));
+
+        // Too long matcher
+        cfg.auto_profile.rules = vec![AutoProfileRule {
+            app_matcher: "a".repeat(129),
+            profile_name: "gaming".to_string(),
+            enabled: true,
+        }];
+        assert!(matches!(cfg.validate(), Err(LogiHubError::Config(_))));
+
+        // Unknown profile
+        cfg.auto_profile.rules = vec![AutoProfileRule {
+            app_matcher: "cs2".to_string(),
+            profile_name: "nonexistent".to_string(),
+            enabled: true,
+        }];
+        assert!(matches!(cfg.validate(), Err(LogiHubError::Config(_))));
+
+        // Case-insensitive duplicate
+        cfg.auto_profile.rules = vec![
+            AutoProfileRule {
+                app_matcher: "CS2".to_string(),
+                profile_name: "gaming".to_string(),
+                enabled: true,
+            },
+            AutoProfileRule {
+                app_matcher: "cs2".to_string(),
+                profile_name: "work".to_string(),
+                enabled: true,
+            },
+        ];
+        assert!(matches!(cfg.validate(), Err(LogiHubError::Config(_))));
     }
 }

@@ -104,6 +104,19 @@ export interface NotificationSettings {
   notify_power_events: boolean;
 }
 
+/** Single rule mapping an active application matcher to a target profile. */
+export interface AutoProfileRule {
+  app_matcher: string;
+  profile_name: string;
+  enabled: boolean;
+}
+
+/** Auto-Profile Switching preferences and ordered rule list. */
+export interface AutoProfileSettings {
+  enabled: boolean;
+  rules: AutoProfileRule[];
+}
+
 export interface DetectedDevice {
   id: string;
   name: string;
@@ -121,6 +134,7 @@ export interface DeviceStatus {
   g403: G403State;
   audio: AudioState;
   notifications: NotificationSettings;
+  auto_profile: AutoProfileSettings;
   devices: DetectedDevice[];
   active_auto_app: string | null;
   active_profile: string;
@@ -166,6 +180,7 @@ export type IpcCommand =
   | { type: "set_default_output"; id: number }
   | { type: "set_default_input"; id: number }
   | { type: "update_notification_settings"; settings: NotificationSettings }
+  | { type: "update_auto_profile_settings"; settings: AutoProfileSettings }
   | { type: "export_config" }
   | { type: "import_config"; toml_data: string }
   | { type: "reset_defaults" };
@@ -294,6 +309,10 @@ export const DEFAULT_DEVICE_STATUS: DeviceStatus = {
     thresholds: [75, 50, 25, 10, 5],
     notify_full: true,
     notify_power_events: true,
+  },
+  auto_profile: {
+    enabled: false,
+    rules: [],
   },
   devices: [],
   active_auto_app: null,

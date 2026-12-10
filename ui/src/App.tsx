@@ -28,11 +28,13 @@ import {
   importConfigToml,
   importProfileFromFile,
   subscribePushEvents,
+  updateAutoProfileSettings,
 } from "./ipc";
 import {
   DEFAULT_DEVICE_STATUS,
   DEFAULT_UI_PREFERENCES,
   type AppInfoDto,
+  type AutoProfileSettings,
   type DetectedDevice,
   type DeviceStatus,
   type IpcCommand,
@@ -325,6 +327,15 @@ export default function App() {
     [send]
   );
 
+  /** Persists updated Auto-Profile Switching settings and surfaces toast feedback. */
+  const handleSaveAutoProfile = useCallback(
+    async (settings: AutoProfileSettings) => {
+      await updateAutoProfileSettings(settings);
+      setToast("Saved Auto-Profile rules");
+    },
+    []
+  );
+
   const handleImportConfigToml = useCallback(
     async (tomlData: string) => {
       const msg = await importConfigToml(tomlData);
@@ -536,13 +547,17 @@ export default function App() {
           <SettingsPanel
             daemonOnline={daemonOnline}
             activeProfile={status.active_profile}
+            profiles={profiles}
             profilesCount={profiles.length}
             devicesCount={status.devices.length}
             notifications={status.notifications}
+            autoProfile={status.auto_profile}
+            activeAutoApp={status.active_auto_app}
             uiPrefs={uiPrefs}
             appInfo={appInfo}
             onChangeUiPrefs={setUiPrefs}
             onSaveNotifications={handleSaveNotifications}
+            onSaveAutoProfile={handleSaveAutoProfile}
             onExportConfig={exportConfigToml}
             onImportConfigToml={handleImportConfigToml}
             onImportConfigPath={handleImportConfigPath}

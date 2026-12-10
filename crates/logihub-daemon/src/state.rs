@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use logihub_core::config::AppConfig;
 use logihub_core::models::DeviceStatus;
@@ -29,6 +29,8 @@ pub struct DaemonState {
     pub active_gui_subscribers: Arc<AtomicUsize>,
     /// Flag indicating the system is suspended (`PrepareForSleep(true)` .. `(false)`).
     pub suspended: Arc<AtomicBool>,
+    /// Monotonic counter bumped whenever the user manually switches profiles via IPC.
+    pub manual_profile_epoch: Arc<AtomicU64>,
 }
 
 impl DaemonState {
@@ -41,6 +43,7 @@ impl DaemonState {
         let mut status = DeviceStatus {
             active_profile: config.active_profile.clone(),
             notifications: config.notifications.clone(),
+            auto_profile: config.auto_profile.clone(),
             ..DeviceStatus::default()
         };
         status.audio.active_eq_preset = active_eq_preset;
@@ -54,7 +57,18 @@ impl DaemonState {
             hid_actor: None,
             active_gui_subscribers: Arc::new(AtomicUsize::new(0)),
             suspended: Arc::new(AtomicBool::new(false)),
+            manual_profile_epoch: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Bumps and returns the manual profile switch epoch so Auto-Profile respects manual overrides.
+    pub fn mark_manual_profile_switch(&self) -> u64 {
+        self.manual_profile_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Returns the current manual profile switch epoch.
+    pub fn manual_profile_epoch(&self) -> u64 {
+        self.manual_profile_epoch.load(Ordering::Acquire)
     }
 
     /// Returns `true` when the system is currently between `PrepareForSleep(true)` and `(false)`.

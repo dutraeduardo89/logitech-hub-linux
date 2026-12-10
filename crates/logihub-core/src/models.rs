@@ -47,6 +47,10 @@ pub enum RgbEffect {
     Off,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_rgb_brightness() -> u8 {
     100
 }
@@ -404,6 +408,29 @@ pub struct DetectedDevice {
     pub capabilities: Vec<String>,
 }
 
+/// Single rule mapping an active application/window matcher to a target profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoProfileRule {
+    /// Case-insensitive process name, executable, or window class/title substring matcher.
+    pub app_matcher: String,
+    /// Target profile name from `AppConfig::profiles`.
+    pub profile_name: String,
+    /// Whether this rule is enabled for automatic switching.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Auto-Profile Switching settings persisted in `config.toml` and synced in `DeviceStatus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AutoProfileSettings {
+    /// Master switch enabling automatic profile switching by active window or process.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Ordered list of application rules evaluated top-to-bottom (first match wins).
+    #[serde(default)]
+    pub rules: Vec<AutoProfileRule>,
+}
+
 /// Aggregate hardware and profile status returned by the daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct DeviceStatus {
@@ -417,6 +444,9 @@ pub struct DeviceStatus {
     /// Active notification preferences.
     #[serde(default)]
     pub notifications: NotificationSettings,
+    /// Auto-Profile Switching preferences and ordered rules.
+    #[serde(default)]
+    pub auto_profile: AutoProfileSettings,
     /// Auto-detected connected Logitech peripherals.
     #[serde(default)]
     pub devices: Vec<DetectedDevice>,

@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   DEFAULT_DEVICE_STATUS,
   type AppInfoDto,
+  type AutoProfileSettings,
   type DeviceStatus,
   type ExportConfigResult,
   type IpcCommand,
@@ -76,6 +77,16 @@ export async function importConfigFromFile(path: string): Promise<string> {
     throw new Error("Tauri runtime unavailable");
   }
   return invoke<string>("import_config_from_file", { path });
+}
+
+/** Validates, persists (`0600`), and pushes updated Auto-Profile Switching rules to the daemon. */
+export async function updateAutoProfileSettings(
+  settings: AutoProfileSettings
+): Promise<string> {
+  if (!isTauri()) {
+    throw new Error("Tauri runtime unavailable");
+  }
+  return invoke<string>("update_auto_profile_settings", { settings });
 }
 
 export async function getStartupStatus(): Promise<boolean> {

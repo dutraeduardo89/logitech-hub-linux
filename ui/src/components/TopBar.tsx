@@ -19,6 +19,9 @@ interface TopBarProps {
   onToggleSettings: () => void;
 }
 
+/**
+ * Top application bar with back navigation, active Auto-Profile indicator, profile switcher, and settings toggle.
+ */
 export const TopBar = memo(function TopBar({
   selectedDeviceName,
   settingsOpen,
@@ -84,8 +87,12 @@ export const TopBar = memo(function TopBar({
       {/* Right: Auto-app badge, Profile dropdown, Show Offline, Settings */}
       <div className="flex items-center gap-2.5">
         {activeAutoApp && (
-          <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-[#00B8FC]/10 border border-[#00B8FC]/30 text-[#00B8FC] text-xs font-medium whitespace-nowrap">
-            <Sparkles className="w-3.5 h-3.5" />
+          <div
+            title={`Auto-Profile active for '${activeAutoApp}' (${displayProfile})`}
+            style={{ borderColor: "var(--ghub-accent)", color: "var(--ghub-accent)" }}
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-[#141418] border text-xs font-medium whitespace-nowrap"
+          >
+            <Sparkles className="w-3.5 h-3.5 shrink-0" />
             <span>Auto: {activeAutoApp}</span>
           </div>
         )}

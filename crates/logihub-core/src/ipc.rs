@@ -8,7 +8,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::error::LogiHubError;
-use crate::models::{BatteryState, DeviceStatus, NotificationSettings, RgbConfig};
+use crate::models::{
+    AutoProfileSettings, BatteryState, DeviceStatus, NotificationSettings, RgbConfig,
+};
 
 /// Current IPC wire protocol version.
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
@@ -146,6 +148,11 @@ pub enum IpcCommand {
     UpdateNotificationSettings {
         /// New notification preferences.
         settings: NotificationSettings,
+    },
+    /// Update and persist Auto-Profile Switching settings and ordered app rules.
+    UpdateAutoProfileSettings {
+        /// New Auto-Profile Switching configuration.
+        settings: AutoProfileSettings,
     },
     /// Subscribe to real-time `DeviceStatus` push events over the Unix socket.
     Subscribe,

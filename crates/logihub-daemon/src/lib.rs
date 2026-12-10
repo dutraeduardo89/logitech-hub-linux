@@ -1,7 +1,7 @@
 //! Background hardware service for Logitech Hub Linux.
 
-mod app_watcher;
 mod audio;
+mod auto_profile;
 mod battery;
 mod calibration;
 mod devices;
@@ -32,8 +32,11 @@ use tokio::sync::{RwLock, mpsc, watch};
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-use crate::app_watcher::{AppAutoSwitcher, AutoSwitchAction, list_running_comms};
 use crate::audio::WpctlAudioBackend;
+use crate::auto_profile::{
+    AUTO_PROFILE_POLL_INTERVAL, ActiveAppContext, ActiveAppDetector, AutoProfileDecision,
+    AutoProfileEngine, LinuxActiveAppDetector,
+};
 use crate::battery::{BatteryEngine, DeviceLifecycle};
 use crate::calibration::{BatteryCalibrationStore, default_calibration_path};
 use crate::g403::G403HybridBackend;
@@ -649,8 +652,9 @@ async fn run_app_watcher_loop(
     state: Arc<RwLock<DaemonState>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let mut switcher = AppAutoSwitcher::new();
-    let mut ticker = tokio::time::interval(Duration::from_secs(3));
+    let detector = LinuxActiveAppDetector::new();
+    let mut engine = AutoProfileEngine::new();
+    let mut ticker = tokio::time::interval(AUTO_PROFILE_POLL_INTERVAL);
     loop {
         tokio::select! {
             _ = ticker.tick() => {}
@@ -662,46 +666,99 @@ async fn run_app_watcher_loop(
             }
         }
 
-        let (rules, current_profile) = {
+        let (settings, current_profile, manual_epoch, suspended) = {
             let guard = state.read().await;
             (
-                guard.config.app_rules.clone(),
+                guard.config.auto_profile.clone(),
                 guard.config.active_profile.clone(),
+                guard.manual_profile_epoch(),
+                guard.is_suspended(),
             )
         };
-        if rules.is_empty() {
+
+        if suspended {
+            let _ = engine.evaluate_at(
+                &settings,
+                &ActiveAppContext::default(),
+                &current_profile,
+                manual_epoch,
+                true,
+                Instant::now(),
+            );
             continue;
         }
 
-        let comms = tokio::task::spawn_blocking(list_running_comms)
-            .await
-            .unwrap_or_default();
-        let action = switcher.evaluate(&rules, &comms, &current_profile);
-
-        let target = match action {
-            AutoSwitchAction::SwitchTo { app, profile } => Some((Some(app), profile)),
-            AutoSwitchAction::RevertTo { profile } => Some((None, profile)),
-            AutoSwitchAction::None => None,
+        let has_active_rules = settings.enabled && settings.rules.iter().any(|r| r.enabled);
+        let ctx = if has_active_rules {
+            let detector_ref = detector.clone();
+            tokio::task::spawn_blocking(move || detector_ref.detect())
+                .await
+                .unwrap_or_default()
+        } else {
+            ActiveAppContext::default()
         };
 
-        if let Some((auto_app, profile_name)) = target {
-            let profile_opt = {
+        let decision = engine.evaluate_at(
+            &settings,
+            &ctx,
+            &current_profile,
+            manual_epoch,
+            false,
+            Instant::now(),
+        );
+
+        let transition = match decision {
+            AutoProfileDecision::SwitchTo { app, profile } => Some((Some(app), Some(profile))),
+            AutoProfileDecision::RevertTo { profile } => Some((None, Some(profile))),
+            AutoProfileDecision::ClearAutoAppOnly => Some((None, None)),
+            AutoProfileDecision::Noop => None,
+        };
+
+        if let Some((auto_app, target_profile)) = transition {
+            let mut should_publish = false;
+            let profile_to_apply = {
                 let mut guard = state.write().await;
-                if guard.config.active_profile == profile_name {
-                    guard.status.active_auto_app = auto_app;
+                if guard.manual_profile_epoch() != manual_epoch {
+                    // User performed a manual switch while detection/evaluation was in flight.
                     None
-                } else if let Some(p) = guard.config.profiles.get(&profile_name).cloned() {
-                    guard.config.active_profile = profile_name.clone();
-                    guard.status.active_profile = profile_name;
-                    guard.status.active_auto_app = auto_app;
-                    Some(p)
                 } else {
-                    None
+                    match target_profile {
+                        None => {
+                            if guard.status.active_auto_app != auto_app {
+                                guard.status.active_auto_app = auto_app;
+                                should_publish = true;
+                            }
+                            None
+                        }
+                        Some(profile_name) => {
+                            if guard.config.active_profile == profile_name {
+                                // Hardware already reflects target profile: skip apply_profile (EEPROM no-op).
+                                if guard.status.active_auto_app != auto_app {
+                                    guard.status.active_auto_app = auto_app;
+                                    should_publish = true;
+                                }
+                                None
+                            } else if let Some(p) =
+                                guard.config.profiles.get(&profile_name).cloned()
+                            {
+                                guard.config.active_profile = profile_name.clone();
+                                guard.status.active_profile = profile_name;
+                                guard.status.active_auto_app = auto_app;
+                                should_publish = true;
+                                Some(p)
+                            } else {
+                                None
+                            }
+                        }
+                    }
                 }
             };
-            if let Some(prof) = profile_opt {
-                info!(profile = %prof.name, "auto-switching profile for active app");
+
+            if let Some(prof) = profile_to_apply {
+                info!(profile = %prof.name, "auto-switching profile for active application");
                 let _ = apply_profile(&prof, &state).await;
+                state.read().await.publish_status();
+            } else if should_publish {
                 state.read().await.publish_status();
             }
         }

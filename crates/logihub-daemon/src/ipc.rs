@@ -311,6 +311,8 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
                 };
                 guard.config.active_profile = name.clone();
                 guard.status.active_profile = name;
+                guard.status.active_auto_app = None;
+                guard.mark_manual_profile_switch();
                 if let Err(err) = guard.config.save_to_path(&guard.config_path) {
                     warn!(error = %err, "failed to persist active profile");
                 }
@@ -561,6 +563,24 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
             guard.publish_status();
             IpcResponse::ok(IpcPayload::Ack)
         }
+        IpcCommand::UpdateAutoProfileSettings { settings } => {
+            let mut guard = state.write().await;
+            let normalized = match guard.config.normalize_auto_profile(&settings) {
+                Ok(v) => v,
+                Err(err) => return IpcResponse::err("invalid_config", err.to_string()),
+            };
+            guard.config.auto_profile = normalized.clone();
+            guard.config.app_rules.clear();
+            guard.status.auto_profile = normalized;
+            if !guard.config.auto_profile.enabled {
+                guard.status.active_auto_app = None;
+            }
+            if let Err(err) = guard.config.save_to_path(&guard.config_path) {
+                warn!(error = %err, "failed to persist auto-profile settings");
+            }
+            guard.publish_status();
+            IpcResponse::ok(IpcPayload::Ack)
+        }
         IpcCommand::SetRgb { device, config } => {
             let key = device.to_ascii_lowercase();
             let normalized = normalize_rgb_config(config);
@@ -621,6 +641,8 @@ pub(crate) fn apply_imported_config_in_state(
     guard.status.active_profile = active_prof.name.clone();
     guard.status.active_auto_app = None;
     guard.status.notifications = guard.config.notifications.clone();
+    guard.status.auto_profile = guard.config.auto_profile.clone();
+    guard.mark_manual_profile_switch();
     guard.status.g733.sidetone = Some(active_prof.headset.sidetone.min(100));
     guard.status.g733.inactive_timeout_min = Some(active_prof.headset.inactive_timeout_min);
     guard.status.g733.rgb = active_prof.headset.rgb.clone();
@@ -676,6 +698,8 @@ pub(crate) fn reset_state_to_defaults(guard: &mut DaemonState) -> logihub_core::
     guard.status.active_profile = "default".to_string();
     guard.status.active_auto_app = None;
     guard.status.notifications = guard.config.notifications.clone();
+    guard.status.auto_profile = guard.config.auto_profile.clone();
+    guard.mark_manual_profile_switch();
     guard.status.g733.sidetone = Some(active_prof.headset.sidetone.min(100));
     guard.status.g733.inactive_timeout_min = Some(active_prof.headset.inactive_timeout_min);
     guard.status.g733.rgb = active_prof.headset.rgb.clone();
@@ -1746,5 +1770,115 @@ mod tests {
             assert_eq!(err.code, "invalid_preset");
         }
         let _ = fs::remove_file(&cfg_path);
+    }
+
+    #[tokio::test]
+    async fn update_auto_profile_settings_validates_persists_0600_and_pushes() {
+        use logihub_core::models::{AutoProfileRule, AutoProfileSettings};
+        use std::os::unix::fs::PermissionsExt;
+
+        let socket_path = temp_path("autoprofile_sock", "sock");
+        let config_path = temp_path("autoprofile_cfg", "toml");
+        let state = Arc::new(RwLock::new(DaemonState::new(
+            AppConfig::default(),
+            config_path.clone(),
+        )));
+        let (tx, rx) = watch::channel(false);
+        let srv_state = Arc::clone(&state);
+        let srv_sock = socket_path.clone();
+        let handle = tokio::spawn(async move { run_ipc_server(srv_sock, srv_state, rx).await });
+
+        for _ in 0..40 {
+            if socket_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Subscribe to push events.
+        let sub_stream = tokio::net::UnixStream::connect(&socket_path)
+            .await
+            .expect("connect subscriber");
+        let (sub_read, mut sub_write) = sub_stream.into_split();
+        let mut sub_line =
+            serde_json::to_string(&IpcRequest::new(IpcCommand::SubscribeGui)).unwrap();
+        sub_line.push('\n');
+        sub_write.write_all(sub_line.as_bytes()).await.unwrap();
+
+        let mut reader = tokio::io::BufReader::new(sub_read);
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+            .await
+            .expect("initial status")
+            .unwrap();
+
+        // Reject invalid target profile.
+        let bad_req = IpcRequest::new(IpcCommand::UpdateAutoProfileSettings {
+            settings: AutoProfileSettings {
+                enabled: true,
+                rules: vec![AutoProfileRule {
+                    app_matcher: "cs2".to_string(),
+                    profile_name: "ghost".to_string(),
+                    enabled: true,
+                }],
+            },
+        });
+        let bad_resp = dispatch_command(bad_req.command, &state).await;
+        assert_eq!(bad_resp.result.unwrap_err().code, "invalid_config");
+
+        // Accept valid rules via real Unix socket and verify push + 0600 persistence.
+        let good_settings = AutoProfileSettings {
+            enabled: true,
+            rules: vec![AutoProfileRule {
+                app_matcher: "  cs2  ".to_string(),
+                profile_name: "gaming".to_string(),
+                enabled: true,
+            }],
+        };
+        let cmd_stream = tokio::net::UnixStream::connect(&socket_path)
+            .await
+            .expect("connect cmd");
+        let (cmd_read, mut cmd_write) = cmd_stream.into_split();
+        let mut req_json =
+            serde_json::to_string(&IpcRequest::new(IpcCommand::UpdateAutoProfileSettings {
+                settings: good_settings,
+            }))
+            .unwrap();
+        req_json.push('\n');
+        cmd_write.write_all(req_json.as_bytes()).await.unwrap();
+
+        let mut cmd_reader = tokio::io::BufReader::new(cmd_read);
+        let mut cmd_line = String::new();
+        cmd_reader.read_line(&mut cmd_line).await.unwrap();
+        let cmd_resp: IpcResponse = serde_json::from_str(&cmd_line).unwrap();
+        assert!(matches!(cmd_resp.result, Ok(IpcPayload::Ack)));
+
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+            .await
+            .expect("push status")
+            .unwrap();
+        let push_resp: IpcResponse = serde_json::from_str(&line).unwrap();
+        match push_resp.result {
+            Ok(IpcPayload::Status(status)) => {
+                assert!(status.auto_profile.enabled);
+                assert_eq!(status.auto_profile.rules.len(), 1);
+                assert_eq!(status.auto_profile.rules[0].app_matcher, "cs2");
+            }
+            other => panic!("unexpected push: {other:?}"),
+        }
+
+        let mode = fs::metadata(&config_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let (reloaded, warn) = AppConfig::load_from_path(&config_path);
+        assert!(warn.is_none());
+        assert!(reloaded.auto_profile.enabled);
+        assert_eq!(reloaded.auto_profile.rules[0].app_matcher, "cs2");
+
+        drop(sub_write);
+        drop(reader);
+        let _ = tx.send(true);
+        handle.await.unwrap().unwrap();
+        let _ = fs::remove_file(&config_path);
     }
 }
