@@ -42,33 +42,40 @@ pub async fn apply_g733_profile(
     let sidetone = profile.headset.sidetone.min(100);
     let timeout_min = profile.headset.inactive_timeout_min;
     let g733_rgb = profile.headset.rgb.clone();
-    let g733_battery = {
+    let (g733_battery, hid_actor) = {
         let mut guard = state.write().await;
         guard.status.g733.sidetone = Some(sidetone);
         guard.status.g733.inactive_timeout_min = Some(timeout_min);
         guard.status.g733.rgb = g733_rgb.clone();
-        guard.status.g733.battery.clone()
+        (guard.status.g733.battery.clone(), guard.hid_actor.clone())
     };
 
-    let g733_res = tokio::task::spawn_blocking(move || {
-        let mut backend = HidapiG733Backend::new();
-        let mut errs = Vec::new();
-        if let Err(err) = backend.set_sidetone(sidetone) {
-            errs.push(format!("G733 sidetone: {err}"));
-        }
-        if let Err(err) = backend.set_inactive_timeout(timeout_min) {
-            errs.push(format!("G733 inactive_timeout: {err}"));
-        }
-        if let Err(err) = backend.set_rgb(&g733_rgb, Some(&g733_battery)) {
-            errs.push(format!("G733 LEDs: {err}"));
-        }
-        errs
-    })
-    .await;
+    if let Some(actor) = hid_actor {
+        let mut errs = actor
+            .apply_g733_profile(sidetone, timeout_min, g733_rgb, Some(g733_battery))
+            .await;
+        warnings.append(&mut errs);
+    } else {
+        let g733_res = tokio::task::spawn_blocking(move || {
+            let mut backend = HidapiG733Backend::new();
+            let mut errs = Vec::new();
+            if let Err(err) = backend.set_sidetone(sidetone) {
+                errs.push(format!("G733 sidetone: {err}"));
+            }
+            if let Err(err) = backend.set_inactive_timeout(timeout_min) {
+                errs.push(format!("G733 inactive_timeout: {err}"));
+            }
+            if let Err(err) = backend.set_rgb(&g733_rgb, Some(&g733_battery)) {
+                errs.push(format!("G733 LEDs: {err}"));
+            }
+            errs
+        })
+        .await;
 
-    match g733_res {
-        Ok(mut errs) => warnings.append(&mut errs),
-        Err(err) => warnings.push(format!("G733 task error: {err}")),
+        match g733_res {
+            Ok(mut errs) => warnings.append(&mut errs),
+            Err(err) => warnings.push(format!("G733 task error: {err}")),
+        }
     }
 
     warnings

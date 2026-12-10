@@ -226,11 +226,21 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
         }
         IpcCommand::SetG733Sidetone { level } => {
             let clamped = level.min(100);
-            let res =
-                tokio::task::spawn_blocking(move || HidapiG733Backend::new().set_sidetone(clamped))
-                    .await;
-            match res {
-                Ok(Ok(())) => {
+            let hid_actor = state.read().await.hid_actor.clone();
+            let hw_res = if let Some(actor) = hid_actor {
+                actor.set_g733_sidetone(clamped).await
+            } else {
+                match tokio::task::spawn_blocking(move || {
+                    HidapiG733Backend::new().set_sidetone(clamped)
+                })
+                .await
+                {
+                    Ok(r) => r,
+                    Err(err) => Err(LogiHubError::Hardware(err.to_string())),
+                }
+            };
+            match hw_res {
+                Ok(()) => {
                     let mut guard = state.write().await;
                     guard.status.g733.sidetone = Some(clamped);
                     let active = guard.config.active_profile.clone();
@@ -243,20 +253,28 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
                     guard.publish_status();
                     IpcResponse::ok(IpcPayload::Ack)
                 }
-                Ok(Err(err)) => {
+                Err(err) => {
                     state.read().await.wake_g733_probe();
                     error_to_ipc(err)
                 }
-                Err(err) => IpcResponse::err("hardware_error", err.to_string()),
             }
         }
         IpcCommand::SetG733InactiveTimeout { minutes } => {
-            let res = tokio::task::spawn_blocking(move || {
-                HidapiG733Backend::new().set_inactive_timeout(minutes)
-            })
-            .await;
-            match res {
-                Ok(Ok(())) => {
+            let hid_actor = state.read().await.hid_actor.clone();
+            let hw_res = if let Some(actor) = hid_actor {
+                actor.set_g733_inactive_timeout(minutes).await
+            } else {
+                match tokio::task::spawn_blocking(move || {
+                    HidapiG733Backend::new().set_inactive_timeout(minutes)
+                })
+                .await
+                {
+                    Ok(r) => r,
+                    Err(err) => Err(LogiHubError::Hardware(err.to_string())),
+                }
+            };
+            match hw_res {
+                Ok(()) => {
                     let mut guard = state.write().await;
                     guard.status.g733.inactive_timeout_min = Some(minutes);
                     let active = guard.config.active_profile.clone();
@@ -269,11 +287,10 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
                     guard.publish_status();
                     IpcResponse::ok(IpcPayload::Ack)
                 }
-                Ok(Err(err)) => {
+                Err(err) => {
                     state.read().await.wake_g733_probe();
                     error_to_ipc(err)
                 }
-                Err(err) => IpcResponse::err("hardware_error", err.to_string()),
             }
         }
         IpcCommand::ListProfiles => {
@@ -654,19 +671,27 @@ async fn apply_g733_rgb(
     state: &Arc<RwLock<DaemonState>>,
     config: RgbConfig,
 ) -> Result<(), LogiHubError> {
-    let battery = state.read().await.status.g733.battery.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        HidapiG733Backend::new().set_rgb(&config, Some(&battery))
-    })
-    .await;
-    match res {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(err)) => {
-            state.read().await.wake_g733_probe();
-            Err(err)
+    let (battery, hid_actor) = {
+        let guard = state.read().await;
+        (guard.status.g733.battery.clone(), guard.hid_actor.clone())
+    };
+    let hw_res = if let Some(actor) = hid_actor {
+        actor.set_g733_rgb(config, Some(battery)).await
+    } else {
+        match tokio::task::spawn_blocking(move || {
+            HidapiG733Backend::new().set_rgb(&config, Some(&battery))
+        })
+        .await
+        {
+            Ok(r) => r,
+            Err(err) => Err(LogiHubError::Hardware(err.to_string())),
         }
-        Err(err) => Err(LogiHubError::Hardware(err.to_string())),
+    };
+    if let Err(err) = hw_res {
+        state.read().await.wake_g733_probe();
+        return Err(err);
     }
+    Ok(())
 }
 
 async fn apply_g403_rgb(config: &RgbConfig) -> Result<(), LogiHubError> {

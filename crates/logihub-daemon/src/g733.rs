@@ -551,10 +551,58 @@ impl HidapiG733Backend {
         ))
     }
 
-    fn reset_connection(&mut self) {
+    /// Returns `true` if a persistent HID++ device handle is currently open.
+    pub fn is_connected(&self) -> bool {
+        self.device.is_some()
+    }
+
+    /// Closes the current HID++ handle and clears cached feature indices.
+    pub fn reset_connection(&mut self) {
         warn!("resetting G733 HID++ handle");
         self.device = None;
         self.features = G733Features::default();
+    }
+}
+
+impl crate::hid_actor::G733ActorTransport for HidapiG733Backend {
+    fn get_sidetone(&mut self) -> Result<u8, LogiHubError> {
+        HidapiG733Backend::get_sidetone(self)
+    }
+
+    fn set_sidetone(&mut self, level: u8) -> Result<(), LogiHubError> {
+        HidapiG733Backend::set_sidetone(self, level)
+    }
+
+    fn get_inactive_timeout(&mut self) -> Result<u8, LogiHubError> {
+        HidapiG733Backend::get_inactive_timeout(self)
+    }
+
+    fn set_inactive_timeout(&mut self, minutes: u8) -> Result<(), LogiHubError> {
+        HidapiG733Backend::set_inactive_timeout(self, minutes)
+    }
+
+    fn set_rgb(
+        &mut self,
+        config: &RgbConfig,
+        battery: Option<&BatteryState>,
+    ) -> Result<(), LogiHubError> {
+        HidapiG733Backend::set_rgb(self, config, battery)
+    }
+
+    fn poll_wired_battery(&mut self) -> Option<G733RawBattery> {
+        poll_wired_g733_battery()
+    }
+
+    fn invalidate(&mut self) {
+        if self.device.is_some() {
+            self.reset_connection();
+        } else {
+            self.features = G733Features::default();
+        }
+    }
+
+    fn is_connected(&self) -> bool {
+        HidapiG733Backend::is_connected(self)
     }
 }
 

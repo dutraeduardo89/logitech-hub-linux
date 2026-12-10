@@ -7,6 +7,7 @@ mod calibration;
 mod devices;
 mod g403;
 mod g733;
+mod hid_actor;
 mod hotplug;
 mod ipc;
 mod notifications;
@@ -15,8 +16,10 @@ mod openrgb;
 mod profiles;
 mod registry;
 mod rgb;
+mod sleep;
 mod state;
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -33,12 +36,19 @@ use crate::audio::WpctlAudioBackend;
 use crate::battery::{BatteryEngine, DeviceLifecycle};
 use crate::calibration::{BatteryCalibrationStore, default_calibration_path};
 use crate::g403::RatbagG403Backend;
-use crate::g733::{G733Backend, G733RawBattery, HidapiG733Backend};
-use crate::hotplug::{HotplugEvent, run_ratbag_monitor, spawn_udev_monitor};
+use crate::g733::G733RawBattery;
+use crate::hid_actor::HidActorHandle;
+use crate::hotplug::{
+    HOTPLUG_DEBOUNCE, HotplugEvent, run_hotplug_debouncer, run_ratbag_monitor, spawn_udev_monitor,
+};
 use crate::ipc::run_ipc_server;
 use crate::notifications::{NotificationTracker, send_desktop_notification};
 use crate::profiles::{apply_g733_profile, apply_profile};
 use crate::registry::{is_usb_device_present, scan_connected_devices};
+use crate::sleep::{
+    RESUME_STABILIZATION_DELAY, SleepEvent, SleepLifecycleActions, run_sleep_coordinator,
+    run_sleep_monitor,
+};
 use crate::state::DaemonState;
 
 /// Starts the Logitech Hub Linux background hardware daemon until `SIGINT`/`SIGTERM`.
@@ -65,32 +75,60 @@ pub async fn run_daemon() {
         "starting logihub-daemon"
     );
 
+    let hid_actor = HidActorHandle::spawn();
     let state = Arc::new(RwLock::new(DaemonState::new(config, config_path)));
     {
         let mut guard = state.write().await;
+        guard.hid_actor = Some(hid_actor.clone());
         guard.status.devices = scan_connected_devices(&guard.status.g733, &guard.status.g403);
     }
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (usb_tx, usb_rx) = mpsc::channel(16);
     let (mouse_tx, mouse_rx) = mpsc::channel(16);
+    let (raw_hotplug_tx, raw_hotplug_rx) = mpsc::channel::<HotplugEvent>(32);
     let (hotplug_tx, mut hotplug_rx) = mpsc::channel::<HotplugEvent>(32);
+    let (sleep_tx, sleep_rx) = mpsc::channel::<SleepEvent>(16);
 
     state.write().await.g733_wake_tx = Some(usb_tx.clone());
 
-    spawn_udev_monitor(hotplug_tx.clone(), shutdown_rx.clone());
-    let ratbag_mon_task = tokio::spawn(run_ratbag_monitor(hotplug_tx, shutdown_rx.clone()));
+    spawn_udev_monitor(raw_hotplug_tx.clone(), shutdown_rx.clone());
+    let ratbag_mon_task = tokio::spawn(run_ratbag_monitor(raw_hotplug_tx, shutdown_rx.clone()));
+    let debouncer_task = tokio::spawn(run_hotplug_debouncer(
+        raw_hotplug_rx,
+        hotplug_tx,
+        HOTPLUG_DEBOUNCE,
+        shutdown_rx.clone(),
+    ));
+    let router_actor = hid_actor.clone();
+    let router_usb_tx = usb_tx.clone();
+    let router_mouse_tx = mouse_tx.clone();
     let router_task = tokio::spawn(async move {
         while let Some(ev) = hotplug_rx.recv().await {
             match ev {
                 HotplugEvent::UsbChanged => {
-                    let _ = usb_tx.try_send(());
+                    router_actor.invalidate_all().await;
+                    let _ = router_usb_tx.try_send(());
                 }
                 HotplugEvent::MouseChanged => {
-                    let _ = mouse_tx.try_send(());
+                    let _ = router_mouse_tx.try_send(());
                 }
             }
         }
     });
+
+    let sleep_mon_task = tokio::spawn(run_sleep_monitor(sleep_tx, shutdown_rx.clone()));
+    let sleep_actions = DaemonSleepActions {
+        state: Arc::clone(&state),
+        hid_actor: hid_actor.clone(),
+        usb_tx,
+        mouse_tx,
+    };
+    let sleep_coord_task = tokio::spawn(run_sleep_coordinator(
+        sleep_rx,
+        sleep_actions,
+        RESUME_STABILIZATION_DELAY,
+        shutdown_rx.clone(),
+    ));
 
     let ipc_task = tokio::spawn(run_ipc_server(
         socket_path,
@@ -99,6 +137,7 @@ pub async fn run_daemon() {
     ));
     let g733_task = tokio::spawn(run_g733_poll_loop(
         Arc::clone(&state),
+        hid_actor.clone(),
         poll_interval,
         usb_rx,
         shutdown_rx.clone(),
@@ -126,7 +165,10 @@ pub async fn run_daemon() {
         Err(err) => error!(error = %err, "IPC task panicked"),
     }
 
+    let _ = sleep_mon_task.await;
+    let _ = sleep_coord_task.await;
     let _ = ratbag_mon_task.await;
+    let _ = debouncer_task.await;
     let _ = router_task.await;
     if let Err(err) = g733_task.await {
         error!(error = %err, "G733 polling task panicked");
@@ -140,16 +182,67 @@ pub async fn run_daemon() {
     if let Err(err) = app_task.await {
         error!(error = %err, "App watcher task panicked");
     }
+    hid_actor.shutdown().await;
     info!("logihub-daemon stopped cleanly");
+}
+
+struct DaemonSleepActions {
+    state: Arc<RwLock<DaemonState>>,
+    hid_actor: HidActorHandle,
+    usb_tx: mpsc::Sender<()>,
+    mouse_tx: mpsc::Sender<()>,
+}
+
+impl SleepLifecycleActions for DaemonSleepActions {
+    fn enter_sleep(&self) -> impl Future<Output = ()> + Send {
+        let state = Arc::clone(&self.state);
+        let hid_actor = self.hid_actor.clone();
+        async move {
+            state.read().await.set_suspended(true);
+            hid_actor.set_suspended(true).await;
+        }
+    }
+
+    fn resume_from_sleep(&self) -> impl Future<Output = ()> + Send {
+        let state = Arc::clone(&self.state);
+        let hid_actor = self.hid_actor.clone();
+        let usb_tx = self.usb_tx.clone();
+        let mouse_tx = self.mouse_tx.clone();
+        async move {
+            hid_actor.set_suspended(false).await;
+            state.read().await.set_suspended(false);
+
+            let active_profile = {
+                let guard = state.read().await;
+                guard
+                    .config
+                    .profiles
+                    .get(&guard.config.active_profile)
+                    .cloned()
+            };
+            if let Some(prof) = active_profile {
+                info!(profile = %prof.name, "reapplying active profile after resume");
+                let _ = apply_profile(&prof, &state).await;
+            }
+            {
+                let mut guard = state.write().await;
+                guard.status.devices =
+                    scan_connected_devices(&guard.status.g733, &guard.status.g403);
+                guard.publish_status();
+            }
+            let _ = usb_tx.try_send(());
+            let _ = mouse_tx.try_send(());
+        }
+    }
 }
 
 async fn run_g733_poll_loop(
     state: Arc<RwLock<DaemonState>>,
+    hid_actor: HidActorHandle,
     poll_interval: Duration,
     mut hotplug_rx: mpsc::Receiver<()>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let mut backend = Some(HidapiG733Backend::new());
     let mut engine = BatteryEngine::new();
     let cal_path = default_calibration_path();
     let mut cal_store = BatteryCalibrationStore::load_from_path(&cal_path);
@@ -179,8 +272,7 @@ async fn run_g733_poll_loop(
             tokio::select! {
                 _ = tokio::time::sleep(probe_delay) => {}
                 Some(()) = hotplug_rx.recv() => {
-                    debug!("G733 loop woken by udev hotplug");
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    debug!("G733 loop woken by debounced udev hotplug");
                 }
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
@@ -192,30 +284,17 @@ async fn run_g733_poll_loop(
         }
         first_tick = false;
 
-        let mut active_backend = match backend.take() {
-            Some(b) => b,
-            None => continue,
-        };
+        if state.read().await.is_suspended() {
+            debug!("skipping G733 poll while system is suspended");
+            continue;
+        }
 
         let leds_enabled = state.read().await.status.g733.rgb.enabled;
-        let poll_res = tokio::task::spawn_blocking(move || {
-            let res = active_backend.poll_battery();
-            let sidetone = if res.is_ok() {
-                active_backend.get_sidetone().ok()
-            } else {
-                None
-            };
-            let timeout_min = if res.is_ok() {
-                active_backend.get_inactive_timeout().ok()
-            } else {
-                None
-            };
-            (active_backend, res, sidetone, timeout_min)
-        })
-        .await;
-
-        match poll_res {
-            Ok((mut returned_backend, Ok(mut raw), sidetone, timeout_min)) => {
+        match hid_actor.poll_g733().await {
+            Ok(snapshot) => {
+                let mut raw = snapshot.battery;
+                let sidetone = snapshot.sidetone;
+                let timeout_min = snapshot.inactive_timeout_min;
                 wired_charging_active = false;
                 let usb_0ab6_present = is_usb_device_present("046d", "0ab6");
                 if usb_0ab6_present {
@@ -234,25 +313,11 @@ async fn run_g733_poll_loop(
                 if charging_flipped {
                     tokio::time::sleep(Duration::from_millis(350)).await;
                     let confirm_usb = is_usb_device_present("046d", "0ab6");
-                    let confirm_res = tokio::task::spawn_blocking(move || {
-                        let res = returned_backend.poll_battery();
-                        (returned_backend, res)
-                    })
-                    .await;
-                    match confirm_res {
-                        Ok((b, Ok(mut second_raw))) => {
-                            returned_backend = b;
-                            if confirm_usb {
-                                normalize_wired_charging_state(&mut second_raw);
-                            }
-                            raw = second_raw;
+                    if let Ok(mut second_raw) = hid_actor.poll_g733_battery().await {
+                        if confirm_usb {
+                            normalize_wired_charging_state(&mut second_raw);
                         }
-                        Ok((b, Err(_))) => {
-                            returned_backend = b;
-                        }
-                        Err(_) => {
-                            returned_backend = HidapiG733Backend::new();
-                        }
+                        raw = second_raw;
                     }
                 }
 
@@ -340,23 +405,10 @@ async fn run_g733_poll_loop(
                     (reactive, sync_prof)
                 };
 
-                if let Some(rgb_cfg) = reactive_cfg {
-                    let bat_clone = battery.clone();
-                    let led_res = tokio::task::spawn_blocking(move || {
-                        let res = returned_backend.set_rgb(&rgb_cfg, Some(&bat_clone));
-                        (returned_backend, res)
-                    })
-                    .await;
-                    match led_res {
-                        Ok((b, Ok(()))) => backend = Some(b),
-                        Ok((b, Err(err))) => {
-                            backend = Some(b);
-                            debug!(error = %err, "battery-reactive G733 LED update skipped");
-                        }
-                        Err(_) => backend = Some(HidapiG733Backend::new()),
-                    }
-                } else {
-                    backend = Some(returned_backend);
+                if let Some(rgb_cfg) = reactive_cfg
+                    && let Err(err) = hid_actor.set_g733_rgb(rgb_cfg, Some(battery.clone())).await
+                {
+                    debug!(error = %err, "battery-reactive G733 LED update skipped");
                 }
 
                 if let Some(prof) = active_profile_to_sync {
@@ -382,23 +434,20 @@ async fn run_g733_poll_loop(
                     was_connected = false;
                 }
             }
-            Ok((returned_backend, Err(err), _, _)) => {
-                backend = Some(returned_backend);
+            Err(err) => {
                 let usb_0ab6_present = is_usb_device_present("046d", "0ab6");
-                let (still_connected, _) =
-                    if usb_0ab6_present && (!was_connected || wired_charging_active) {
-                        (false, BatteryState::default())
-                    } else {
-                        engine.record_probe_failure()
-                    };
+                let usb_0ab5_present = is_usb_device_present("046d", "0ab5");
+                let (still_connected, _) = if !usb_0ab5_present
+                    || (usb_0ab6_present && (!was_connected || wired_charging_active))
+                {
+                    (false, BatteryState::default())
+                } else {
+                    engine.record_probe_failure()
+                };
                 if !still_connected {
                     lifecycle.on_disconnect();
                     let next_battery = if usb_0ab6_present {
-                        let wired_raw =
-                            tokio::task::spawn_blocking(crate::g733::poll_wired_g733_battery)
-                                .await
-                                .ok()
-                                .flatten();
+                        let wired_raw = hid_actor.poll_g733_wired().await;
                         if let Some(mut wraw) = wired_raw {
                             normalize_wired_charging_state(&mut wraw);
                             let now = Instant::now();
@@ -464,10 +513,6 @@ async fn run_g733_poll_loop(
                     debug!(error = %err, "transient G733 probe failure; keeping online state");
                 }
             }
-            Err(err) => {
-                error!(error = %err, "G733 blocking poll task failed");
-                backend = Some(HidapiG733Backend::new());
-            }
         }
     }
 }
@@ -494,6 +539,11 @@ async fn run_g403_poll_loop(
                 }
                 continue;
             }
+        }
+
+        if state.read().await.is_suspended() {
+            debug!("skipping G403 poll while system is suspended");
+            continue;
         }
 
         match backend.read_state().await {
