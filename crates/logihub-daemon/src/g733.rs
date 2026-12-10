@@ -181,10 +181,8 @@ pub(crate) fn parse_battery_1000(buf: &[u8]) -> Option<G733RawBattery> {
     })
 }
 
-/// Maps UI speed (`1..=10`) to HID++ `0x8070` effect period in milliseconds (`10000..=1000`).
-pub fn speed_to_period_ms(speed: u8) -> u16 {
-    11_000 - u16::from(speed.clamp(1, 10)) * 1_000
-}
+/// Re-exported unified period mapping so G733 (`0x8070`) and G403 share identical animation cadence.
+pub use crate::rgb::speed_to_period_ms;
 
 /// Builds the 16-byte parameter payload for HID++ `0x8070` `setZoneEffect` (`fn 0x3a`)
 /// at full brightness (`100%`).
@@ -551,10 +549,58 @@ impl HidapiG733Backend {
         ))
     }
 
-    fn reset_connection(&mut self) {
+    /// Returns `true` if a persistent HID++ device handle is currently open.
+    pub fn is_connected(&self) -> bool {
+        self.device.is_some()
+    }
+
+    /// Closes the current HID++ handle and clears cached feature indices.
+    pub fn reset_connection(&mut self) {
         warn!("resetting G733 HID++ handle");
         self.device = None;
         self.features = G733Features::default();
+    }
+}
+
+impl crate::hid_actor::G733ActorTransport for HidapiG733Backend {
+    fn get_sidetone(&mut self) -> Result<u8, LogiHubError> {
+        HidapiG733Backend::get_sidetone(self)
+    }
+
+    fn set_sidetone(&mut self, level: u8) -> Result<(), LogiHubError> {
+        HidapiG733Backend::set_sidetone(self, level)
+    }
+
+    fn get_inactive_timeout(&mut self) -> Result<u8, LogiHubError> {
+        HidapiG733Backend::get_inactive_timeout(self)
+    }
+
+    fn set_inactive_timeout(&mut self, minutes: u8) -> Result<(), LogiHubError> {
+        HidapiG733Backend::set_inactive_timeout(self, minutes)
+    }
+
+    fn set_rgb(
+        &mut self,
+        config: &RgbConfig,
+        battery: Option<&BatteryState>,
+    ) -> Result<(), LogiHubError> {
+        HidapiG733Backend::set_rgb(self, config, battery)
+    }
+
+    fn poll_wired_battery(&mut self) -> Option<G733RawBattery> {
+        poll_wired_g733_battery()
+    }
+
+    fn invalidate(&mut self) {
+        if self.device.is_some() {
+            self.reset_connection();
+        } else {
+            self.features = G733Features::default();
+        }
+    }
+
+    fn is_connected(&self) -> bool {
+        HidapiG733Backend::is_connected(self)
     }
 }
 

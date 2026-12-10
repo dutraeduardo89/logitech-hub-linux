@@ -1,4 +1,15 @@
-import { lazy, memo, Suspense, useCallback, useMemo, useState } from "react";
+import {
+  type FocusEvent,
+  type MouseEvent,
+  lazy,
+  memo,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   BatteryCharging,
   Crosshair,
@@ -37,6 +48,7 @@ interface DeviceDetailProps {
   device: DetectedDevice;
   status: DeviceStatus;
   onSetRgb: (device: "g733" | "g403", config: RgbConfig) => void;
+  onToggleSyncDevices: (enabled: boolean, sourceDevice: "g733" | "g403") => void;
   onSelectDpi: (dpi: number) => void;
   onApplyDpiStages: (stages: number[]) => void;
   onSetPollingRate: (hz: number) => void;
@@ -119,12 +131,81 @@ const G403_CALLOUTS: {
   },
 ];
 
+/**
+ * Manages transient sidebar tooltip visibility with sticky-focus prevention.
+ *
+ * Invariants:
+ * - Tooltips appear only on pointer hover or keyboard `:focus-visible` navigation
+ *   (never left stuck on `:focus` after a mouse click in WebKitGTK).
+ * - Clicking, leaving, or blurring clears any pending auto-dismiss timer immediately.
+ * - Unmount cleanup clears active timers so no callbacks fire on unmounted views.
+ */
+function useSidebarTooltip<T extends string>(autoDismissMs = 1200) {
+  const [visibleId, setVisibleId] = useState<T | null>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearTimer = useCallback(() => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  const hide = useCallback(() => {
+    clearTimer();
+    setVisibleId(null);
+  }, [clearTimer]);
+
+  const show = useCallback(
+    (id: T) => {
+      clearTimer();
+      setVisibleId(id);
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null;
+        setVisibleId(null);
+      }, autoDismissMs);
+    },
+    [autoDismissMs, clearTimer]
+  );
+
+  const handleFocus = useCallback(
+    (id: T, event: FocusEvent<HTMLButtonElement>) => {
+      if (event.currentTarget.matches(":focus-visible")) {
+        show(id);
+      }
+    },
+    [show]
+  );
+
+  const handleClick = useCallback(
+    (event: MouseEvent<HTMLButtonElement>) => {
+      hide();
+      // Drop mouse-induced focus ring/state so WebKitGTK never keeps a sticky tooltip active.
+      if (!event.currentTarget.matches(":focus-visible")) {
+        event.currentTarget.blur();
+      }
+    },
+    [hide]
+  );
+
+  useEffect(() => clearTimer, [clearTimer]);
+
+  return {
+    visibleId,
+    show,
+    hide,
+    handleFocus,
+    handleClick,
+  };
+}
+
 export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps) {
   const { device, status, onSetRgb } = props;
   const isMouse = device.id === "g403" || device.category === "mouse";
 
   const [tab, setTab] = useState<RailTab>(isMouse ? "sensitivity" : "lighting");
   const [selectedButton, setSelectedButton] = useState<number>(0);
+  const tooltip = useSidebarTooltip<RailTab>(1200);
 
   const railItems = useMemo<{ id: RailTab; label: string; icon: JSX.Element }[]>(
     () =>
@@ -192,16 +273,23 @@ export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps)
 
   return (
     <div className="flex-1 flex min-h-0 overflow-hidden animate-ghub-view">
-      {/* Left 56px Vertical Icon Rail (Icons + crisp instant tooltips) */}
+      {/* Left 56px Vertical Icon Rail (hover / focus-visible tooltips with auto-dismiss) */}
       <aside className="w-14 shrink-0 bg-[#0C0C10] border-r border-[#1F1F27] flex flex-col items-center py-3 gap-2 z-30">
         {railItems.map((item) => {
           const active = tab === item.id;
+          const showTooltip = tooltip.visibleId === item.id;
           return (
-            <div key={item.id} className="relative group">
+            <div key={item.id} className="relative">
               <button
                 type="button"
-                onClick={() => setTab(item.id)}
-                title={item.label}
+                onClick={(event) => {
+                  tooltip.handleClick(event);
+                  setTab(item.id);
+                }}
+                onMouseEnter={() => tooltip.show(item.id)}
+                onMouseLeave={tooltip.hide}
+                onFocus={(event) => tooltip.handleFocus(item.id, event)}
+                onBlur={tooltip.hide}
                 aria-label={item.label}
                 aria-current={active ? "page" : undefined}
                 style={
@@ -215,12 +303,14 @@ export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps)
               >
                 {item.icon}
               </button>
-              <span
-                role="tooltip"
-                className="pointer-events-none opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-150 absolute left-13 top-1/2 -translate-y-1/2 px-2.5 py-1 rounded-md bg-[#181820] border border-[#2C2C38] text-[11px] font-semibold text-white whitespace-nowrap z-50"
-              >
-                {item.label}
-              </span>
+              {showTooltip && (
+                <span
+                  role="tooltip"
+                  className="pointer-events-none select-none absolute left-13 top-1/2 -translate-y-1/2 px-2.5 py-1 rounded-md bg-[#181820] border border-[#2C2C38] text-[11px] font-semibold text-white whitespace-nowrap z-50 shadow-lg"
+                >
+                  {item.label}
+                </span>
+              )}
             </div>
           );
         })}
@@ -259,6 +349,9 @@ export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps)
             <LightsyncPanel
               deviceId="g403"
               config={status.g403.rgb}
+              syncDevices={Boolean(status.sync_lightsync_devices)}
+              bothRgbConnected={status.g733.connected && status.g403.connected}
+              onToggleSyncDevices={props.onToggleSyncDevices}
               onApply={handleApplyG403Rgb}
             />
           )}
@@ -266,6 +359,9 @@ export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps)
             <LightsyncPanel
               deviceId="g733"
               config={status.g733.rgb}
+              syncDevices={Boolean(status.sync_lightsync_devices)}
+              bothRgbConnected={status.g733.connected && status.g403.connected}
+              onToggleSyncDevices={props.onToggleSyncDevices}
               onApply={handleApplyG733Rgb}
             />
           )}
@@ -337,7 +433,8 @@ export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps)
             {G403_CALLOUTS.map((c) => {
               const isSelected = selectedButton === c.index;
               const mapped =
-                g403ButtonMap.get(c.index) ?? `button ${c.index + 1}`;
+                g403ButtonMap.get(c.index) ??
+                (c.index === 5 ? "dpi_cycle_up" : `button ${c.index + 1}`);
               return (
                 <div key={c.code}>
                   {/* Dot on mouse button */}

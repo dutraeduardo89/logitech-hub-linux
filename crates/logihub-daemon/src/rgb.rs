@@ -3,6 +3,31 @@
 use logihub_core::error::LogiHubError;
 use logihub_core::models::{BatteryState, ChargingState, RgbConfig, RgbEffect};
 
+/// Maps UI animation speed (`1..=10`) to an exact hardware period in milliseconds (`10000..=1000`).
+///
+/// Both G403 (`ratbagd` `EffectDuration`, HID++ `0x8071`/`0x8070`) and G733 (HID++ `0x8070`)
+/// share this single mapping so `Breathing` and `Cycle` animations stay locked at the same cadence.
+pub fn speed_to_period_ms(speed: u8) -> u16 {
+    11_000 - u16::from(speed.clamp(1, 10)) * 1_000
+}
+
+/// Sanitizes an [`RgbConfig`] for cross-device LIGHTSYNC synchronization.
+///
+/// Forces `battery_reactive = false` on synced themes so background G733 battery polls do not
+/// overwrite the color/effect shared with the mouse. If `cfg.effect` is `BatteryReactive`,
+/// falls back to `fallback` (if non-reactive) or `RgbEffect::Fixed`.
+pub fn sanitize_synced_rgb(mut cfg: RgbConfig, fallback: Option<&RgbConfig>) -> RgbConfig {
+    if cfg.effect == RgbEffect::BatteryReactive {
+        if let Some(fb) = fallback.filter(|f| f.effect != RgbEffect::BatteryReactive) {
+            cfg = fb.clone();
+        } else {
+            cfg.effect = RgbEffect::Fixed;
+        }
+    }
+    cfg.battery_reactive = false;
+    normalize_rgb_config(cfg)
+}
+
 /// Normalizes `enabled`, `brightness`, `speed`, and `battery_reactive` flags to match `cfg.effect`.
 pub fn normalize_rgb_config(mut cfg: RgbConfig) -> RgbConfig {
     cfg.speed = cfg.speed.clamp(1, 10);
@@ -146,5 +171,50 @@ mod tests {
             &fallback,
         );
         assert_eq!(normal, fallback);
+    }
+
+    #[test]
+    fn speed_to_period_ms_clamps_and_decreases_monotonically() {
+        assert_eq!(speed_to_period_ms(0), 10_000);
+        assert_eq!(speed_to_period_ms(1), 10_000);
+        assert_eq!(speed_to_period_ms(5), 6_000);
+        assert_eq!(speed_to_period_ms(10), 1_000);
+        assert_eq!(speed_to_period_ms(255), 1_000);
+
+        for s in 1..10 {
+            assert!(speed_to_period_ms(s) > speed_to_period_ms(s + 1));
+        }
+    }
+
+    #[test]
+    fn sanitize_synced_rgb_clears_battery_reactive_and_handles_fallback() {
+        let reactive = RgbConfig {
+            enabled: true,
+            effect: RgbEffect::BatteryReactive,
+            color_hex: "#00FF00".into(),
+            speed: 5,
+            battery_reactive: true,
+            brightness: 80,
+            sync_zones: true,
+            secondary_color_hex: None,
+        };
+        let fallback = RgbConfig {
+            enabled: true,
+            effect: RgbEffect::Cycle,
+            color_hex: "#FF2A54".into(),
+            speed: 8,
+            battery_reactive: false,
+            brightness: 90,
+            sync_zones: true,
+            secondary_color_hex: None,
+        };
+
+        let with_fb = sanitize_synced_rgb(reactive.clone(), Some(&fallback));
+        assert_eq!(with_fb.effect, RgbEffect::Cycle);
+        assert!(!with_fb.battery_reactive);
+
+        let without_fb = sanitize_synced_rgb(reactive, None);
+        assert_eq!(without_fb.effect, RgbEffect::Fixed);
+        assert!(!without_fb.battery_reactive);
     }
 }

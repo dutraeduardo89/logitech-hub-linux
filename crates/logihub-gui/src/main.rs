@@ -14,7 +14,7 @@ use logihub_core::ipc::{
     IpcCommand, IpcPayload, IpcRequest, default_socket_path, send_ipc_request,
     subscribe_ipc_gui_events,
 };
-use logihub_core::models::DeviceStatus;
+use logihub_core::models::{AutoProfileSettings, DeviceStatus};
 use serde::Serialize;
 use tauri::{Emitter, Manager};
 
@@ -288,6 +288,25 @@ async fn set_startup_enabled(enabled: bool) -> Result<bool, String> {
     .map_err(|e| format!("startup task failed: {e}"))?
 }
 
+/// Validates, persists (`0600`), and pushes updated Auto-Profile Switching rules to the daemon.
+#[tauri::command]
+async fn update_auto_profile_settings(settings: AutoProfileSettings) -> Result<String, String> {
+    dispatch_ipc(IpcCommand::UpdateAutoProfileSettings { settings }).await
+}
+
+/// Enables or disables cross-device LIGHTSYNC RGB synchronization on the active profile.
+#[tauri::command]
+async fn set_sync_lightsync_devices(
+    enabled: bool,
+    source_device: Option<String>,
+) -> Result<String, String> {
+    dispatch_ipc(IpcCommand::SetSyncLightsyncDevices {
+        enabled,
+        source_device,
+    })
+    .await
+}
+
 fn focus_main_window(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
@@ -374,7 +393,9 @@ fn main() {
             import_config_toml,
             import_config_from_file,
             get_startup_status,
-            set_startup_enabled
+            set_startup_enabled,
+            update_auto_profile_settings,
+            set_sync_lightsync_devices
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Logitech Hub Linux GUI");

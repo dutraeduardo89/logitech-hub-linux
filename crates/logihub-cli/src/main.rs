@@ -16,7 +16,7 @@ use logihub_core::models::{BatteryState, ChargingState, RgbConfig, RgbEffect};
     version,
     about = "Logitech Hub Linux — manage G733 headset, G403 HERO mouse, audio, RGB, and profiles",
     long_about = "Logitech Hub Linux CLI communicates with logihub-daemon over a Unix socket to inspect battery telemetry, control PipeWire audio/mic, configure DPI/buttons, and manage RGB lighting.",
-    after_help = "Examples:\n  logihub status\n  logihub battery\n  logihub audio volume 65\n  logihub led g733 --effect breathing --color \"#FFAA00\" --speed 6\n  logihub dpi 800\n  logihub profile load gaming"
+    after_help = "Examples:\n  logihub status\n  logihub battery\n  logihub audio volume 65\n  logihub led g733 --effect breathing --color \"#FFAA00\" --brightness 80 --speed 6\n  logihub led all --effect cycle --brightness 90 --speed 7 --json\n  logihub led --sync-devices true --json\n  logihub dpi 800\n  logihub profile load gaming"
 )]
 struct Cli {
     /// Override the daemon Unix socket path.
@@ -42,19 +42,26 @@ enum Command {
         #[command(subcommand)]
         action: AudioAction,
     },
-    /// Quick shortcut to configure RGB lighting on `g733`, `g403`, or `all`/`sync`.
+    /// Quick shortcut to configure RGB lighting (`led`/`rgb`) on `g733`, `g403`, or `all`/`sync`.
+    #[command(alias = "rgb")]
     Led {
-        /// Target device (`g733`, `g403`, `all`, or `sync`).
-        device: String,
+        /// Target device (`g733`, `g403`, `all`, or `sync`), or optional reference device with `--sync-devices`.
+        device: Option<String>,
         /// Lighting effect (`fixed`, `breathing`, `cycle`, `battery_reactive`, `off`).
         #[arg(long)]
-        effect: String,
+        effect: Option<String>,
         /// Hexadecimal color (e.g. `#00B4D8`).
         #[arg(long)]
         color: Option<String>,
+        /// Lighting brightness percentage (0-100).
+        #[arg(long, default_value_t = 100)]
+        brightness: u8,
         /// Animation speed (1-10).
         #[arg(long, default_value_t = 5)]
         speed: u8,
+        /// Enable (`true`) or disable (`false`) persistent cross-device LIGHTSYNC sync.
+        #[arg(long)]
+        sync_devices: Option<bool>,
     },
     /// Quick shortcut to set G403 HERO active DPI.
     Dpi {
@@ -140,6 +147,8 @@ enum G733Action {
         effect: String,
         #[arg(long)]
         color: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        brightness: u8,
         #[arg(long, default_value_t = 5)]
         speed: u8,
     },
@@ -171,6 +180,8 @@ enum G403Action {
         effect: String,
         #[arg(long)]
         color: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        brightness: u8,
         #[arg(long, default_value_t = 5)]
         speed: u8,
     },
@@ -220,18 +231,21 @@ fn build_rgb_command(
     device: &str,
     effect: &str,
     color: Option<String>,
+    brightness: u8,
     speed: u8,
 ) -> Result<IpcCommand, String> {
     let parsed_effect = parse_effect(effect)?;
+    let clamped_brightness = brightness.min(100);
     let defaults = RgbConfig::default();
     Ok(IpcCommand::SetRgb {
         device: device.to_string(),
         config: RgbConfig {
-            enabled: parsed_effect != RgbEffect::Off,
+            enabled: parsed_effect != RgbEffect::Off && clamped_brightness > 0,
             effect: parsed_effect,
             color_hex: color.unwrap_or(defaults.color_hex),
             speed: speed.clamp(1, 10),
             battery_reactive: parsed_effect == RgbEffect::BatteryReactive,
+            brightness: clamped_brightness,
             ..defaults
         },
     })
@@ -245,8 +259,34 @@ fn resolve_command(command: Command) -> Result<LocalOrIpc, String> {
             device,
             effect,
             color,
+            brightness,
             speed,
-        } => build_rgb_command(&device, &effect, color, speed)?,
+            sync_devices,
+        } => {
+            if let Some(enabled) = sync_devices {
+                let source_device = device.and_then(|d| {
+                    let norm = d.trim().to_ascii_lowercase();
+                    if norm == "all" || norm == "sync" || norm.is_empty() {
+                        None
+                    } else {
+                        Some(norm)
+                    }
+                });
+                IpcCommand::SetSyncLightsyncDevices {
+                    enabled,
+                    source_device,
+                }
+            } else {
+                let target = device.ok_or_else(|| {
+                    "missing device (`g733`, `g403`, `all`, or `sync`) or `--sync-devices <true|false>`".to_string()
+                })?;
+                let ef = effect.ok_or_else(|| {
+                    "missing `--effect` (`fixed`, `breathing`, `cycle`, `battery_reactive`, `off`)"
+                        .to_string()
+                })?;
+                build_rgb_command(&target, &ef, color, brightness, speed)?
+            }
+        }
         Command::Dpi { dpi } => IpcCommand::SetG403Dpi { dpi },
         Command::Audio { action } => match action {
             AudioAction::Volume { percent } => IpcCommand::SetOutputVolume { volume: percent },
@@ -274,9 +314,10 @@ fn resolve_command(command: Command) -> Result<LocalOrIpc, String> {
                 G733Action::Led {
                     effect,
                     color,
+                    brightness,
                     speed,
                 },
-        } => build_rgb_command("g733", &effect, color, speed)?,
+        } => build_rgb_command("g733", &effect, color, brightness, speed)?,
         Command::G403 {
             action: G403Action::Dpi { dpi },
         } => IpcCommand::SetG403Dpi { dpi },
@@ -297,9 +338,10 @@ fn resolve_command(command: Command) -> Result<LocalOrIpc, String> {
                 G403Action::Led {
                     effect,
                     color,
+                    brightness,
                     speed,
                 },
-        } => build_rgb_command("g403", &effect, color, speed)?,
+        } => build_rgb_command("g403", &effect, color, brightness, speed)?,
         Command::Profile {
             action: ProfileAction::List,
         } => IpcCommand::ListProfiles,
@@ -378,6 +420,14 @@ fn print_payload(payload: &IpcPayload) {
         IpcPayload::Battery(battery) => print_battery(battery),
         IpcPayload::Status(status) => {
             println!("Active profile: {}", status.active_profile);
+            println!(
+                "LIGHTSYNC Sync: {}",
+                if status.sync_lightsync_devices {
+                    "on"
+                } else {
+                    "off"
+                }
+            );
             println!(
                 "G733: {}",
                 if status.g733.connected {
@@ -818,5 +868,70 @@ mod tests {
         assert_eq!(v["ok"], false);
         assert_eq!(v["code"], "daemon_unavailable");
         assert_eq!(v["error"], "socket not found");
+    }
+
+    #[test]
+    fn rgb_and_sync_cli_commands_parse_and_serialize_json_cleanly() {
+        let cli = parse_cli_from([
+            "logihub",
+            "rgb",
+            "all",
+            "--effect",
+            "breathing",
+            "--color",
+            "#FF2A54",
+            "--brightness",
+            "80",
+            "--speed",
+            "7",
+            "--json",
+        ])
+        .unwrap();
+        assert!(cli.json);
+        let LocalOrIpc::Ipc(cmd) = resolve_command(cli.command).unwrap() else {
+            panic!("expected IPC command");
+        };
+        assert_eq!(
+            cmd,
+            IpcCommand::SetRgb {
+                device: "all".into(),
+                config: RgbConfig {
+                    enabled: true,
+                    effect: RgbEffect::Breathing,
+                    color_hex: "#FF2A54".into(),
+                    speed: 7,
+                    battery_reactive: false,
+                    brightness: 80,
+                    sync_zones: true,
+                    secondary_color_hex: None,
+                },
+            }
+        );
+
+        let sync_cli =
+            parse_cli_from(["logihub", "led", "g403", "--sync-devices", "true", "--json"]).unwrap();
+        assert!(sync_cli.json);
+        let LocalOrIpc::Ipc(sync_cmd) = resolve_command(sync_cli.command).unwrap() else {
+            panic!("expected IPC command");
+        };
+        assert_eq!(
+            sync_cmd,
+            IpcCommand::SetSyncLightsyncDevices {
+                enabled: true,
+                source_device: Some("g403".into()),
+            }
+        );
+
+        let status = DeviceStatus {
+            active_profile: "gaming".into(),
+            sync_lightsync_devices: true,
+            ..Default::default()
+        };
+        let json_out =
+            format_json_payload(&IpcPayload::Status(Box::new(status)), None, None).unwrap();
+        assert_no_ansi(&json_out);
+        let parsed = parse_json(&json_out);
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["data"]["sync_lightsync_devices"], true);
     }
 }
