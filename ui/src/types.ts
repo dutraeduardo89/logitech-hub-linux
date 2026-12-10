@@ -39,6 +39,7 @@ export interface BatteryState {
   voltage_mv: number | null;
   charging: ChargingState;
   estimated_minutes: number | null;
+  estimated_charge_minutes?: number | null;
 }
 
 export interface RgbConfig {
@@ -225,7 +226,9 @@ export function formatTimeToFull(minutes: number | null): string {
 export function formatBatteryStatus(battery: BatteryState): string {
   if (battery.charging === "full") return "Fully Charged";
   if (battery.charging === "charging") {
-    return formatTimeToFull(battery.estimated_minutes);
+    return formatTimeToFull(
+      battery.estimated_charge_minutes ?? battery.estimated_minutes
+    );
   }
   return formatRemainingTime(battery.estimated_minutes);
 }
@@ -262,6 +265,7 @@ export const DEFAULT_DEVICE_STATUS: DeviceStatus = {
       voltage_mv: null,
       charging: "unknown",
       estimated_minutes: null,
+      estimated_charge_minutes: null,
     },
     sidetone: null,
     inactive_timeout_min: null,

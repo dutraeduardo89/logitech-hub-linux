@@ -664,10 +664,14 @@ pub const HIDPP20_BUTTON_HID_TYPE_NOOP: u8 = 0x00;
 pub const HIDPP20_BUTTON_HID_TYPE_MOUSE: u8 = 0x01;
 /// HID++ 2.0 `0x8100` device-special action category (`HIDPP20_BUTTON_SPECIAL`).
 pub const HIDPP20_BUTTON_SPECIAL: u8 = 0x90;
-/// HID++ 2.0 `0x8100` special subtype for DPI cycle up (`HIDPP20_BUTTON_SPECIAL_NEXT_DPI`).
-pub const HIDPP20_BUTTON_SPECIAL_NEXT_DPI: u8 = 0x03;
+/// HID++ 2.0 `0x8100` special subtype for DPI up (`HIDPP20_BUTTON_SPECIAL_DPI_UP`).
+pub const HIDPP20_BUTTON_SPECIAL_DPI_UP: u8 = 0x03;
 /// HID++ 2.0 `0x8100` special subtype for DPI cycle down (`HIDPP20_BUTTON_SPECIAL_PREV_DPI`).
 pub const HIDPP20_BUTTON_SPECIAL_PREV_DPI: u8 = 0x04;
+/// HID++ 2.0 `0x8100` special subtype for DPI cycle up (`HIDPP20_BUTTON_SPECIAL_NEXT_DPI` on G403 HERO).
+pub const HIDPP20_BUTTON_SPECIAL_NEXT_DPI: u8 = 0x05;
+/// HID++ 2.0 `0x8100` alternate special subtype for DPI cycle down.
+pub const HIDPP20_BUTTON_SPECIAL_CYCLE_DOWN: u8 = 0x06;
 /// Legacy `0x8100` disabled button marker (`HIDPP20_BUTTON_DISABLED`).
 pub const HIDPP20_BUTTON_DISABLED: u8 = 0xFF;
 
@@ -692,7 +696,7 @@ pub fn crc16_ccitt(data: &[u8]) -> u16 {
 
 /// Validates and encodes a canonical button action into its 4-byte `0x8100` onboard binding.
 ///
-/// Mouse button masks (`button 1`..`button 5`) are encoded as a little-endian `u16` bitmask
+/// Mouse button masks (`button 1`..`button 5`) are encoded as a big-endian `u16` bitmask
 /// `1 << (btn - 1)` at bytes `2..4` under `[0x80, 0x01, ..]`. Disabled bindings emit
 /// `[0x80, 0x00, 0x00, 0x00]` rather than `[0x00, ..]` so firmware never misreads them as macros.
 pub fn encode_onboard_button_binding(action: &str) -> Result<[u8; 4], LogiHubError> {
@@ -724,12 +728,12 @@ pub fn encode_onboard_button_binding(action: &str) -> Result<[u8; 4], LogiHubErr
                     LogiHubError::Unsupported(format!("unsupported button action '{action}'"))
                 })?;
             let mask = 1u16 << (num - 1);
-            let [lo, hi] = mask.to_le_bytes();
+            let [hi, lo] = mask.to_be_bytes();
             Ok([
                 HIDPP20_BUTTON_HID_TYPE,
                 HIDPP20_BUTTON_HID_TYPE_MOUSE,
-                lo,
                 hi,
+                lo,
             ])
         }
     }
@@ -743,10 +747,10 @@ pub fn decode_onboard_button_binding(raw: [u8; 4]) -> String {
         [
             HIDPP20_BUTTON_HID_TYPE,
             HIDPP20_BUTTON_HID_TYPE_MOUSE,
-            lo,
             hi,
+            lo,
         ] => {
-            let mask = u16::from_le_bytes([lo, hi]);
+            let mask = u16::from_be_bytes([hi, lo]);
             if mask != 0 && mask.is_power_of_two() {
                 format!("button {}", mask.trailing_zeros() + 1)
             } else {
@@ -755,13 +759,13 @@ pub fn decode_onboard_button_binding(raw: [u8; 4]) -> String {
         }
         [
             HIDPP20_BUTTON_SPECIAL,
-            HIDPP20_BUTTON_SPECIAL_NEXT_DPI,
+            HIDPP20_BUTTON_SPECIAL_NEXT_DPI | HIDPP20_BUTTON_SPECIAL_DPI_UP,
             _,
             _,
         ] => "dpi_cycle_up".to_string(),
         [
             HIDPP20_BUTTON_SPECIAL,
-            HIDPP20_BUTTON_SPECIAL_PREV_DPI,
+            HIDPP20_BUTTON_SPECIAL_PREV_DPI | HIDPP20_BUTTON_SPECIAL_CYCLE_DOWN,
             _,
             _,
         ] => "dpi_cycle_down".to_string(),
@@ -1032,8 +1036,25 @@ impl<T: HidppAsyncTransport> HidppClient<T> {
         };
 
         if self.resolve_feature(FEATURE_RGB_EFFECTS).await.is_ok() {
-            self.set_rgb_8071(&normalized, effect, primary_rgb, secondary_rgb)
+            match self
+                .set_rgb_8071(&normalized, effect, primary_rgb, secondary_rgb)
                 .await
+            {
+                Ok(()) => Ok(()),
+                Err(err) if is_hidpp_unsupported_fn_error(&err) => {
+                    if self
+                        .resolve_feature(FEATURE_COLOR_LED_EFFECTS)
+                        .await
+                        .is_ok()
+                    {
+                        self.set_rgb_8070(&normalized, effect, primary_rgb, secondary_rgb)
+                            .await
+                    } else {
+                        Err(err)
+                    }
+                }
+                Err(err) => Err(err),
+            }
         } else if self
             .resolve_feature(FEATURE_COLOR_LED_EFFECTS)
             .await
@@ -1060,21 +1081,41 @@ impl<T: HidppAsyncTransport> HidppClient<T> {
             .await?;
         let zones = info[6].clamp(1, 2);
 
-        // Request software lighting control best-effort (`fn 5`); ignore if unsupported.
-        let _ = self
+        // Request software lighting control (`fn 5`) before applying cluster effects.
+        // Fall back to `[0x01]` on invalid-argument (`0x02`/`0x03`) and ignore only when
+        // `fn 5` itself is unsupported (`0x06`/`0x08`); surface all other protocol errors.
+        if let Err(err) = self
             .call_feature(FEATURE_RGB_EFFECTS, 5, &[0x01, 0x01])
-            .await;
+            .await
+        {
+            if is_hidpp_invalid_argument_error(&err) {
+                if let Err(err2) = self.call_feature(FEATURE_RGB_EFFECTS, 5, &[0x01]).await
+                    && !is_hidpp_unsupported_fn_error(&err2)
+                {
+                    return Err(err2);
+                }
+            } else if !is_hidpp_unsupported_fn_error(&err) {
+                return Err(err);
+            }
+        }
 
         for zone in 0..zones {
             let zone_rgb = if zone == 1 { secondary } else { primary };
-            let params = build_8071_cluster_effect_params(
+            let mut params = build_8071_cluster_effect_params(
                 zone,
                 effect,
                 zone_rgb,
                 config.speed,
                 config.brightness,
             );
-            self.call_feature(FEATURE_RGB_EFFECTS, 1, &params).await?;
+            if let Err(err) = self.call_feature(FEATURE_RGB_EFFECTS, 1, &params).await {
+                if is_hidpp_invalid_argument_error(&err) {
+                    params[12] = 0x00;
+                    self.call_feature(FEATURE_RGB_EFFECTS, 1, &params).await?;
+                } else {
+                    return Err(err);
+                }
+            }
         }
         Ok(())
     }
@@ -1089,6 +1130,15 @@ impl<T: HidppAsyncTransport> HidppClient<T> {
         let info = self.call_feature(FEATURE_COLOR_LED_EFFECTS, 0, &[]).await?;
         let zones = info[4].clamp(1, 2);
 
+        // Request software control (`fn 8`) best-effort; ignore only unsupported function IDs.
+        if let Err(err) = self
+            .call_feature(FEATURE_COLOR_LED_EFFECTS, 8, &[0x01])
+            .await
+            && !is_hidpp_unsupported_fn_error(&err)
+        {
+            return Err(err);
+        }
+
         for zone in 0..zones {
             let zone_rgb = if zone == 1 { secondary } else { primary };
             let mut params = build_g733_led_params_with_brightness(
@@ -1098,14 +1148,17 @@ impl<T: HidppAsyncTransport> HidppClient<T> {
                 config.speed,
                 config.brightness,
             );
-            if self
+            if let Err(err) = self
                 .call_feature(FEATURE_COLOR_LED_EFFECTS, 3, &params)
                 .await
-                .is_err()
             {
-                params[12] = 0x00;
-                self.call_feature(FEATURE_COLOR_LED_EFFECTS, 3, &params)
-                    .await?;
+                if is_hidpp_invalid_argument_error(&err) {
+                    params[12] = 0x00;
+                    self.call_feature(FEATURE_COLOR_LED_EFFECTS, 3, &params)
+                        .await?;
+                } else {
+                    return Err(err);
+                }
             }
         }
         Ok(())
@@ -1422,7 +1475,25 @@ impl<T: HidppAsyncTransport> HidppClient<T> {
     }
 }
 
+fn is_hidpp_invalid_argument_error(err: &LogiHubError) -> bool {
+    matches!(err, LogiHubError::Hardware(msg) if msg.contains("error 0x02") || msg.contains("error 0x03"))
+}
+
+fn is_hidpp_unsupported_fn_error(err: &LogiHubError) -> bool {
+    matches!(err, LogiHubError::Unsupported(_))
+        || matches!(err, LogiHubError::Hardware(msg) if msg.contains("error 0x06") || msg.contains("error 0x08"))
+}
+
 /// Builds the 16-byte parameter payload for HID++ `0x8071` `setClusterEffect` (`fn 1`).
+///
+/// Byte offsets follow `libratbag`'s Logitech HID++ 2.0 `0x8071` specification across both zones
+/// (`0` = logo, `1` = scroll wheel):
+/// - `Off` (`0x00`): `params[1] = 0x00`, zeroed effect bytes.
+/// - `Fixed` (`0x01`): `params[1] = 0x01`, `params[2..5] = [R, G, B]` scaled by brightness.
+/// - `Breathing` (`0x02`): `params[1] = 0x02`, `params[2..5] = [R, G, B]`, `params[5..7] = period_ms` BE,
+///   `params[7] = 0x00` (waveform), `params[8] = brightness` (`1..=100`).
+/// - `Color Cycle` (`0x03`): `params[1] = 0x03`, `params[2..7] = [0; 5]` padding,
+///   `params[7..9] = period_ms` BE, `params[9] = brightness` (`1..=100`).
 pub fn build_8071_cluster_effect_params(
     cluster: u8,
     effect: RgbEffect,
@@ -1436,6 +1507,7 @@ pub fn build_8071_cluster_effect_params(
     let clamped_bright = brightness.min(100);
     if clamped_bright == 0 || effect == RgbEffect::Off {
         params[1] = 0x00;
+        params[12] = 0x01;
         return params;
     }
 
@@ -1454,18 +1526,20 @@ pub fn build_8071_cluster_effect_params(
         }
         RgbEffect::Breathing => {
             params[1] = 0x02;
-            params[2] = scaled.0;
-            params[3] = scaled.1;
-            params[4] = scaled.2;
+            params[2] = rgb.0;
+            params[3] = rgb.1;
+            params[4] = rgb.2;
             params[5] = p_hi;
             params[6] = p_lo;
-            params[7] = clamped_bright.clamp(1, 100);
+            params[7] = 0x00; // waveform = 0x00 (smooth sine pulse)
+            params[8] = clamped_bright.clamp(1, 100);
         }
         RgbEffect::Cycle => {
             params[1] = 0x03;
-            params[5] = p_hi;
-            params[6] = p_lo;
-            params[7] = clamped_bright.clamp(1, 100);
+            // params[2..7] remain 0x00 (5 padding bytes before period_ms BE)
+            params[7] = p_hi;
+            params[8] = p_lo;
+            params[9] = clamped_bright.clamp(1, 100);
         }
     }
 
@@ -1720,6 +1794,7 @@ mod tests {
         t2.push_frame(0x00, 0x0a, &[0x00, 0x00, 0x00]); // 0x8071 missing
         t2.push_frame(0x00, 0x0a, &[0x08, 0x00, 0x00]); // 0x8070 -> 0x08
         t2.push_frame(0x08, 0x0a, &[0x01]); // 1 zone
+        t2.push_frame(0x08, 0x8a, &[]); // setSwControl
         t2.push_frame(0x08, 0x3a, &[]); // setZoneEffect Off
 
         let mut c2 = HidppClient::new(t2.clone(), G403_HIDPP_TARGET);
@@ -1730,8 +1805,8 @@ mod tests {
         .await
         .unwrap();
         let reqs2 = t2.requests();
-        assert_eq!(reqs2[3].1, 0x08);
-        assert_eq!(reqs2[3].3[1], 0x00);
+        assert_eq!(reqs2[4].1, 0x08);
+        assert_eq!(reqs2[4].3[1], 0x00);
     }
 
     #[tokio::test]
@@ -1817,15 +1892,15 @@ mod tests {
 
         assert_eq!(
             encode_onboard_button_binding("button 1").unwrap(),
-            [0x80, 0x01, 0x01, 0x00]
+            [0x80, 0x01, 0x00, 0x01]
         );
         assert_eq!(
             encode_onboard_button_binding("Button 5").unwrap(),
-            [0x80, 0x01, 0x10, 0x00]
+            [0x80, 0x01, 0x00, 0x10]
         );
         assert_eq!(
             encode_onboard_button_binding("dpi_cycle_up").unwrap(),
-            [0x90, 0x03, 0x00, 0x00]
+            [0x90, 0x05, 0x00, 0x00]
         );
         assert_eq!(
             encode_onboard_button_binding("resolution-cycle-down").unwrap(),
@@ -1837,12 +1912,16 @@ mod tests {
         );
 
         assert_eq!(
-            decode_onboard_button_binding([0x80, 0x01, 0x01, 0x00]),
+            decode_onboard_button_binding([0x80, 0x01, 0x00, 0x01]),
             "button 1"
         );
         assert_eq!(
-            decode_onboard_button_binding([0x80, 0x01, 0x10, 0x00]),
+            decode_onboard_button_binding([0x80, 0x01, 0x00, 0x10]),
             "button 5"
+        );
+        assert_eq!(
+            decode_onboard_button_binding([0x90, 0x05, 0x00, 0x00]),
+            "dpi_cycle_up"
         );
         assert_eq!(
             decode_onboard_button_binding([0x90, 0x03, 0x00, 0x00]),
@@ -1873,18 +1952,18 @@ mod tests {
     #[test]
     fn patch_onboard_buttons_enforces_crc_bounds_and_noop_diff() {
         let defaults = [
-            [0x80, 0x01, 0x01, 0x00],
-            [0x80, 0x01, 0x02, 0x00],
-            [0x80, 0x01, 0x04, 0x00],
-            [0x80, 0x01, 0x08, 0x00],
-            [0x80, 0x01, 0x10, 0x00],
-            [0x90, 0x03, 0x00, 0x00],
+            [0x80, 0x01, 0x00, 0x01],
+            [0x80, 0x01, 0x00, 0x02],
+            [0x80, 0x01, 0x00, 0x04],
+            [0x80, 0x01, 0x00, 0x08],
+            [0x80, 0x01, 0x00, 0x10],
+            [0x90, 0x05, 0x00, 0x00],
         ];
         let mut sector = build_valid_sector(64, &defaults);
 
         // No-op returns Ok(false)
         assert!(
-            !patch_onboard_buttons_in_sector(&mut sector, 6, &[(5, [0x90, 0x03, 0x00, 0x00])])
+            !patch_onboard_buttons_in_sector(&mut sector, 6, &[(5, [0x90, 0x05, 0x00, 0x00])])
                 .unwrap()
         );
 
@@ -1920,12 +1999,12 @@ mod tests {
         let sector = build_valid_sector(
             64,
             &[
-                [0x80, 0x01, 0x01, 0x00],
-                [0x80, 0x01, 0x02, 0x00],
-                [0x80, 0x01, 0x04, 0x00],
-                [0x80, 0x01, 0x08, 0x00],
-                [0x80, 0x01, 0x10, 0x00],
-                [0x90, 0x03, 0x00, 0x00],
+                [0x80, 0x01, 0x00, 0x01],
+                [0x80, 0x01, 0x00, 0x02],
+                [0x80, 0x01, 0x00, 0x04],
+                [0x80, 0x01, 0x00, 0x08],
+                [0x80, 0x01, 0x00, 0x10],
+                [0x90, 0x05, 0x00, 0x00],
             ],
         );
 
@@ -2013,5 +2092,98 @@ mod tests {
         let err = client.read_onboard_buttons().await.unwrap_err();
         assert!(matches!(err, LogiHubError::Unsupported(msg) if msg.contains("host mode")));
         assert_eq!(transport.requests().len(), 4);
+    }
+
+    #[test]
+    fn g403_buttons_1_to_5_and_dpi_cycle_up_roundtrip_big_endian() {
+        let hw_bytes: [([u8; 4], &str); 6] = [
+            ([0x80, 0x01, 0x00, 0x01], "button 1"),
+            ([0x80, 0x01, 0x00, 0x02], "button 2"),
+            ([0x80, 0x01, 0x00, 0x04], "button 3"),
+            ([0x80, 0x01, 0x00, 0x08], "button 4"),
+            ([0x80, 0x01, 0x00, 0x10], "button 5"),
+            ([0x90, 0x05, 0x00, 0x00], "dpi_cycle_up"),
+        ];
+        for (raw, expected) in hw_bytes {
+            let decoded = decode_onboard_button_binding(raw);
+            assert_eq!(decoded, expected);
+            let re_encoded = encode_onboard_button_binding(&decoded).unwrap();
+            assert_eq!(re_encoded, raw);
+        }
+    }
+
+    #[test]
+    fn rgb_8071_cluster_payloads_match_spec_across_both_zones() {
+        for zone in [0u8, 1u8] {
+            let off = build_8071_cluster_effect_params(zone, RgbEffect::Off, (255, 0, 0), 5, 100);
+            assert_eq!(off[0], zone);
+            assert_eq!(off[1], 0x00);
+            assert_eq!(&off[2..12], &[0u8; 10]);
+            assert_eq!(off[12], 0x01);
+
+            let zero_bright =
+                build_8071_cluster_effect_params(zone, RgbEffect::Cycle, (255, 255, 255), 5, 0);
+            assert_eq!(zero_bright[0], zone);
+            assert_eq!(zero_bright[1], 0x00);
+            assert_eq!(zero_bright[12], 0x01);
+
+            let fixed =
+                build_8071_cluster_effect_params(zone, RgbEffect::Fixed, (200, 100, 50), 5, 50);
+            assert_eq!(fixed[0], zone);
+            assert_eq!(fixed[1], 0x01);
+            assert_eq!(&fixed[2..5], &[100, 50, 25]);
+            assert_eq!(fixed[12], 0x01);
+
+            let breathing = build_8071_cluster_effect_params(
+                zone,
+                RgbEffect::Breathing,
+                (0x12, 0x34, 0x56),
+                6,
+                75,
+            );
+            assert_eq!(breathing[0], zone);
+            assert_eq!(breathing[1], 0x02);
+            assert_eq!(&breathing[2..5], &[0x12, 0x34, 0x56]);
+            assert_eq!(&breathing[5..7], &[0x13, 0x88]); // 5000 ms BE
+            assert_eq!(breathing[7], 0x00); // waveform = 0x00
+            assert_eq!(breathing[8], 75); // brightness 1..=100
+            assert_eq!(breathing[12], 0x01);
+
+            let cycle = build_8071_cluster_effect_params(zone, RgbEffect::Cycle, (0, 0, 0), 10, 60);
+            assert_eq!(cycle[0], zone);
+            assert_eq!(cycle[1], 0x03);
+            assert_eq!(&cycle[2..7], &[0u8; 5]); // 5 bytes padding
+            assert_eq!(&cycle[7..9], &[0x03, 0xE8]); // 1000 ms BE
+            assert_eq!(cycle[9], 60); // brightness (never 0)
+            assert_eq!(cycle[12], 0x01);
+        }
+    }
+
+    #[tokio::test]
+    async fn rgb_8071_propagates_hidpp_error_and_retries_control_mode() {
+        let t = MockHidppTransport::new();
+        t.push_frame(0x00, 0x0a, &[0x09, 0x00, 0x00]); // 0x8071 -> 0x09
+        t.push_frame(0x09, 0x0a, &[0xFF, 0x00, 0x02]); // 2 zones
+        t.push_err(LogiHubError::Hardware(
+            "HID++ 2.0 (0xff) error 0x02 (invalid argument) for feature 0x09 fn_sw 0x5a".into(),
+        ));
+        t.push_frame(0x09, 0x5a, &[]); // retry fn 5 with [0x01] succeeds
+        t.push_err(LogiHubError::Hardware(
+            "HID++ 2.0 (0xff) error 0x04 (hardware error) for feature 0x09 fn_sw 0x1a".into(),
+        ));
+
+        let mut client = HidppClient::new(t.clone(), G403_HIDPP_TARGET);
+        let cfg = RgbConfig {
+            enabled: true,
+            effect: RgbEffect::Cycle,
+            speed: 5,
+            brightness: 80,
+            ..RgbConfig::default()
+        };
+        let err = client.set_rgb(&cfg).await.unwrap_err();
+        assert!(matches!(err, LogiHubError::Hardware(msg) if msg.contains("0x04")));
+        let reqs = t.requests();
+        assert_eq!(reqs[2].3, vec![0x01, 0x01]);
+        assert_eq!(reqs[3].3, vec![0x01]);
     }
 }

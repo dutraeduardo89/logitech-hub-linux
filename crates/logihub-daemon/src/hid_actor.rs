@@ -3,14 +3,16 @@
 //! Serializes all synchronous HID++ 2.0 I/O off Tokio's `current_thread` runtime and keeps
 //! device handles open across polls/commands until disconnected, invalidated, or suspended.
 
+use std::sync::mpsc as std_mpsc;
 use std::thread;
+use std::time::Duration;
 
 use logihub_core::error::LogiHubError;
 use logihub_core::models::{BatteryState, RgbConfig};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info};
 
-use crate::g733::{G733Backend, G733RawBattery, HidapiG733Backend};
+use crate::g733::{G733AsyncEvent, G733Backend, G733RawBattery, HidapiG733Backend};
 use crate::hidpp20::HidapiRawTransport;
 
 /// Target descriptor for generic HID++ 2.0 devices (G403 HERO, future mice/keyboards).
@@ -58,6 +60,10 @@ pub trait G733ActorTransport: G733Backend + Send + 'static {
     ) -> Result<(), LogiHubError>;
     /// Probes wired USB-C (`046d:0ab6`) battery telemetry.
     fn poll_wired_battery(&mut self) -> Option<G733RawBattery>;
+    /// Drains any pending spontaneous asynchronous HID++ reports without blocking.
+    fn drain_async_events(&mut self) -> Vec<G733AsyncEvent> {
+        Vec::new()
+    }
     /// Drops any open `/dev/hidraw` handle and clears cached HID++ feature indices.
     fn invalidate(&mut self);
     /// Returns `true` when a persistent device handle is currently open.
@@ -136,7 +142,7 @@ enum ActorCmd {
 /// Clonable async handle to the dedicated persistent `/dev/hidraw` actor thread.
 #[derive(Clone)]
 pub struct HidActorHandle {
-    tx: mpsc::Sender<ActorCmd>,
+    tx: std_mpsc::Sender<ActorCmd>,
 }
 
 impl std::fmt::Debug for HidActorHandle {
@@ -147,23 +153,39 @@ impl std::fmt::Debug for HidActorHandle {
 
 impl HidActorHandle {
     /// Spawns the persistent `/dev/hidraw` actor backed by `hidapi`.
+    #[allow(dead_code)]
     pub fn spawn() -> Self {
-        Self::spawn_with_transport(HidapiG733Backend::new(), HidapiRawTransport::new())
+        Self::spawn_with_events().0
+    }
+
+    /// Spawns the persistent `/dev/hidraw` actor and returns a receiver for spontaneous G733 HID++ events.
+    pub fn spawn_with_events() -> (Self, mpsc::Receiver<G733AsyncEvent>) {
+        Self::spawn_with_transport_and_events(HidapiG733Backend::new(), HidapiRawTransport::new())
     }
 
     /// Spawns the actor with injectable transports for deterministic unit testing.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn spawn_with_transport<T: G733ActorTransport, R: HidppRawTransport>(
         g733: T,
         raw: R,
     ) -> Self {
-        let (tx, rx) = mpsc::channel(32);
+        Self::spawn_with_transport_and_events(g733, raw).0
+    }
+
+    /// Spawns the actor with injectable transports and a spontaneous G733 event receiver.
+    pub fn spawn_with_transport_and_events<T: G733ActorTransport, R: HidppRawTransport>(
+        g733: T,
+        raw: R,
+    ) -> (Self, mpsc::Receiver<G733AsyncEvent>) {
+        let (tx, rx) = std_mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel(32);
 
         thread::Builder::new()
             .name("logihub-hid-actor".into())
-            .spawn(move || actor_thread(g733, raw, rx))
+            .spawn(move || actor_thread(g733, raw, rx, event_tx))
             .expect("failed to spawn hid actor thread");
 
-        Self { tx }
+        (Self { tx }, event_rx)
     }
 
     /// Polls G733 battery, sidetone, and inactivity timeout on the persistent handle.
@@ -171,7 +193,6 @@ impl HidActorHandle {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(ActorCmd::PollG733(tx))
-            .await
             .map_err(|_| LogiHubError::Ipc("HID actor channel closed".into()))?;
         rx.await
             .map_err(|_| LogiHubError::Ipc("HID actor reply dropped".into()))?
@@ -182,7 +203,6 @@ impl HidActorHandle {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(ActorCmd::PollG733Battery(tx))
-            .await
             .map_err(|_| LogiHubError::Ipc("HID actor channel closed".into()))?;
         rx.await
             .map_err(|_| LogiHubError::Ipc("HID actor reply dropped".into()))?
@@ -191,7 +211,7 @@ impl HidActorHandle {
     /// Probes wired G733 (`046d:0ab6`) battery telemetry via the actor thread.
     pub async fn poll_g733_wired(&self) -> Option<G733RawBattery> {
         let (tx, rx) = oneshot::channel();
-        if self.tx.send(ActorCmd::PollG733Wired(tx)).await.is_err() {
+        if self.tx.send(ActorCmd::PollG733Wired(tx)).is_err() {
             return None;
         }
         rx.await.ok().flatten()
@@ -202,7 +222,6 @@ impl HidActorHandle {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(ActorCmd::SetG733Sidetone(level, tx))
-            .await
             .map_err(|_| LogiHubError::Ipc("HID actor channel closed".into()))?;
         rx.await
             .map_err(|_| LogiHubError::Ipc("HID actor reply dropped".into()))?
@@ -213,7 +232,6 @@ impl HidActorHandle {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(ActorCmd::SetG733InactiveTimeout(minutes, tx))
-            .await
             .map_err(|_| LogiHubError::Ipc("HID actor channel closed".into()))?;
         rx.await
             .map_err(|_| LogiHubError::Ipc("HID actor reply dropped".into()))?
@@ -228,7 +246,6 @@ impl HidActorHandle {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(ActorCmd::SetG733Rgb(config, battery, tx))
-            .await
             .map_err(|_| LogiHubError::Ipc("HID actor channel closed".into()))?;
         rx.await
             .map_err(|_| LogiHubError::Ipc("HID actor reply dropped".into()))?
@@ -252,7 +269,6 @@ impl HidActorHandle {
                 battery,
                 tx,
             ))
-            .await
             .is_err()
         {
             return vec!["HID actor channel closed".into()];
@@ -278,7 +294,6 @@ impl HidActorHandle {
                 params.to_vec(),
                 tx,
             ))
-            .await
             .map_err(|_| LogiHubError::Ipc("HID actor channel closed".into()))?;
         rx.await
             .map_err(|_| LogiHubError::Ipc("HID actor reply dropped".into()))?
@@ -287,7 +302,7 @@ impl HidActorHandle {
     /// Invalidates all open `/dev/hidraw` handles (called on `udev` topology changes).
     pub async fn invalidate_all(&self) {
         let (tx, rx) = oneshot::channel();
-        if self.tx.send(ActorCmd::InvalidateAll(tx)).await.is_ok() {
+        if self.tx.send(ActorCmd::InvalidateAll(tx)).is_ok() {
             let _ = rx.await;
         }
     }
@@ -295,12 +310,7 @@ impl HidActorHandle {
     /// Marks the system as suspending (`true`) or resumed (`false`), closing handles on sleep.
     pub async fn set_suspended(&self, suspended: bool) {
         let (tx, rx) = oneshot::channel();
-        if self
-            .tx
-            .send(ActorCmd::SetSuspended(suspended, tx))
-            .await
-            .is_ok()
-        {
+        if self.tx.send(ActorCmd::SetSuspended(suspended, tx)).is_ok() {
             let _ = rx.await;
         }
     }
@@ -308,11 +318,13 @@ impl HidActorHandle {
     /// Invalidates open handles and terminates the actor thread cleanly.
     pub async fn shutdown(&self) {
         let (tx, rx) = oneshot::channel();
-        if self.tx.send(ActorCmd::Shutdown(tx)).await.is_ok() {
+        if self.tx.send(ActorCmd::Shutdown(tx)).is_ok() {
             let _ = rx.await;
         }
     }
 }
+
+const ASYNC_DRAIN_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Dedicated OS-thread event loop that serializes all synchronous `/dev/hidraw` I/O.
 ///
@@ -322,115 +334,136 @@ impl HidActorHandle {
 fn actor_thread<T: G733ActorTransport, R: HidppRawTransport>(
     mut g733: T,
     mut raw: R,
-    mut rx: mpsc::Receiver<ActorCmd>,
+    rx: std_mpsc::Receiver<ActorCmd>,
+    event_tx: mpsc::Sender<G733AsyncEvent>,
 ) {
     let mut suspended = false;
 
-    while let Some(cmd) = rx.blocking_recv() {
-        match cmd {
-            ActorCmd::PollG733(reply) => {
-                let result = if suspended {
-                    Err(LogiHubError::Hardware("system is suspending".into()))
-                } else {
-                    handle_poll_g733(&mut g733)
-                };
-                let _ = reply.send(result);
-            }
-            ActorCmd::PollG733Battery(reply) => {
-                let result = if suspended {
-                    Err(LogiHubError::Hardware("system is suspending".into()))
-                } else {
-                    run_g733_op(&mut g733, |d| d.poll_battery())
-                };
-                let _ = reply.send(result);
-            }
-            ActorCmd::PollG733Wired(reply) => {
-                let result = if suspended {
-                    None
-                } else {
-                    g733.poll_wired_battery()
-                };
-                let _ = reply.send(result);
-            }
-            ActorCmd::SetG733Sidetone(level, reply) => {
-                let result = if suspended {
-                    Err(LogiHubError::Hardware("system is suspending".into()))
-                } else {
-                    run_g733_op(&mut g733, |d| d.set_sidetone(level))
-                };
-                let _ = reply.send(result);
-            }
-            ActorCmd::SetG733InactiveTimeout(minutes, reply) => {
-                let result = if suspended {
-                    Err(LogiHubError::Hardware("system is suspending".into()))
-                } else {
-                    run_g733_op(&mut g733, |d| d.set_inactive_timeout(minutes))
-                };
-                let _ = reply.send(result);
-            }
-            ActorCmd::SetG733Rgb(config, battery, reply) => {
-                let result = if suspended {
-                    Err(LogiHubError::Hardware("system is suspending".into()))
-                } else {
-                    run_g733_op(&mut g733, |d| d.set_rgb(&config, battery.as_ref()))
-                };
-                let _ = reply.send(result);
-            }
-            ActorCmd::ApplyG733Profile(sidetone, timeout, rgb, battery, reply) => {
-                let mut warnings = Vec::new();
-                if suspended {
-                    warnings.push("system is suspending".into());
-                } else {
-                    if let Err(err) = run_g733_op(&mut g733, |d| d.set_sidetone(sidetone)) {
-                        warnings.push(format!("G733 sidetone: {err}"));
+    loop {
+        match rx.recv_timeout(ASYNC_DRAIN_INTERVAL) {
+            Ok(cmd) => {
+                let mut should_break = false;
+                match cmd {
+                    ActorCmd::PollG733(reply) => {
+                        let result = if suspended {
+                            Err(LogiHubError::Hardware("system is suspending".into()))
+                        } else {
+                            handle_poll_g733(&mut g733)
+                        };
+                        let _ = reply.send(result);
                     }
-                    if let Err(err) = run_g733_op(&mut g733, |d| d.set_inactive_timeout(timeout)) {
-                        warnings.push(format!("G733 inactive_timeout: {err}"));
+                    ActorCmd::PollG733Battery(reply) => {
+                        let result = if suspended {
+                            Err(LogiHubError::Hardware("system is suspending".into()))
+                        } else {
+                            run_g733_op(&mut g733, |d| d.poll_battery())
+                        };
+                        let _ = reply.send(result);
                     }
-                    if let Err(err) = run_g733_op(&mut g733, |d| d.set_rgb(&rgb, battery.as_ref()))
-                    {
-                        warnings.push(format!("G733 LEDs: {err}"));
+                    ActorCmd::PollG733Wired(reply) => {
+                        let result = if suspended {
+                            None
+                        } else {
+                            g733.poll_wired_battery()
+                        };
+                        let _ = reply.send(result);
                     }
-                }
-                let _ = reply.send(warnings);
-            }
-            ActorCmd::ExchangeHidpp(target, feature_idx, fn_sw, params, reply) => {
-                let result = if suspended {
-                    Err(LogiHubError::Hardware("system is suspending".into()))
-                } else {
-                    match raw.exchange(target, feature_idx, fn_sw, &params) {
-                        Ok(frame) => Ok(frame),
-                        Err(
-                            err @ (LogiHubError::Hardware(_) | LogiHubError::DeviceNotFound(_)),
-                        ) => {
-                            raw.invalidate(Some(target));
-                            Err(err)
+                    ActorCmd::SetG733Sidetone(level, reply) => {
+                        let result = if suspended {
+                            Err(LogiHubError::Hardware("system is suspending".into()))
+                        } else {
+                            run_g733_op(&mut g733, |d| d.set_sidetone(level))
+                        };
+                        let _ = reply.send(result);
+                    }
+                    ActorCmd::SetG733InactiveTimeout(minutes, reply) => {
+                        let result = if suspended {
+                            Err(LogiHubError::Hardware("system is suspending".into()))
+                        } else {
+                            run_g733_op(&mut g733, |d| d.set_inactive_timeout(minutes))
+                        };
+                        let _ = reply.send(result);
+                    }
+                    ActorCmd::SetG733Rgb(config, battery, reply) => {
+                        let result = if suspended {
+                            Err(LogiHubError::Hardware("system is suspending".into()))
+                        } else {
+                            run_g733_op(&mut g733, |d| d.set_rgb(&config, battery.as_ref()))
+                        };
+                        let _ = reply.send(result);
+                    }
+                    ActorCmd::ApplyG733Profile(sidetone, timeout, rgb, battery, reply) => {
+                        let mut warnings = Vec::new();
+                        if suspended {
+                            warnings.push("system is suspending".into());
+                        } else {
+                            if let Err(err) = run_g733_op(&mut g733, |d| d.set_sidetone(sidetone)) {
+                                warnings.push(format!("G733 sidetone: {err}"));
+                            }
+                            if let Err(err) =
+                                run_g733_op(&mut g733, |d| d.set_inactive_timeout(timeout))
+                            {
+                                warnings.push(format!("G733 inactive_timeout: {err}"));
+                            }
+                            if let Err(err) =
+                                run_g733_op(&mut g733, |d| d.set_rgb(&rgb, battery.as_ref()))
+                            {
+                                warnings.push(format!("G733 LEDs: {err}"));
+                            }
                         }
-                        Err(err) => Err(err),
+                        let _ = reply.send(warnings);
                     }
-                };
-                let _ = reply.send(result);
-            }
-            ActorCmd::InvalidateAll(reply) => {
-                debug!("invalidating persistent HID handles");
-                g733.invalidate();
-                raw.invalidate(None);
-                let _ = reply.send(());
-            }
-            ActorCmd::SetSuspended(new_suspended, reply) => {
-                if new_suspended && !suspended {
-                    debug!("closing persistent HID handles before system sleep");
-                    g733.invalidate();
-                    raw.invalidate(None);
+                    ActorCmd::ExchangeHidpp(target, feature_idx, fn_sw, params, reply) => {
+                        let result = if suspended {
+                            Err(LogiHubError::Hardware("system is suspending".into()))
+                        } else {
+                            match raw.exchange(target, feature_idx, fn_sw, &params) {
+                                Ok(frame) => Ok(frame),
+                                Err(
+                                    err @ (LogiHubError::Hardware(_)
+                                    | LogiHubError::DeviceNotFound(_)),
+                                ) => {
+                                    raw.invalidate(Some(target));
+                                    Err(err)
+                                }
+                                Err(err) => Err(err),
+                            }
+                        };
+                        let _ = reply.send(result);
+                    }
+                    ActorCmd::InvalidateAll(reply) => {
+                        debug!("invalidating persistent HID handles");
+                        g733.invalidate();
+                        raw.invalidate(None);
+                        let _ = reply.send(());
+                    }
+                    ActorCmd::SetSuspended(new_suspended, reply) => {
+                        if new_suspended && !suspended {
+                            debug!("closing persistent HID handles before system sleep");
+                            g733.invalidate();
+                            raw.invalidate(None);
+                        }
+                        suspended = new_suspended;
+                        let _ = reply.send(());
+                    }
+                    ActorCmd::Shutdown(reply) => {
+                        g733.invalidate();
+                        raw.invalidate(None);
+                        let _ = reply.send(());
+                        should_break = true;
+                    }
                 }
-                suspended = new_suspended;
-                let _ = reply.send(());
+                if should_break {
+                    break;
+                }
             }
-            ActorCmd::Shutdown(reply) => {
-                g733.invalidate();
-                raw.invalidate(None);
-                let _ = reply.send(());
-                break;
+            Err(std_mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+
+        if !suspended {
+            for ev in g733.drain_async_events() {
+                let _ = event_tx.try_send(ev);
             }
         }
     }
@@ -457,7 +490,9 @@ where
 {
     match op(g733) {
         Ok(val) => Ok(val),
-        Err(err @ (LogiHubError::Hardware(_) | LogiHubError::DeviceNotFound(_))) => {
+        Err(err @ LogiHubError::Hardware(_)) => {
+            // Only real I/O or protocol failures drop the persistent handle;
+            // DeviceNotFound (headset offline/standby) leaves the dongle handle open.
             g733.invalidate();
             Err(err)
         }
@@ -483,6 +518,8 @@ mod tests {
         inactive_timeout: u8,
         last_rgb: Option<RgbConfig>,
         fail_next_io: Option<&'static str>,
+        standby: bool,
+        queued_events: Vec<G733AsyncEvent>,
     }
 
     #[derive(Clone)]
@@ -508,6 +545,11 @@ mod tests {
             if !guard.connected {
                 guard.connected = true;
                 guard.open_count += 1;
+            }
+            if guard.standby {
+                return Err(LogiHubError::DeviceNotFound(
+                    "Logitech G733 headset offline or in standby".into(),
+                ));
             }
             Ok(())
         }
@@ -565,6 +607,11 @@ mod tests {
 
         fn poll_wired_battery(&mut self) -> Option<G733RawBattery> {
             None
+        }
+
+        fn drain_async_events(&mut self) -> Vec<G733AsyncEvent> {
+            let mut guard = self.state.lock().unwrap();
+            std::mem::take(&mut guard.queued_events)
         }
 
         fn invalidate(&mut self) {
@@ -726,5 +773,53 @@ mod tests {
         assert!(!g733.state.lock().unwrap().connected);
         assert!(g733.state.lock().unwrap().invalidate_count >= 1);
         assert!(*raw.invalidate_count.lock().unwrap() >= 1);
+    }
+
+    #[tokio::test]
+    async fn standby_keeps_dongle_handle_open_and_forwards_async_events() {
+        let g733 = MockG733Transport::new();
+        let raw = MockRawTransport::default();
+        let (actor, mut events_rx) =
+            HidActorHandle::spawn_with_transport_and_events(g733.clone(), raw);
+
+        // Initial poll opens the dongle handle once.
+        let _ = actor.poll_g733_battery().await.unwrap();
+        assert_eq!(g733.state.lock().unwrap().open_count, 1);
+        assert_eq!(g733.state.lock().unwrap().invalidate_count, 0);
+
+        // Repeated standby responses (DeviceNotFound) must NOT drop or reset the open handle.
+        g733.state.lock().unwrap().standby = true;
+        for _ in 0..4 {
+            let err = actor.poll_g733_battery().await.unwrap_err();
+            assert!(matches!(err, LogiHubError::DeviceNotFound(_)));
+        }
+        assert_eq!(g733.state.lock().unwrap().open_count, 1);
+        assert_eq!(g733.state.lock().unwrap().invalidate_count, 0);
+        assert!(g733.state.lock().unwrap().connected);
+
+        // Spontaneous async event queued on the open handle is pushed without extra polling.
+        g733.state
+            .lock()
+            .unwrap()
+            .queued_events
+            .push(G733AsyncEvent::Battery(G733RawBattery {
+                voltage_mv: 4050,
+                charging: ChargingState::Charging,
+                reported_pct: Some(88),
+            }));
+        let ev = timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .expect("expected async G733 event")
+            .expect("event channel open");
+        assert_eq!(
+            ev,
+            G733AsyncEvent::Battery(G733RawBattery {
+                voltage_mv: 4050,
+                charging: ChargingState::Charging,
+                reported_pct: Some(88),
+            })
+        );
+
+        actor.shutdown().await;
     }
 }

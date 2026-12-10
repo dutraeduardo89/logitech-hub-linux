@@ -166,6 +166,9 @@ pub struct BatteryEngine {
     seed_pct: Option<u8>,
     drain_history: VecDeque<(Instant, u8)>,
     charge_history: VecDeque<(Instant, u8)>,
+    drain_rate_ema: Option<f64>,
+    charge_rate_ema: Option<f64>,
+    last_rate_pct: Option<(Instant, u8)>,
     last_valid: BatteryState,
     last_charging: ChargingState,
     consecutive_invalid: u8,
@@ -185,6 +188,9 @@ impl BatteryEngine {
             seed_pct: None,
             drain_history: VecDeque::new(),
             charge_history: VecDeque::new(),
+            drain_rate_ema: None,
+            charge_rate_ema: None,
+            last_rate_pct: None,
             last_valid: BatteryState::default(),
             last_charging: ChargingState::Unknown,
             consecutive_invalid: 0,
@@ -256,6 +262,9 @@ impl BatteryEngine {
             self.ema_mv = None;
             self.drain_history.clear();
             self.charge_history.clear();
+            self.drain_rate_ema = None;
+            self.charge_rate_ema = None;
+            self.last_rate_pct = None;
             self.seed_pct = None;
         }
         self.last_charging = effective_charging;
@@ -358,22 +367,57 @@ impl BatteryEngine {
             (percentage, Some(raw.voltage_mv))
         };
 
-        let estimated_minutes = match effective_charging {
+        // Update in-memory session EMA of observed charge/discharge rate (minutes per 1%)
+        // whenever percentage moves in the expected direction across >= 60s.
+        match self.last_rate_pct {
+            None => {
+                self.last_rate_pct = Some((now, percentage));
+            }
+            Some((prev_t, prev_p)) => {
+                let step_mins = now.saturating_duration_since(prev_t).as_secs_f64() / 60.0;
+                if effective_charging == ChargingState::Charging
+                    && percentage > prev_p
+                    && step_mins >= 0.5
+                {
+                    let rate = (step_mins / f64::from(percentage - prev_p)).clamp(0.4, 15.0);
+                    self.charge_rate_ema = Some(match self.charge_rate_ema {
+                        Some(old) => old * 0.7 + rate * 0.3,
+                        None => rate,
+                    });
+                    self.last_rate_pct = Some((now, percentage));
+                } else if matches!(
+                    effective_charging,
+                    ChargingState::Discharging | ChargingState::Unknown
+                ) && prev_p > percentage
+                    && step_mins >= 1.0
+                {
+                    let rate = (step_mins / f64::from(prev_p - percentage)).clamp(3.0, 45.0);
+                    self.drain_rate_ema = Some(match self.drain_rate_ema {
+                        Some(old) => old * 0.7 + rate * 0.3,
+                        None => rate,
+                    });
+                    self.last_rate_pct = Some((now, percentage));
+                }
+            }
+        }
+
+        let (estimated_minutes, estimated_charge_minutes) = match effective_charging {
             ChargingState::Full => {
                 self.drain_history.clear();
                 self.charge_history.clear();
-                None
+                (None, None)
             }
             ChargingState::Charging => {
                 self.drain_history.clear();
                 if percentage >= 100 {
-                    None
+                    (None, None)
                 } else {
                     self.charge_history.push_back((now, percentage));
                     if self.charge_history.len() > 240 {
                         self.charge_history.pop_front();
                     }
-                    Some(self.estimate_minutes_to_full(now, percentage))
+                    let eta = self.estimate_minutes_to_full(now, percentage);
+                    (Some(eta), Some(eta))
                 }
             }
             ChargingState::Discharging | ChargingState::Unknown => {
@@ -382,12 +426,13 @@ impl BatteryEngine {
                 if self.drain_history.len() > 240 {
                     self.drain_history.pop_front();
                 }
-                Some(self.estimate_remaining_minutes(
+                let rem = self.estimate_remaining_minutes(
                     now,
                     percentage,
                     leds_enabled,
                     calibrated_rated_mins,
-                ))
+                );
+                (Some(rem), None)
             }
         };
 
@@ -396,6 +441,7 @@ impl BatteryEngine {
             percentage: Some(percentage),
             charging: effective_charging,
             estimated_minutes,
+            estimated_charge_minutes,
         };
         (true, self.last_valid.clone())
     }
@@ -420,6 +466,9 @@ impl BatteryEngine {
         self.ema_mv = None;
         self.drain_history.clear();
         self.charge_history.clear();
+        self.drain_rate_ema = None;
+        self.charge_rate_ema = None;
+        self.last_rate_pct = None;
         self.last_valid = BatteryState::default();
         self.last_charging = ChargingState::Unknown;
         self.consecutive_invalid = 0;
@@ -487,6 +536,7 @@ impl BatteryEngine {
             percentage: None,
             charging: ChargingState::Charging,
             estimated_minutes: None,
+            estimated_charge_minutes: None,
         }
     }
 
@@ -504,13 +554,30 @@ impl BatteryEngine {
     }
 
     /// Estimates minutes remaining until 100% charge using a two-stage CC/CV baseline
-    /// blended with observed charging rate once >= 5 minutes have elapsed.
+    /// blended with session EMA charging rate and elapsed charge window.
     fn estimate_minutes_to_full(&self, now: Instant, current_pct: u8) -> u32 {
         let pct = current_pct.min(100);
         if pct >= 100 {
             return 0;
         }
         let baseline = Self::baseline_minutes_to_full(pct);
+        let remaining_pct = f64::from(100 - pct);
+
+        if let Some(ema_rate) = self.charge_rate_ema {
+            let ema_eta = (remaining_pct * ema_rate).max(1.0);
+            if let Some((first_time, first_pct)) = self.charge_history.front().copied()
+                && let Some(elapsed) = now.checked_duration_since(first_time)
+                && elapsed >= MIN_ESTIMATE_SPAN
+                && pct > first_pct
+            {
+                let gained = f64::from(pct - first_pct);
+                let elapsed_mins = elapsed.as_secs_f64() / 60.0;
+                let window_eta = (remaining_pct * elapsed_mins / gained).max(1.0);
+                return ((ema_eta * 0.4) + (window_eta * 0.35) + (f64::from(baseline) * 0.25))
+                    .round() as u32;
+            }
+            return ((ema_eta * 0.55) + (f64::from(baseline) * 0.45)).round() as u32;
+        }
 
         let Some((first_time, first_pct)) = self.charge_history.front().copied() else {
             return baseline;
@@ -526,8 +593,7 @@ impl BatteryEngine {
         if elapsed_mins == 0 {
             return baseline;
         }
-        let remaining_pct = u64::from(100 - pct);
-        let measured = ((remaining_pct * elapsed_mins) / gained).max(1) as u32;
+        let measured = ((u64::from(100 - pct) * elapsed_mins) / gained).max(1) as u32;
         ((f64::from(measured) * 0.6) + (f64::from(baseline) * 0.4)).round() as u32
     }
 }
@@ -828,6 +894,60 @@ mod tests {
         assert_eq!(fb.percentage, None);
         assert_eq!(fb.voltage_mv, None);
         assert_eq!(fb.estimated_minutes, None);
+        assert_eq!(fb.estimated_charge_minutes, None);
         assert_eq!(fb.charging, ChargingState::Charging);
+    }
+
+    #[test]
+    fn exposes_charging_and_discharging_etas_with_session_ema() {
+        let mut engine = BatteryEngine::new();
+        let t0 = Instant::now();
+
+        // Charging at 50% -> exposes estimated_charge_minutes using CC/CV curve
+        let (_, c0) = engine.record_reading(
+            G733RawBattery {
+                voltage_mv: percentage_to_voltage(50),
+                charging: ChargingState::Charging,
+                reported_pct: Some(50),
+            },
+            t0,
+            true,
+        );
+        assert!(c0.estimated_charge_minutes.is_some());
+        assert_eq!(c0.estimated_charge_minutes, c0.estimated_minutes);
+
+        // Gain +10% in 6 minutes (0.6 min/pct -> faster than 1.5 baseline) pulls ETA down via EMA
+        let (_, c1) = engine.record_reading(
+            G733RawBattery {
+                voltage_mv: percentage_to_voltage(60),
+                charging: ChargingState::Charging,
+                reported_pct: Some(60),
+            },
+            t0 + Duration::from_secs(360),
+            true,
+        );
+        assert!(c1.estimated_charge_minutes.unwrap() < c0.estimated_charge_minutes.unwrap());
+
+        // Reaching 100% Full clears both ETAs
+        let (_, full) = engine.record_reading(
+            G733RawBattery {
+                voltage_mv: 4200,
+                charging: ChargingState::Full,
+                reported_pct: Some(100),
+            },
+            t0 + Duration::from_secs(900),
+            true,
+        );
+        assert_eq!(full.estimated_charge_minutes, None);
+        assert_eq!(full.estimated_minutes, None);
+
+        // Discharging sets estimated_minutes and clears estimated_charge_minutes
+        let (_, dis) = engine.record_reading(
+            raw(3920, ChargingState::Discharging),
+            t0 + Duration::from_secs(920),
+            true,
+        );
+        assert_eq!(dis.estimated_charge_minutes, None);
+        assert!(dis.estimated_minutes.is_some());
     }
 }

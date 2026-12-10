@@ -119,7 +119,9 @@ export const HomeGrid = memo(function HomeGrid({
               ? `Fully Charged • ${pct}%`
               : "Fully Charged"
             : pct !== null
-              ? `Charging • ${pct}% • ${formatTimeToFull(g733Bat.estimated_minutes)}`
+              ? `Charging • ${pct}% • ${formatTimeToFull(
+                  g733Bat.estimated_charge_minutes ?? g733Bat.estimated_minutes
+                )}`
               : "Charging via USB-C";
 
           return (
@@ -150,14 +152,14 @@ export const HomeGrid = memo(function HomeGrid({
                   }
                 }
               }}
-              className={`group relative rounded-xl border transition-all duration-200 flex flex-col justify-between ${
+              className={`group relative rounded-md border transition-colors duration-150 flex flex-col justify-between ${
                 compact
-                  ? "w-[272px] h-[348px] p-4"
-                  : "w-[310px] h-[406px] p-5"
+                  ? "w-[280px] h-[356px] p-5"
+                  : "w-[324px] h-[412px] p-6"
               } ${
                 canConfigure
-                  ? "bg-[#141418] hover:bg-[#1A1A20] border-[#26262E] hover:border-[#00B8FC]/45 cursor-pointer hover:-translate-y-1 active:scale-[0.99]"
-                  : "bg-[#101014] border-[#1D1D24] cursor-not-allowed"
+                  ? "bg-[#131519] hover:bg-[#181B20] border-[#262A32] hover:border-[#00B8FC]/60 cursor-pointer"
+                  : "bg-[#101216] border-[#1F232B] cursor-not-allowed"
               }`}
             >
               {/* Top Meta: Name + Telemetry Icons */}
@@ -171,11 +173,11 @@ export const HomeGrid = memo(function HomeGrid({
                     {dev.name.replace(/^Logitech\s+/i, "")}
                   </h3>
                   {isG733Full ? (
-                    <span className="px-2 py-0.5 rounded bg-[#00E676]/15 border border-[#00E676]/40 text-[10px] font-bold tracking-wider uppercase text-[#00E676] shrink-0">
+                    <span className="px-2 py-0.5 rounded-sm bg-[#00E676]/15 border border-[#00E676]/40 text-[10px] font-bold tracking-wider uppercase text-[#00E676] shrink-0">
                       Fully Charged
                     </span>
                   ) : isG733Charging ? (
-                    <span className="px-2 py-0.5 rounded bg-[#00E676]/15 border border-[#00E676]/40 text-[10px] font-bold tracking-wider uppercase text-[#00E676] shrink-0">
+                    <span className="px-2 py-0.5 rounded-sm bg-[#00E676]/15 border border-[#00E676]/40 text-[10px] font-bold tracking-wider uppercase text-[#00E676] shrink-0">
                       Charging
                     </span>
                   ) : canConfigure ? (
@@ -184,7 +186,7 @@ export const HomeGrid = memo(function HomeGrid({
                       title="Connected"
                     />
                   ) : (
-                    <span className="px-2 py-0.5 rounded bg-[#1E1E26] border border-[#2D2D39] text-[10px] font-bold tracking-wider uppercase text-[#8E8E9B] shrink-0">
+                    <span className="px-2 py-0.5 rounded-sm bg-[#181B20] border border-[#262A32] text-[10px] font-bold tracking-wider uppercase text-[#949BA6] shrink-0">
                       Inactive
                     </span>
                   )}
@@ -330,10 +332,10 @@ export const HomeGrid = memo(function HomeGrid({
                         }}
                         title={ledOn ? "Turn LEDs Off" : "Turn LEDs On"}
                         aria-label={ledOn ? "Turn LEDs Off" : "Turn LEDs On"}
-                        className={`w-8 h-8 rounded-md border flex items-center justify-center transition-colors cursor-pointer ${
+                        className={`w-9 h-9 rounded-md border flex items-center justify-center transition-colors cursor-pointer ${
                           ledOn
-                            ? "bg-[#00B8FC]/15 border-[#00B8FC]/40 text-[#00B8FC] hover:bg-[#00B8FC]/25"
-                            : "bg-[#1C1C22] border-[#2C2C36] text-[#8A8A96] hover:text-white"
+                            ? "bg-[#00B8FC]/15 border-[#00B8FC]/45 text-[#00B8FC] hover:bg-[#00B8FC]/25"
+                            : "bg-[#181B20] border-[#262A32] text-[#949BA6] hover:text-white"
                         }`}
                       >
                         {ledOn ? (
@@ -351,7 +353,7 @@ export const HomeGrid = memo(function HomeGrid({
                       }}
                       title={`Configure ${dev.name}`}
                       aria-label={`Configure ${dev.name}`}
-                      className="w-8 h-8 rounded-md bg-[#1C1C22] hover:bg-[#262630] border border-[#2C2C36] text-[#C4C4CE] hover:text-white flex items-center justify-center transition-colors cursor-pointer"
+                      className="w-9 h-9 rounded-md bg-[#181B20] hover:bg-[#20242C] border border-[#262A32] text-[#D5DAE2] hover:text-white flex items-center justify-center transition-colors cursor-pointer"
                     >
                       <SlidersHorizontal className="w-3.5 h-3.5" />
                     </button>

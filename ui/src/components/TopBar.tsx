@@ -48,20 +48,20 @@ export const TopBar = memo(function TopBar({
   const displayProfile =
     activeProfile.charAt(0).toUpperCase() + activeProfile.slice(1);
 
-  const headerTitle = settingsOpen ? "App Settings" : selectedDeviceName;
+  const headerTitle = settingsOpen ? "Settings" : selectedDeviceName;
 
   return (
-    <header className="h-14 shrink-0 px-5 flex items-center justify-between bg-[#08080A] border-b border-[#1C1C22]">
+    <header className="h-16 shrink-0 px-6 flex items-center justify-between bg-[#0B0C0E] border-b border-[#262A32] select-none">
       {/* Left: Brand or Back */}
-      <div className="flex items-center gap-3 min-w-0">
+      <div className="flex items-center gap-3.5 min-w-0">
         {headerTitle ? (
           <button
             type="button"
             onClick={onBack}
-            className="flex items-center gap-2.5 text-[#D1D1DA] hover:text-white transition-colors cursor-pointer group"
+            className="flex items-center gap-3 text-[#D5DAE2] hover:text-white transition-colors cursor-pointer group"
             title={settingsOpen ? "Back" : "Back to Devices"}
           >
-            <span className="w-8 h-8 rounded-lg bg-[#141418] border border-[#26262E] group-hover:border-[#00B8FC]/60 flex items-center justify-center transition-colors">
+            <span className="w-10 h-10 rounded-md bg-[#131519] border border-[#262A32] group-hover:border-[#00B8FC] flex items-center justify-center transition-colors">
               <ArrowLeft className="w-4 h-4" />
             </span>
             <span className="text-sm font-semibold tracking-wide uppercase truncate">
@@ -69,28 +69,29 @@ export const TopBar = memo(function TopBar({
             </span>
           </button>
         ) : (
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-3.5">
             <img
               src={logoHeaderUrl}
               alt="Logitech Hub Linux"
               decoding="async"
               draggable={false}
-              className="h-8 w-auto object-contain select-none"
+              className="h-9 w-auto object-contain select-none"
             />
-            <span className="text-[11px] font-semibold tracking-[0.16em] text-[#7E7E8A] uppercase whitespace-nowrap">
-              HUB
+            <span className="w-px h-5 bg-[#262A32]" aria-hidden="true" />
+            <span className="text-xs font-bold tracking-[0.22em] text-[#E6E9EF] uppercase whitespace-nowrap">
+              G HUB
             </span>
           </div>
         )}
       </div>
 
-      {/* Right: Auto-app badge, Profile dropdown, Show Offline, Settings */}
-      <div className="flex items-center gap-2.5">
+      {/* Right: Auto-Profile indicator, Profile dropdown, Settings */}
+      <div className="flex items-center gap-3">
         {activeAutoApp && (
           <div
-            title={`Auto-Profile active for '${activeAutoApp}' (${displayProfile})`}
+            title={`Auto-Profile active for ${activeAutoApp} (${displayProfile})`}
             style={{ borderColor: "var(--ghub-accent)", color: "var(--ghub-accent)" }}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-[#141418] border text-xs font-medium whitespace-nowrap"
+            className="h-10 flex items-center gap-2 px-3.5 rounded-md bg-[#131519] border text-xs font-semibold whitespace-nowrap"
           >
             <Sparkles className="w-3.5 h-3.5 shrink-0" />
             <span>Auto: {activeAutoApp}</span>
@@ -102,21 +103,21 @@ export const TopBar = memo(function TopBar({
           <button
             type="button"
             onClick={() => setMenuOpen((o) => !o)}
-            className="h-9 px-3.5 rounded-md bg-[#141418] hover:bg-[#1C1C22] border border-[#26262E] flex items-center gap-2.5 text-xs font-medium text-white transition-colors cursor-pointer whitespace-nowrap"
+            className="h-10 px-4 rounded-md bg-[#131519] hover:bg-[#181B20] border border-[#262A32] flex items-center gap-2.5 text-xs font-medium text-white transition-colors cursor-pointer whitespace-nowrap"
           >
-            <Monitor className="w-3.5 h-3.5 text-[#00B8FC]" />
-            <span className="text-[#9A9AA6]">Desktop:</span>
+            <Monitor className="w-4 h-4 text-[#00B8FC]" />
+            <span className="text-[#949BA6]">Profile:</span>
             <span className="font-semibold text-white">{displayProfile}</span>
             <ChevronDown
-              className={`w-3.5 h-3.5 text-[#9A9AA6] transition-transform ${
+              className={`w-3.5 h-3.5 text-[#949BA6] transition-transform ${
                 menuOpen ? "rotate-180" : ""
               }`}
             />
           </button>
 
           {menuOpen && (
-            <div className="absolute right-0 mt-1.5 w-48 py-1 rounded-lg bg-[#141418] border border-[#26262E] shadow-2xl shadow-black/70 z-50">
-              <div className="px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-[#6E6E7A]">
+            <div className="absolute right-0 mt-1.5 w-52 py-1.5 rounded-md bg-[#131519] border border-[#262A32] shadow-2xl shadow-black/75 z-50">
+              <div className="px-3.5 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#7A828E]">
                 Switch Profile
               </div>
               {profiles.map((p) => {
@@ -129,10 +130,10 @@ export const TopBar = memo(function TopBar({
                       setMenuOpen(false);
                       onLoadProfile(p);
                     }}
-                    className={`w-full px-3 py-2 text-left text-xs flex items-center justify-between transition-colors cursor-pointer ${
+                    className={`w-full px-3.5 py-2.5 text-left text-xs flex items-center justify-between transition-colors cursor-pointer ${
                       active
                         ? "bg-[#00B8FC]/15 text-[#00B8FC] font-semibold"
-                        : "text-[#D1D1DA] hover:bg-[#1C1C22] hover:text-white"
+                        : "text-[#D5DAE2] hover:bg-[#181B20] hover:text-white"
                     }`}
                   >
                     <span className="capitalize">{p}</span>
@@ -150,8 +151,8 @@ export const TopBar = memo(function TopBar({
         <button
           type="button"
           onClick={onToggleSettings}
-          title="App Settings & Backup"
-          aria-label="App Settings & Backup"
+          title="Settings"
+          aria-label="Settings"
           aria-pressed={settingsOpen}
           style={
             settingsOpen
@@ -161,10 +162,10 @@ export const TopBar = memo(function TopBar({
                 }
               : undefined
           }
-          className={`w-9 h-9 rounded-md border flex items-center justify-center transition-colors cursor-pointer ${
+          className={`w-10 h-10 rounded-md border flex items-center justify-center transition-colors cursor-pointer ${
             settingsOpen
-              ? "bg-[#1A1A22]"
-              : "bg-[#141418] hover:bg-[#1C1C22] border-[#26262E] text-[#9A9AA6] hover:text-white"
+              ? "bg-[#181B20]"
+              : "bg-[#131519] hover:bg-[#181B20] border-[#262A32] text-[#949BA6] hover:text-white"
           }`}
         >
           <Settings className="w-4 h-4" />

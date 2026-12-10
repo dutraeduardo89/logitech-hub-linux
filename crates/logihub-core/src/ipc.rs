@@ -375,6 +375,7 @@ mod tests {
             percentage: Some(74),
             charging: ChargingState::Discharging,
             estimated_minutes: Some(610),
+            estimated_charge_minutes: None,
         }));
         let json = serde_json::to_string(&resp).expect("serialize ok response");
         let decoded: IpcResponse = serde_json::from_str(&json).expect("deserialize ok response");

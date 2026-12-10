@@ -273,8 +273,8 @@ export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps)
 
   return (
     <div className="flex-1 flex min-h-0 overflow-hidden animate-ghub-view">
-      {/* Left 56px Vertical Icon Rail (hover / focus-visible tooltips with auto-dismiss) */}
-      <aside className="w-14 shrink-0 bg-[#0C0C10] border-r border-[#1F1F27] flex flex-col items-center py-3 gap-2 z-30">
+      {/* Left 64px Vertical Icon Rail (hover / focus-visible tooltips with auto-dismiss) */}
+      <aside className="w-16 shrink-0 bg-[#0E1014] border-r border-[#262A32] flex flex-col items-center py-4 gap-2.5 z-30">
         {railItems.map((item) => {
           const active = tab === item.id;
           const showTooltip = tooltip.visibleId === item.id;
@@ -295,10 +295,10 @@ export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps)
                 style={
                   active ? { backgroundColor: "var(--ghub-accent)" } : undefined
                 }
-                className={`w-11 h-11 rounded-md flex items-center justify-center transition-all duration-150 cursor-pointer active:scale-[0.95] ${
+                className={`w-11 h-11 rounded-md flex items-center justify-center transition-colors duration-150 cursor-pointer active:scale-[0.96] ${
                   active
-                    ? "text-[#08080A]"
-                    : "text-[#8A8A96] hover:text-white hover:bg-[#18181F]"
+                    ? "text-[#0B0C0E]"
+                    : "text-[#949BA6] hover:text-white hover:bg-[#181B20]"
                 }`}
               >
                 {item.icon}
@@ -306,7 +306,7 @@ export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps)
               {showTooltip && (
                 <span
                   role="tooltip"
-                  className="pointer-events-none select-none absolute left-13 top-1/2 -translate-y-1/2 px-2.5 py-1 rounded-md bg-[#181820] border border-[#2C2C38] text-[11px] font-semibold text-white whitespace-nowrap z-50 shadow-lg"
+                  className="pointer-events-none select-none absolute left-14 top-1/2 -translate-y-1/2 px-3 py-1.5 rounded-md bg-[#181B20] border border-[#262A32] text-xs font-semibold text-white whitespace-nowrap z-50 shadow-lg"
                 >
                   {item.label}
                 </span>
@@ -316,10 +316,10 @@ export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps)
         })}
       </aside>
 
-      {/* Middle Configuration Panel (~330px) */}
+      {/* Middle Configuration Panel (400px-420px responsive matte G HUB panel) */}
       <section
         key={tab}
-        className="w-[332px] shrink-0 bg-[#121216] border-r border-[#1F1F27] overflow-y-auto p-5 animate-ghub-view"
+        className="w-[400px] xl:w-[420px] shrink-0 bg-[#131519] border-r border-[#262A32] overflow-y-auto p-6 animate-ghub-view"
       >
         <Suspense
           fallback={
@@ -387,9 +387,9 @@ export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps)
 
       {/* Right Device Showcase */}
       <main
-        className="flex-1 bg-[#08080A] relative flex flex-col items-center justify-center p-6 overflow-hidden"
+        className="flex-1 bg-[#0B0C0E] relative flex flex-col items-center justify-center p-8 overflow-hidden"
         style={{
-          backgroundImage: `radial-gradient(circle at center, ${glowColor}1F 0%, transparent 55%)`,
+          backgroundImage: `radial-gradient(circle at center, ${glowColor}1A 0%, transparent 56%)`,
         }}
       >
         {isMouse && tab === "assignments" ? (
@@ -458,10 +458,10 @@ export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps)
                       right: c.side === "right" ? "2%" : undefined,
                       top: `${c.labelY}%`,
                     }}
-                    className={`absolute -translate-y-1/2 px-2.5 py-1 rounded border text-xs transition-colors cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
+                    className={`absolute -translate-y-1/2 px-3 py-1.5 rounded-md border text-xs transition-colors cursor-pointer whitespace-nowrap flex items-center gap-2 ${
                       isSelected
                         ? "bg-[#00B8FC]/15 border-[#00B8FC] text-white"
-                        : "bg-[#141418]/90 border-[#26262E] text-[#D1D1DA] hover:border-[#4A4A58] hover:text-white"
+                        : "bg-[#131519]/95 border-[#262A32] text-[#D5DAE2] hover:border-[#3A404D] hover:text-white"
                     }`}
                   >
                     <span className="text-[10px] font-bold text-[#00B8FC]">
@@ -489,16 +489,16 @@ export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps)
             <div className="flex items-center gap-3 text-xs">
               {isMouse ? (
                 <>
-                  <span className="px-3 py-1.5 rounded-md bg-[#141418] border border-[#26262E] text-[#D1D1DA] font-medium">
+                  <span className="px-3.5 py-2 rounded-md bg-[#131519] border border-[#262A32] text-[#D5DAE2] font-medium tabular-nums">
                     {status.g403.active_dpi ?? "--"} DPI
                   </span>
-                  <span className="px-3 py-1.5 rounded-md bg-[#141418] border border-[#26262E] text-[#D1D1DA] font-medium">
+                  <span className="px-3.5 py-2 rounded-md bg-[#131519] border border-[#262A32] text-[#D5DAE2] font-medium tabular-nums">
                     {status.g403.polling_rate_hz ?? "--"} Hz
                   </span>
                 </>
               ) : (
                 <>
-                  <span className="px-3 py-1.5 rounded-md bg-[#141418] border border-[#26262E] text-[#D1D1DA] font-medium">
+                  <span className="px-3.5 py-2 rounded-md bg-[#131519] border border-[#262A32] text-[#D5DAE2] font-medium">
                     {status.g733.battery.percentage !== null &&
                     (status.g733.connected ||
                       status.g733.usb_charging_connected ||
@@ -516,7 +516,7 @@ export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps)
                     status.g733.usb_charging_connected ||
                     status.g733.battery.charging === "charging" ||
                     status.g733.battery.charging === "full") && (
-                    <span className="px-3 py-1.5 rounded-md bg-[#141418] border border-[#26262E] text-[#9A9AA6]">
+                    <span className="px-3.5 py-2 rounded-md bg-[#131519] border border-[#262A32] text-[#949BA6]">
                       {formatBatteryStatus(status.g733.battery)}
                     </span>
                   )}

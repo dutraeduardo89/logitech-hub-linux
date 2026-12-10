@@ -53,18 +53,18 @@ export function AssignmentsPanel({
   });
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
       <div>
         <h2 className="text-lg font-semibold text-white tracking-tight">
           Assignments
         </h2>
-        <p className="text-xs text-[#9A9AA6] mt-0.5">
-          Remap onboard buttons via HID++ 2.0 / ratbagd.
+        <p className="text-xs text-[#949BA6] mt-1">
+          Assign clicks, DPI cycling, or custom actions to onboard mouse buttons.
         </p>
       </div>
 
       {/* Target G-Key Selector Pills */}
-      <div className="grid grid-cols-6 gap-1.5">
+      <div className="grid grid-cols-6 gap-2">
         {[0, 1, 2, 3, 4, 5].map((idx) => {
           const active = selectedButton === idx;
           return (
@@ -72,10 +72,10 @@ export function AssignmentsPanel({
               key={idx}
               type="button"
               onClick={() => onSelectButton(idx)}
-              className={`h-8 rounded-md text-xs font-bold border transition-colors cursor-pointer whitespace-nowrap ${
+              className={`h-10 rounded-md text-xs font-bold border transition-colors cursor-pointer whitespace-nowrap ${
                 active
-                  ? "bg-[#00B8FC] border-[#00B8FC] text-[#08080A]"
-                  : "bg-[#18181F] border-[#26262E] text-[#C4C4CE] hover:text-white hover:border-[#3A3A48]"
+                  ? "bg-[#00B8FC] border-[#00B8FC] text-[#0B0C0E]"
+                  : "bg-[#181B20] border-[#262A32] text-[#D5DAE2] hover:text-white hover:border-[#3A404D]"
               }`}
             >
               G{idx + 1}
@@ -85,27 +85,27 @@ export function AssignmentsPanel({
       </div>
 
       {/* Selected Target Summary */}
-      <div className="px-3 py-2 rounded-md bg-[#18181F] border border-[#26262E] flex items-center justify-between text-xs">
-        <span className="text-[#9A9AA6]">
+      <div className="px-3.5 py-2.5 rounded-md bg-[#181B20] border border-[#262A32] flex items-center justify-between text-xs">
+        <span className="text-[#949BA6]">
           Target:{" "}
           <strong className="text-[#00B8FC]">G{selectedButton + 1}</strong>
         </span>
-        <span className="text-white font-medium">
+        <span className="text-white font-semibold">
           {formatActionLabel(currentAction)}
         </span>
       </div>
 
       {/* Category Tabs (matching G HUB underline tabs) */}
-      <div className="flex items-center gap-4 border-b border-[#26262E] text-[11px] font-semibold tracking-wider">
+      <div className="flex items-center gap-5 border-b border-[#262A32] text-xs font-semibold tracking-wider">
         {(["ALL", "MOUSE", "DPI", "SYSTEM"] as CategoryTab[]).map((t) => (
           <button
             key={t}
             type="button"
             onClick={() => setTab(t)}
-            className={`pb-2 border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
+            className={`pb-2.5 border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
               tab === t
-                ? "border-white text-white"
-                : "border-transparent text-[#7E7E8A] hover:text-[#C4C4CE]"
+                ? "border-[#00B8FC] text-white"
+                : "border-transparent text-[#7A828E] hover:text-[#D5DAE2]"
             }`}
           >
             {t}
@@ -115,18 +115,18 @@ export function AssignmentsPanel({
 
       {/* Search Bar */}
       <div className="relative">
-        <Search className="w-3.5 h-3.5 text-[#7E7E8A] absolute left-3 top-1/2 -translate-y-1/2" />
+        <Search className="w-4 h-4 text-[#7A828E] absolute left-3 top-1/2 -translate-y-1/2" />
         <input
           type="text"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder="Search for a command"
-          className="w-full h-9 pl-8 pr-3 rounded-md bg-[#18181F] border border-[#26262E] text-xs text-white placeholder-[#6E6E7A] outline-none focus:border-[#00B8FC]"
+          placeholder="Search commands..."
+          className="w-full h-10 pl-9 pr-3 rounded-md bg-[#181B20] border border-[#262A32] text-xs text-white placeholder-[#6E7682] outline-none focus:border-[#00B8FC]"
         />
       </div>
 
       {/* Command List */}
-      <div className="divide-y divide-[#1E1E26] border border-[#22222B] rounded-md overflow-hidden bg-[#15151B]">
+      <div className="divide-y divide-[#22262E] border border-[#262A32] rounded-md overflow-hidden bg-[#181B20]">
         {filtered.map((cmd) => {
           const isCurrent = cmd.action === currentAction;
           return (
@@ -134,10 +134,10 @@ export function AssignmentsPanel({
               key={cmd.action}
               type="button"
               onClick={() => onAssignButton(selectedButton, cmd.action)}
-              className={`w-full px-3 py-2.5 text-left flex items-center justify-between text-xs transition-colors cursor-pointer ${
+              className={`w-full px-3.5 py-3 text-left flex items-center justify-between text-xs transition-colors cursor-pointer ${
                 isCurrent
                   ? "bg-[#00B8FC]/15 text-white font-semibold"
-                  : "text-[#C4C4CE] hover:bg-[#1E1E26] hover:text-white"
+                  : "text-[#D5DAE2] hover:bg-[#20242C] hover:text-white"
               }`}
             >
               <span>{cmd.label}</span>

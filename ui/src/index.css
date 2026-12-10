@@ -21,9 +21,10 @@
     height: 100%;
     width: 100%;
     margin: 0;
-    background-color: #08080a;
-    color: #ffffff;
+    background-color: #0b0c0e;
+    color: #f3f5f8;
     user-select: none;
+    -webkit-font-smoothing: antialiased;
   }
 
   input[type="text"],
@@ -39,16 +40,16 @@
 }
 
 ::-webkit-scrollbar-track {
-  background: #0d0d11;
+  background: #0b0c0e;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #2a2a34;
+  background: #262a32;
   border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #3d3d4a;
+  background: #363c48;
 }
 
 /* G HUB style range slider */
@@ -57,7 +58,7 @@ input[type="range"].ghub-range {
   appearance: none;
   height: 4px;
   border-radius: 9999px;
-  background: #26262e;
+  background: #262a32;
   outline: none;
 }
 

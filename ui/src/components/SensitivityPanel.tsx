@@ -80,15 +80,15 @@ export function SensitivityPanel({
       </div>
 
       {/* Visual Horizontal DPI Track */}
-      <div className="space-y-3">
-        <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[#9A9AA6]">
+      <div className="space-y-3.5">
+        <div className="flex items-center justify-between text-xs font-semibold uppercase tracking-wider text-[#949BA6]">
           <span>DPI Speeds</span>
           <span>{stages.length} / 5 Stages</span>
         </div>
 
-        <div className="relative pt-5 pb-3 px-2 rounded-lg bg-[#18181F] border border-[#26262E]">
+        <div className="relative pt-5 pb-3.5 px-3 rounded-md bg-[#181B20] border border-[#262A32]">
           {/* Track line */}
-          <div className="relative h-1.5 rounded-full bg-[#2A2A34]">
+          <div className="relative h-1.5 rounded-full bg-[#262A32]">
             <div
               className="absolute left-0 top-0 bottom-0 rounded-full bg-[#00B8FC]/40"
               style={{ width: `${dpiToPercent(activeDpi)}%` }}
@@ -121,16 +121,16 @@ export function SensitivityPanel({
         </div>
 
         {/* Editable DPI Stage Chips */}
-        <div className="space-y-1.5">
+        <div className="space-y-2">
           {stages.map((dpi, idx) => {
             const isActive = dpi === activeDpi;
             return (
               <div
                 key={idx}
-                className={`flex items-center gap-2 px-2.5 py-1.5 rounded-md border transition-colors ${
+                className={`flex items-center gap-2.5 px-3 h-10 rounded-md border transition-colors ${
                   isActive
-                    ? "bg-[#00B8FC]/10 border-[#00B8FC]/50"
-                    : "bg-[#18181F] border-[#26262E]"
+                    ? "bg-[#00B8FC]/12 border-[#00B8FC]/60"
+                    : "bg-[#181B20] border-[#262A32]"
                 }`}
               >
                 <button
@@ -177,12 +177,12 @@ export function SensitivityPanel({
               value={newDpi}
               onChange={(e) => setNewDpi(e.target.value)}
               placeholder="Add DPI"
-              className="flex-1 h-8 px-2.5 rounded-md bg-[#18181F] border border-[#26262E] text-xs font-mono text-white outline-none focus:border-[#00B8FC]"
+              className="flex-1 h-10 px-3 rounded-md bg-[#181B20] border border-[#262A32] text-xs font-mono text-white outline-none focus:border-[#00B8FC]"
             />
             <button
               type="button"
               onClick={addStage}
-              className="h-8 px-3 rounded-md bg-[#1C1C24] hover:bg-[#262630] border border-[#2E2E3A] text-xs font-medium text-white flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              className="h-10 px-4 rounded-md bg-[#181B20] hover:bg-[#20242C] border border-[#262A32] text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
             >
               <Plus className="w-3.5 h-3.5 text-[#00B8FC]" />
               <span>Add</span>
@@ -192,11 +192,11 @@ export function SensitivityPanel({
       </div>
 
       {/* Report Rate */}
-      <div className="space-y-2">
-        <label className="text-[11px] font-semibold uppercase tracking-wider text-[#9A9AA6]">
+      <div className="space-y-2.5 pt-2 border-t border-[#262A32]">
+        <label className="text-xs font-semibold uppercase tracking-wider text-[#949BA6] block">
           Report Rate (Per Second)
         </label>
-        <div className="grid grid-cols-4 gap-1.5">
+        <div className="grid grid-cols-4 gap-2">
           {POLLING_RATES.map((hz) => {
             const active = g403.polling_rate_hz === hz;
             return (
@@ -204,10 +204,10 @@ export function SensitivityPanel({
                 key={hz}
                 type="button"
                 onClick={() => onSetPollingRate(hz)}
-                className={`h-8 rounded-md text-xs font-semibold border transition-colors cursor-pointer whitespace-nowrap ${
+                className={`h-10 rounded-md text-xs font-semibold border transition-colors cursor-pointer whitespace-nowrap ${
                   active
-                    ? "bg-[#00B8FC] border-[#00B8FC] text-[#08080A]"
-                    : "bg-[#18181F] border-[#26262E] text-[#C4C4CE] hover:border-[#3A3A48] hover:text-white"
+                    ? "bg-[#00B8FC] border-[#00B8FC] text-[#0B0C0E]"
+                    : "bg-[#181B20] border-[#262A32] text-[#D5DAE2] hover:border-[#3A404D] hover:text-white"
                 }`}
               >
                 {hz}
@@ -218,8 +218,8 @@ export function SensitivityPanel({
       </div>
 
       {/* Onboard Memory Slot */}
-      <div className="space-y-2">
-        <label className="text-[11px] font-semibold uppercase tracking-wider text-[#9A9AA6]">
+      <div className="space-y-2.5 pt-2 border-t border-[#262A32]">
+        <label className="text-xs font-semibold uppercase tracking-wider text-[#949BA6] block">
           Onboard Memory Profile
         </label>
         {(() => {
@@ -235,7 +235,7 @@ export function SensitivityPanel({
                 : "grid-cols-3";
           return (
             <>
-              <div className={`grid ${colsClass} gap-1.5`}>
+              <div className={`grid ${colsClass} gap-2`}>
                 {slots.map((slot) => {
                   const active = g403.active_profile === slot;
                   return (
@@ -244,10 +244,10 @@ export function SensitivityPanel({
                       type="button"
                       disabled={active}
                       onClick={() => onSetOnboardProfile(slot)}
-                      className={`h-8 rounded-md text-xs font-semibold border transition-colors whitespace-nowrap ${
+                      className={`h-10 rounded-md text-xs font-semibold border transition-colors whitespace-nowrap ${
                         active
-                          ? "bg-[#00B8FC] border-[#00B8FC] text-[#08080A] cursor-default"
-                          : "bg-[#18181F] border-[#26262E] text-[#C4C4CE] hover:border-[#3A3A48] hover:text-white cursor-pointer"
+                          ? "bg-[#00B8FC] border-[#00B8FC] text-[#0B0C0E] cursor-default"
+                          : "bg-[#181B20] border-[#262A32] text-[#D5DAE2] hover:border-[#3A404D] hover:text-white cursor-pointer"
                       }`}
                     >
                       Slot {slot + 1}
@@ -256,8 +256,8 @@ export function SensitivityPanel({
                 })}
               </div>
               {slots.length === 1 && (
-                <p className="text-[11px] text-[#7E7E8A]">
-                  1 onboard profile supported by G403 hardware
+                <p className="text-xs text-[#7A828E]">
+                  1 onboard profile slot active on this mouse
                 </p>
               )}
             </>

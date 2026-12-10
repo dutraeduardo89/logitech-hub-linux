@@ -81,11 +81,11 @@ const NAV_ITEMS: {
   label: string;
   icon: React.ComponentType<{ className?: string }>;
 }[] = [
-  { id: "general", label: "General & Daemon", icon: Sliders },
-  { id: "autoprofile", label: "Auto-Profile", icon: Sparkles },
+  { id: "general", label: "General", icon: Sliders },
+  { id: "autoprofile", label: "App Profiles", icon: Sparkles },
   { id: "notifications", label: "Notifications", icon: Bell },
   { id: "backup", label: "Backup & Restore", icon: Database },
-  { id: "profiles", label: "Profiles & Reset", icon: UserCog },
+  { id: "profiles", label: "Portability & Reset", icon: UserCog },
 ];
 
 /**
@@ -255,8 +255,8 @@ const AutoProfileSection = memo(function AutoProfileSection({
 
   return (
     <SectionCard
-      title="Auto-Profile Switching"
-      description="Automatically switch profiles by focused Wayland/X11 window or running /proc process with anti-flicker debounce."
+      title="Automatic Profile Switching"
+      description="Automatically activate a profile when a matching application is launched or focused."
       icon={Sparkles}
     >
       <div className="space-y-5">
@@ -264,11 +264,11 @@ const AutoProfileSection = memo(function AutoProfileSection({
         <div className="flex items-center justify-between gap-4">
           <div>
             <div className="text-xs font-semibold text-white">
-              Enable Auto-Profile Switching
+              Enable Automatic Switching
             </div>
-            <div className="text-[11px] text-[#8A8A96]">
-              Applies the first matching rule top-to-bottom and restores your base
-              profile when the app closes.
+            <div className="text-xs text-[#949BA6] mt-0.5">
+              Applies the first matching rule from top to bottom and restores your
+              default profile when the app closes.
             </div>
           </div>
           <ToggleSwitch
@@ -280,7 +280,7 @@ const AutoProfileSection = memo(function AutoProfileSection({
         </div>
 
         {/* Add Rule Form */}
-        <div className="flex flex-col sm:flex-row gap-2.5 p-3.5 rounded-lg bg-[#0F0F13] border border-[#1E1E26]">
+        <div className="flex flex-col sm:flex-row gap-2.5 p-4 rounded-md bg-[#181B20] border border-[#262A32]">
           <input
             type="text"
             value={newMatcher}
@@ -291,18 +291,18 @@ const AutoProfileSection = memo(function AutoProfileSection({
             onKeyDown={(e) => {
               if (e.key === "Enter") handleAddRule();
             }}
-            placeholder="App / process matcher (e.g. cs2, firefox, code)"
+            placeholder="Application name or executable (e.g. cs2, firefox, code)"
             maxLength={128}
             disabled={!daemonOnline || saving}
             aria-label="Application matcher"
-            className="flex-1 h-8 px-2.5 rounded-md bg-[#141418] border border-[#2C2C36] text-xs text-white placeholder-[#6E6E7A] outline-none focus:border-[var(--ghub-accent)] disabled:opacity-40"
+            className="flex-1 h-10 px-3 rounded-md bg-[#131519] border border-[#262A32] text-xs text-white placeholder-[#6E7682] outline-none focus:border-[var(--ghub-accent)] disabled:opacity-40"
           />
           <select
             value={newProfile}
             onChange={(e) => setNewProfile(e.target.value)}
             disabled={!daemonOnline || saving || profiles.length === 0}
             aria-label="Target profile"
-            className="h-8 px-2.5 rounded-md bg-[#141418] border border-[#2C2C36] text-xs text-white outline-none focus:border-[var(--ghub-accent)] disabled:opacity-40 capitalize"
+            className="h-10 px-3 rounded-md bg-[#131519] border border-[#262A32] text-xs text-white outline-none focus:border-[var(--ghub-accent)] disabled:opacity-40 capitalize"
           >
             {profiles.map((p) => (
               <option key={p} value={p} className="capitalize">
@@ -317,7 +317,7 @@ const AutoProfileSection = memo(function AutoProfileSection({
               !daemonOnline || saving || !newMatcher.trim() || profiles.length === 0
             }
             style={{ backgroundColor: "var(--ghub-accent)" }}
-            className="h-8 px-3.5 rounded-md text-[#08080A] text-xs font-bold whitespace-nowrap cursor-pointer hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed"
+            className="h-10 px-4 rounded-md text-[#0B0C0E] text-xs font-bold whitespace-nowrap cursor-pointer hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed"
           >
             Add Rule
           </button>
@@ -326,7 +326,7 @@ const AutoProfileSection = memo(function AutoProfileSection({
         {errorMsg && (
           <div
             role="alert"
-            className="flex items-center gap-2 px-3 py-2 rounded-lg bg-[#FF4D6D]/10 border border-[#FF4D6D]/30 text-xs text-[#FF8FA3]"
+            className="flex items-center gap-2 px-3.5 py-2.5 rounded-md bg-[#FF4D6D]/10 border border-[#FF4D6D]/30 text-xs text-[#FF8FA3]"
           >
             <AlertCircle className="w-4 h-4 shrink-0" />
             <span className="flex-1">{errorMsg}</span>
@@ -343,16 +343,14 @@ const AutoProfileSection = memo(function AutoProfileSection({
 
         {/* Ordered Rules List */}
         {rules.length === 0 ? (
-          <div className="p-5 rounded-lg bg-[#0F0F13] border border-[#1E1E26] text-center space-y-2">
-            <AppWindow className="w-8 h-8 mx-auto text-[#5A5A66]" />
-            <div className="text-xs font-medium text-[#D1D1DA]">
-              No application rules configured yet
+          <div className="p-6 rounded-md bg-[#181B20] border border-[#262A32] text-center space-y-2">
+            <AppWindow className="w-8 h-8 mx-auto text-[#6E7682]" />
+            <div className="text-xs font-semibold text-[#D5DAE2]">
+              No Application Rules Added
             </div>
-            <p className="text-[11px] text-[#8A8A96] max-w-md mx-auto leading-relaxed">
-              Supports Hyprland/Sway native window focus, X11{" "}
-              <code className="text-[#B6B6C4]">WM_CLASS</code>, and automatic{" "}
-              <code className="text-[#B6B6C4]">/proc</code> fallback on GNOME
-              Wayland.
+            <p className="text-xs text-[#949BA6] max-w-md mx-auto leading-relaxed">
+              Add a game or desktop app above to automatically switch DPI, lighting,
+              and audio settings whenever it is active.
             </p>
           </div>
         ) : (
@@ -364,7 +362,7 @@ const AutoProfileSection = memo(function AutoProfileSection({
               return (
                 <li
                   key={`${rule.app_matcher}-${index}`}
-                  className="flex flex-wrap sm:flex-nowrap items-center gap-2.5 p-3 rounded-lg bg-[#0F0F13] border border-[#1E1E26]"
+                  className="flex flex-wrap sm:flex-nowrap items-center gap-3 p-3.5 rounded-md bg-[#181B20] border border-[#262A32]"
                 >
                   <ToggleSwitch
                     checked={rule.enabled}
@@ -373,7 +371,7 @@ const AutoProfileSection = memo(function AutoProfileSection({
                     onToggle={() => handleToggleRule(index)}
                   />
                   <div className="flex-1 min-w-0 flex items-center gap-2">
-                    <code className="px-2 py-0.5 rounded bg-[#181820] border border-[#262632] text-xs font-mono text-white truncate">
+                    <code className="px-2.5 py-1 rounded-sm bg-[#131519] border border-[#262A32] text-xs font-mono text-white truncate">
                       {rule.app_matcher}
                     </code>
                     {isMatchedNow && (
@@ -382,7 +380,7 @@ const AutoProfileSection = memo(function AutoProfileSection({
                           borderColor: "var(--ghub-accent)",
                           color: "var(--ghub-accent)",
                         }}
-                        className="px-2 py-0.5 rounded-full border bg-[#141418] text-[10px] font-semibold uppercase tracking-wider shrink-0"
+                        className="px-2 py-0.5 rounded-sm border bg-[#131519] text-[10px] font-semibold uppercase tracking-wider shrink-0"
                       >
                         Active
                       </span>
@@ -393,7 +391,7 @@ const AutoProfileSection = memo(function AutoProfileSection({
                     onChange={(e) => handleChangeProfile(index, e.target.value)}
                     disabled={!daemonOnline || saving}
                     aria-label={`Profile for ${rule.app_matcher}`}
-                    className="h-7 px-2 rounded bg-[#141418] border border-[#2C2C36] text-xs text-white outline-none focus:border-[var(--ghub-accent)] capitalize"
+                    className="h-9 px-2.5 rounded-md bg-[#131519] border border-[#262A32] text-xs text-white outline-none focus:border-[var(--ghub-accent)] capitalize"
                   >
                     {profiles.map((p) => (
                       <option key={p} value={p} className="capitalize">
@@ -401,14 +399,14 @@ const AutoProfileSection = memo(function AutoProfileSection({
                       </option>
                     ))}
                   </select>
-                  <div className="flex items-center gap-1 shrink-0">
+                  <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
                       onClick={() => handleMove(index, -1)}
                       disabled={!daemonOnline || saving || index === 0}
                       title="Move up"
                       aria-label={`Move ${rule.app_matcher} up`}
-                      className="w-7 h-7 rounded bg-[#1A1A21] hover:bg-[#24242E] border border-[#26262E] text-[#9A9AA6] hover:text-white flex items-center justify-center cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+                      className="w-8 h-8 rounded-md bg-[#131519] hover:bg-[#20242C] border border-[#262A32] text-[#949BA6] hover:text-white flex items-center justify-center cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
                     >
                       <ArrowUp className="w-3.5 h-3.5" />
                     </button>
@@ -420,7 +418,7 @@ const AutoProfileSection = memo(function AutoProfileSection({
                       }
                       title="Move down"
                       aria-label={`Move ${rule.app_matcher} down`}
-                      className="w-7 h-7 rounded bg-[#1A1A21] hover:bg-[#24242E] border border-[#26262E] text-[#9A9AA6] hover:text-white flex items-center justify-center cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+                      className="w-8 h-8 rounded-md bg-[#131519] hover:bg-[#20242C] border border-[#262A32] text-[#949BA6] hover:text-white flex items-center justify-center cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
                     >
                       <ArrowDown className="w-3.5 h-3.5" />
                     </button>
@@ -430,7 +428,7 @@ const AutoProfileSection = memo(function AutoProfileSection({
                       disabled={!daemonOnline || saving}
                       title="Delete rule"
                       aria-label={`Delete rule ${rule.app_matcher}`}
-                      className="w-7 h-7 rounded bg-[#FF4D6D]/10 hover:bg-[#FF4D6D]/20 border border-[#FF4D6D]/30 text-[#FF4D6D] flex items-center justify-center cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+                      className="w-8 h-8 rounded-md bg-[#FF4D6D]/10 hover:bg-[#FF4D6D]/20 border border-[#FF4D6D]/30 text-[#FF4D6D] flex items-center justify-center cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
@@ -457,10 +455,10 @@ function SectionCard({
   children: React.ReactNode;
 }) {
   return (
-    <section className="rounded-xl bg-[#141418] border border-[#22222B] p-5 space-y-4">
-      <div className="flex items-start gap-3">
+    <section className="rounded-md bg-[#131519] border border-[#262A32] p-6 space-y-5">
+      <div className="flex items-start gap-3.5">
         {Icon && (
-          <div className="w-8 h-8 rounded-lg bg-[#1A1A21] border border-[#26262E] flex items-center justify-center shrink-0">
+          <div className="w-9 h-9 rounded-md bg-[#181B20] border border-[#262A32] flex items-center justify-center shrink-0">
             <Icon className="w-4 h-4 text-[var(--ghub-accent)]" />
           </div>
         )}
@@ -469,7 +467,7 @@ function SectionCard({
             {title}
           </h3>
           {description && (
-            <p className="text-xs text-[#8A8A96] mt-0.5 leading-relaxed">
+            <p className="text-xs text-[#949BA6] mt-0.5 leading-relaxed">
               {description}
             </p>
           )}
@@ -671,11 +669,11 @@ export const SettingsPanel = memo(function SettingsPanel({
   };
 
   return (
-    <div className="flex-1 flex min-h-0 overflow-hidden bg-[#08080A] animate-ghub-view">
+    <div className="flex-1 flex min-h-0 overflow-hidden bg-[#0B0C0E] animate-ghub-view">
       {/* Left G HUB-style Settings Navigation Rail */}
-      <aside className="w-56 shrink-0 bg-[#0F0F13] border-r border-[#1C1C22] p-3 flex flex-col justify-between">
-        <nav className="space-y-1" aria-label="Settings Sections">
-          <div className="px-3 py-2 text-[10px] font-semibold uppercase tracking-[0.14em] text-[#6E6E7A]">
+      <aside className="w-60 shrink-0 bg-[#0F1115] border-r border-[#262A32] p-4 flex flex-col justify-between">
+        <nav className="space-y-1.5" aria-label="Settings Sections">
+          <div className="px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.14em] text-[#7A828E]">
             Settings
           </div>
           {NAV_ITEMS.map((item) => {
@@ -694,15 +692,15 @@ export const SettingsPanel = memo(function SettingsPanel({
                       }
                     : undefined
                 }
-                className={`w-full px-3 py-2.5 rounded-lg text-xs font-medium flex items-center gap-2.5 transition-colors cursor-pointer border ${
+                className={`w-full h-10 px-3.5 rounded-md text-xs font-medium flex items-center gap-3 transition-colors cursor-pointer border ${
                   active
-                    ? "bg-[#1A1A22]"
-                    : "bg-transparent border-transparent text-[#9A9AA6] hover:bg-[#16161D] hover:text-white"
+                    ? "bg-[#181B20]"
+                    : "bg-transparent border-transparent text-[#949BA6] hover:bg-[#131519] hover:text-white"
                 }`}
               >
                 <Icon
                   className={`w-4 h-4 shrink-0 ${
-                    active ? "text-[var(--ghub-accent)]" : "text-[#7E7E8A]"
+                    active ? "text-[var(--ghub-accent)]" : "text-[#7A828E]"
                   }`}
                 />
                 <span className="truncate">{item.label}</span>
@@ -711,14 +709,14 @@ export const SettingsPanel = memo(function SettingsPanel({
           })}
         </nav>
 
-        {/* Daemon Runtime Summary */}
-        <div className="p-3 rounded-lg bg-[#141418] border border-[#22222B] space-y-1.5">
+        {/* Service Status Summary */}
+        <div className="p-3.5 rounded-md bg-[#131519] border border-[#262A32] space-y-1.5">
           <div className="flex items-center justify-between">
-            <span className="text-[10px] font-semibold uppercase tracking-wider text-[#7E7E8A]">
-              Daemon
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-[#7A828E]">
+              Hardware Service
             </span>
             <span
-              className={`inline-flex items-center gap-1.5 text-[11px] font-semibold ${
+              className={`inline-flex items-center gap-1.5 text-xs font-semibold ${
                 daemonOnline ? "text-[#00E676]" : "text-[#FF4D6D]"
               }`}
             >
@@ -727,29 +725,29 @@ export const SettingsPanel = memo(function SettingsPanel({
                   daemonOnline ? "bg-[#00E676]" : "bg-[#FF4D6D]"
                 }`}
               />
-              {daemonOnline ? "Connected" : "Offline"}
+              {daemonOnline ? "Running" : "Offline"}
             </span>
           </div>
-          <div className="text-[11px] text-[#9A9AA6] font-mono">
-            v{appInfo?.version ?? "0.5.1"} • {activeProfile}
+          <div className="text-xs text-[#949BA6] font-mono">
+            v{appInfo?.version ?? "0.8.1"} • {activeProfile}
           </div>
         </div>
       </aside>
 
       {/* Main Content */}
-      <main className="flex-1 overflow-y-auto p-6 lg:p-8">
-        <div className="max-w-2xl space-y-5">
+      <main className="flex-1 overflow-y-auto p-7 lg:p-9">
+        <div className="max-w-3xl space-y-6">
           {section === "general" && (
             <>
               <SectionCard
-                title="Daemon & Environment"
-                description="Live background service status, active profile, and local file paths."
+                title="System Overview"
+                description="Application version, connected gear, and active configuration location."
                 icon={Server}
               >
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                  <div className="p-3 rounded-lg bg-[#0F0F13] border border-[#1E1E26]">
-                    <div className="text-[10px] uppercase tracking-wider text-[#7E7E8A]">
-                      Status
+                  <div className="p-3.5 rounded-md bg-[#181B20] border border-[#262A32]">
+                    <div className="text-[11px] uppercase tracking-wider text-[#7A828E]">
+                      Service
                     </div>
                     <div
                       className={`text-xs font-semibold mt-1 ${
@@ -759,24 +757,24 @@ export const SettingsPanel = memo(function SettingsPanel({
                       {daemonOnline ? "Online" : "Offline"}
                     </div>
                   </div>
-                  <div className="p-3 rounded-lg bg-[#0F0F13] border border-[#1E1E26]">
-                    <div className="text-[10px] uppercase tracking-wider text-[#7E7E8A]">
+                  <div className="p-3.5 rounded-md bg-[#181B20] border border-[#262A32]">
+                    <div className="text-[11px] uppercase tracking-wider text-[#7A828E]">
                       Version
                     </div>
                     <div className="text-xs font-semibold text-white mt-1 font-mono">
-                      v{appInfo?.version ?? "0.5.1"}
+                      v{appInfo?.version ?? "0.8.1"}
                     </div>
                   </div>
-                  <div className="p-3 rounded-lg bg-[#0F0F13] border border-[#1E1E26]">
-                    <div className="text-[10px] uppercase tracking-wider text-[#7E7E8A]">
+                  <div className="p-3.5 rounded-md bg-[#181B20] border border-[#262A32]">
+                    <div className="text-[11px] uppercase tracking-wider text-[#7A828E]">
                       Active Profile
                     </div>
                     <div className="text-xs font-semibold text-white mt-1 capitalize truncate">
                       {activeProfile} ({profilesCount})
                     </div>
                   </div>
-                  <div className="p-3 rounded-lg bg-[#0F0F13] border border-[#1E1E26]">
-                    <div className="text-[10px] uppercase tracking-wider text-[#7E7E8A]">
+                  <div className="p-3.5 rounded-md bg-[#181B20] border border-[#262A32]">
+                    <div className="text-[11px] uppercase tracking-wider text-[#7A828E]">
                       Devices
                     </div>
                     <div className="text-xs font-semibold text-white mt-1">
@@ -785,17 +783,11 @@ export const SettingsPanel = memo(function SettingsPanel({
                   </div>
                 </div>
 
-                <div className="mt-3 space-y-2 text-[11px]">
-                  <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-[#0F0F13] border border-[#1E1E26]">
-                    <span className="text-[#8A8A96] shrink-0">IPC Socket</span>
-                    <code className="text-[#D1D1DA] font-mono truncate">
-                      {appInfo?.socket_path ?? "N/A"}
-                    </code>
-                  </div>
-                  <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-[#0F0F13] border border-[#1E1E26]">
-                    <span className="text-[#8A8A96] shrink-0">Config File</span>
-                    <code className="text-[#D1D1DA] font-mono truncate">
-                      {appInfo?.config_path ?? "N/A"}
+                <div className="mt-3 space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-md bg-[#181B20] border border-[#262A32]">
+                    <span className="text-[#949BA6] shrink-0">Settings Folder</span>
+                    <code className="text-[#D5DAE2] font-mono truncate">
+                      {appInfo?.config_path ?? "Unavailable"}
                     </code>
                   </div>
                 </div>
@@ -803,16 +795,16 @@ export const SettingsPanel = memo(function SettingsPanel({
 
               <SectionCard
                 title="Startup Behavior"
-                description="Manage background service and system tray launch at desktop login."
+                description="Launch hardware management and the system tray automatically at desktop sign-in."
               >
                 <div className="flex items-center justify-between gap-4">
                   <div>
                     <div className="text-xs font-semibold text-white">
-                      Start Background Service & Tray at Login
+                      Launch at Login
                     </div>
-                    <div className="text-[11px] text-[#8A8A96]">
-                      Enables systemd user daemon (logitech-hub-linux.service)
-                      and tray autostart.
+                    <div className="text-xs text-[#949BA6] mt-0.5">
+                      Keeps device profiles, lighting, and battery alerts active in the
+                      background.
                     </div>
                   </div>
                   <ToggleSwitch
@@ -825,20 +817,20 @@ export const SettingsPanel = memo(function SettingsPanel({
               </SectionCard>
 
               <SectionCard
-                title="Appearance & Density"
-                description="Customize highlight accent color and home card spacing."
+                title="Appearance"
+                description="Customize interface accent color and device card density."
               >
-                <div className="space-y-4">
+                <div className="space-y-5">
                   <div className="flex items-center justify-between gap-4">
                     <div>
                       <div className="text-xs font-semibold text-white">
                         Accent Color
                       </div>
-                      <div className="text-[11px] text-[#8A8A96]">
-                        Applied to active controls, tabs, and keyboard focus.
+                      <div className="text-xs text-[#949BA6] mt-0.5">
+                        Highlighted across active controls, sliders, and selection tabs.
                       </div>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2.5">
                       {ACCENTS.map((a) => {
                         const active =
                           uiPrefs.accent.toUpperCase() === a.hex.toUpperCase();
@@ -851,7 +843,7 @@ export const SettingsPanel = memo(function SettingsPanel({
                             onClick={() =>
                               onChangeUiPrefs({ ...uiPrefs, accent: a.hex })
                             }
-                            className={`w-6 h-6 rounded-full border cursor-pointer transition-transform hover:scale-110 ${
+                            className={`w-7 h-7 rounded-full border cursor-pointer transition-transform hover:scale-110 ${
                               active
                                 ? "border-white ring-2 ring-white/40"
                                 : "border-white/20"
@@ -863,16 +855,16 @@ export const SettingsPanel = memo(function SettingsPanel({
                     </div>
                   </div>
 
-                  <div className="flex items-center justify-between gap-4 pt-3 border-t border-[#1E1E26]">
+                  <div className="flex items-center justify-between gap-4 pt-4 border-t border-[#262A32]">
                     <div>
                       <div className="text-xs font-semibold text-white">
                         Home Grid Density
                       </div>
-                      <div className="text-[11px] text-[#8A8A96]">
-                        Adjust device card sizing on Home.
+                      <div className="text-xs text-[#949BA6] mt-0.5">
+                        Choose comfortable or compact spacing on the Home screen.
                       </div>
                     </div>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-2">
                       {(["comfortable", "compact"] as UiDensity[]).map(
                         (mode) => {
                           const active = uiPrefs.density === mode;
@@ -891,10 +883,10 @@ export const SettingsPanel = memo(function SettingsPanel({
                                     }
                                   : undefined
                               }
-                              className={`h-7 px-3 rounded-md text-[11px] font-semibold capitalize border transition-colors cursor-pointer ${
+                              className={`h-9 px-3.5 rounded-md text-xs font-semibold capitalize border transition-colors cursor-pointer ${
                                 active
-                                  ? "text-[#08080A]"
-                                  : "bg-[#1A1A21] border-[#26262E] text-[#9A9AA6] hover:text-white"
+                                  ? "text-[#0B0C0E]"
+                                  : "bg-[#181B20] border-[#262A32] text-[#949BA6] hover:text-white"
                               }`}
                             >
                               {mode}
@@ -922,13 +914,13 @@ export const SettingsPanel = memo(function SettingsPanel({
           {section === "notifications" && (
             <SectionCard
               title="Desktop Battery Notifications"
-              description="Configure battery alerts sent by the background daemon with hysteresis."
+              description="Receive desktop alerts for charging state, full charge, and low-battery milestones."
               icon={Bell}
             >
               <div className="space-y-4">
                 <div className="flex items-center justify-between gap-4">
-                  <span className="text-xs font-medium text-[#D1D1DA]">
-                    Enable Desktop Battery Notifications
+                  <span className="text-xs font-medium text-[#D5DAE2]">
+                    Enable Battery Notifications
                   </span>
                   <ToggleSwitch
                     checked={draftNotif.enabled}
@@ -942,9 +934,9 @@ export const SettingsPanel = memo(function SettingsPanel({
                   />
                 </div>
 
-                <div className="flex items-center justify-between gap-4 pt-3 border-t border-[#1E1E26]">
-                  <span className="text-xs font-medium text-[#D1D1DA]">
-                    Notify when Battery Reaches 100%
+                <div className="flex items-center justify-between gap-4 pt-4 border-t border-[#262A32]">
+                  <span className="text-xs font-medium text-[#D5DAE2]">
+                    Notify When Fully Charged (100%)
                   </span>
                   <ToggleSwitch
                     checked={draftNotif.notify_full}
@@ -958,9 +950,9 @@ export const SettingsPanel = memo(function SettingsPanel({
                   />
                 </div>
 
-                <div className="flex items-center justify-between gap-4 pt-3 border-t border-[#1E1E26]">
-                  <span className="text-xs font-medium text-[#D1D1DA]">
-                    Notify on Charger Plug / Unplug
+                <div className="flex items-center justify-between gap-4 pt-4 border-t border-[#262A32]">
+                  <span className="text-xs font-medium text-[#D5DAE2]">
+                    Notify on Charger Connect &amp; Disconnect
                   </span>
                   <ToggleSwitch
                     checked={draftNotif.notify_power_events}
@@ -974,12 +966,11 @@ export const SettingsPanel = memo(function SettingsPanel({
                   />
                 </div>
 
-                <div className="space-y-2 pt-3 border-t border-[#1E1E26]">
-                  <div className="text-[11px] text-[#8A8A96]">
-                    Discharge Alert Milestones (fires once per downward
-                    crossing)
+                <div className="space-y-2.5 pt-4 border-t border-[#262A32]">
+                  <div className="text-xs text-[#949BA6]">
+                    Low-Battery Alert Thresholds
                   </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-2">
                     {MILESTONES.map((m) => {
                       const active = draftNotif.thresholds.includes(m);
                       return (
@@ -995,10 +986,10 @@ export const SettingsPanel = memo(function SettingsPanel({
                                 }
                               : undefined
                           }
-                          className={`px-3 py-1.5 rounded-md text-xs font-semibold border transition-colors cursor-pointer ${
+                          className={`h-9 px-3.5 rounded-md text-xs font-semibold border transition-colors cursor-pointer ${
                             active
                               ? "bg-[#00B8FC]/15"
-                              : "bg-[#1A1A21] border-[#26262E] text-[#8A8A96] hover:text-white"
+                              : "bg-[#181B20] border-[#262A32] text-[#949BA6] hover:text-white"
                           }`}
                         >
                           {m}%
@@ -1013,9 +1004,9 @@ export const SettingsPanel = memo(function SettingsPanel({
                     type="button"
                     onClick={() => onSaveNotifications(draftNotif)}
                     style={{ backgroundColor: "var(--ghub-accent)" }}
-                    className="h-9 px-4 rounded-md text-[#08080A] text-xs font-bold uppercase tracking-wide flex items-center gap-1.5 cursor-pointer hover:opacity-90"
+                    className="h-10 px-5 rounded-md text-[#0B0C0E] text-xs font-bold uppercase tracking-wide flex items-center gap-2 cursor-pointer hover:opacity-90"
                   >
-                    <Save className="w-3.5 h-3.5" />
+                    <Save className="w-4 h-4" />
                     <span>Save Notification Settings</span>
                   </button>
                 </div>
@@ -1025,15 +1016,15 @@ export const SettingsPanel = memo(function SettingsPanel({
 
           {section === "backup" && (
             <SectionCard
-              title="Backup & Restore (config.toml)"
-              description="Export full daemon configuration or restore a validated TOML backup atomically with 0600 permissions."
+              title="Backup & Restore"
+              description="Save a complete backup of your profiles, notifications, and application rules, or restore from a saved file."
               icon={Database}
             >
               <div className="space-y-4">
                 {configFeedback && (
                   <div
                     role="alert"
-                    className={`flex items-start gap-2.5 p-3 rounded-lg border text-xs ${
+                    className={`flex items-start gap-2.5 p-3.5 rounded-md border text-xs ${
                       configFeedback.type === "success"
                         ? "bg-[#00E676]/10 border-[#00E676]/30 text-[#00E676]"
                         : "bg-[#FF4D6D]/10 border-[#FF4D6D]/30 text-[#FF8FA3]"
@@ -1058,16 +1049,15 @@ export const SettingsPanel = memo(function SettingsPanel({
                   </div>
                 )}
 
-                {/* Export Full config.toml */}
-                <div className="p-3.5 rounded-lg bg-[#0F0F13] border border-[#1E1E26] space-y-3">
-                  <div className="flex items-center justify-between gap-3">
+                {/* Export Full Configuration */}
+                <div className="p-4 rounded-md bg-[#181B20] border border-[#262A32] space-y-3">
+                  <div className="flex items-center justify-between gap-4">
                     <div>
                       <div className="text-xs font-semibold text-white">
                         Export Full Configuration
                       </div>
-                      <div className="text-[11px] text-[#8A8A96]">
-                        Includes all profiles, notification settings, and app
-                        rules.
+                      <div className="text-xs text-[#949BA6] mt-0.5">
+                        Saves all device profiles, notification preferences, and app rules.
                       </div>
                     </div>
                     <button
@@ -1075,55 +1065,54 @@ export const SettingsPanel = memo(function SettingsPanel({
                       disabled={configBusy || !daemonOnline}
                       onClick={() => void handleExportConfig()}
                       style={{ backgroundColor: "var(--ghub-accent)" }}
-                      className="h-8 px-3.5 rounded-md text-[#08080A] text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed"
+                      className="h-10 px-4 rounded-md text-[#0B0C0E] text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed"
                     >
-                      <Download className="w-3.5 h-3.5" />
-                      <span>Export config.toml</span>
+                      <Download className="w-4 h-4" />
+                      <span>Export Backup</span>
                     </button>
                   </div>
 
                   {exportResult && (
-                    <div className="pt-2 border-t border-[#1E1E26] space-y-2">
-                      <div className="flex items-center justify-between gap-2 text-[11px] text-[#9A9AA6]">
+                    <div className="pt-3 border-t border-[#262A32] space-y-2.5">
+                      <div className="flex items-center justify-between gap-2 text-xs text-[#949BA6]">
                         <span className="font-mono truncate">
                           {exportResult.path}
                         </span>
-                        <div className="flex items-center gap-1.5 shrink-0">
+                        <div className="flex items-center gap-2 shrink-0">
                           <button
                             type="button"
                             onClick={() => void handleCopyToml()}
-                            className="h-7 px-2.5 rounded bg-[#1A1A21] hover:bg-[#24242E] border border-[#2C2C38] text-white flex items-center gap-1 cursor-pointer"
+                            className="h-8 px-3 rounded-md bg-[#131519] hover:bg-[#20242C] border border-[#262A32] text-white flex items-center gap-1.5 cursor-pointer"
                           >
-                            <Copy className="w-3 h-3" />
+                            <Copy className="w-3.5 h-3.5" />
                             <span>Copy</span>
                           </button>
                           <button
                             type="button"
                             onClick={handleDownloadBlob}
-                            className="h-7 px-2.5 rounded bg-[#1A1A21] hover:bg-[#24242E] border border-[#2C2C38] text-white flex items-center gap-1 cursor-pointer"
+                            className="h-8 px-3 rounded-md bg-[#131519] hover:bg-[#20242C] border border-[#262A32] text-white flex items-center gap-1.5 cursor-pointer"
                           >
-                            <FileText className="w-3 h-3" />
+                            <FileText className="w-3.5 h-3.5" />
                             <span>Save Copy</span>
                           </button>
                         </div>
                       </div>
-                      <pre className="max-h-36 overflow-auto p-2.5 rounded bg-[#08080A] border border-[#1C1C22] text-[10px] font-mono text-[#B6B6C4] leading-relaxed">
+                      <pre className="max-h-36 overflow-auto p-3 rounded-md bg-[#0B0C0E] border border-[#262A32] text-[11px] font-mono text-[#B8C0CC] leading-relaxed">
                         {exportResult.toml}
                       </pre>
                     </div>
                   )}
                 </div>
 
-                {/* Import Full config.toml */}
-                <div className="p-3.5 rounded-lg bg-[#0F0F13] border border-[#1E1E26] space-y-3">
-                  <div className="flex items-center justify-between gap-3">
+                {/* Import Configuration Backup */}
+                <div className="p-4 rounded-md bg-[#181B20] border border-[#262A32] space-y-3">
+                  <div className="flex items-center justify-between gap-4">
                     <div>
                       <div className="text-xs font-semibold text-white">
-                        Import Configuration Backup
+                        Restore Configuration Backup
                       </div>
-                      <div className="text-[11px] text-[#8A8A96]">
-                        Strictly validated before writing; invalid TOML never
-                        overwrites your active config.
+                      <div className="text-xs text-[#949BA6] mt-0.5">
+                        Validates the backup file before applying any changes.
                       </div>
                     </div>
                     <input
@@ -1137,9 +1126,9 @@ export const SettingsPanel = memo(function SettingsPanel({
                       type="button"
                       disabled={configBusy || !daemonOnline}
                       onClick={() => fileInputRef.current?.click()}
-                      className="h-8 px-3 rounded-md bg-[#1C1C24] hover:bg-[#262630] border border-[#2E2E3A] text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
+                      className="h-10 px-4 rounded-md bg-[#131519] hover:bg-[#20242C] border border-[#262A32] text-xs font-semibold text-white flex items-center gap-2 cursor-pointer whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
                     >
-                      <FolderOpen className="w-3.5 h-3.5 text-[var(--ghub-accent)]" />
+                      <FolderOpen className="w-4 h-4 text-[var(--ghub-accent)]" />
                       <span>Choose File</span>
                     </button>
                   </div>
@@ -1150,7 +1139,7 @@ export const SettingsPanel = memo(function SettingsPanel({
                       value={configPathInput}
                       onChange={(e) => setConfigPathInput(e.target.value)}
                       placeholder="/path/to/config.toml"
-                      className="flex-1 h-8 px-2.5 rounded-md bg-[#141418] border border-[#2C2C36] text-xs text-white placeholder-[#6E6E7A] outline-none focus:border-[var(--ghub-accent)]"
+                      className="flex-1 h-10 px-3 rounded-md bg-[#131519] border border-[#262A32] text-xs text-white placeholder-[#6E7682] outline-none focus:border-[var(--ghub-accent)]"
                     />
                     <button
                       type="button"
@@ -1158,9 +1147,9 @@ export const SettingsPanel = memo(function SettingsPanel({
                         configBusy || !daemonOnline || !configPathInput.trim()
                       }
                       onClick={() => void handleImportPath()}
-                      className="h-8 px-3 rounded-md bg-[#1C1C24] hover:bg-[#262630] border border-[#2E2E3A] text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
+                      className="h-10 px-4 rounded-md bg-[#131519] hover:bg-[#20242C] border border-[#262A32] text-xs font-semibold text-white flex items-center gap-2 cursor-pointer whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
                     >
-                      <Upload className="w-3.5 h-3.5 text-[var(--ghub-accent)]" />
+                      <Upload className="w-4 h-4 text-[var(--ghub-accent)]" />
                       <span>Import Path</span>
                     </button>
                   </div>
@@ -1172,36 +1161,36 @@ export const SettingsPanel = memo(function SettingsPanel({
           {section === "profiles" && (
             <>
               <SectionCard
-                title={`Single Profile Portability (${activeProfile})`}
-                description="Export or import an individual device profile without replacing global app settings."
+                title={`Profile Portability (${activeProfile})`}
+                description="Export or import a single device profile without overwriting global preferences."
                 icon={UserCog}
               >
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="text-xs text-[#D1D1DA]">
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between gap-4">
+                    <span className="text-xs text-[#D5DAE2]">
                       Export active profile{" "}
                       <strong className="text-white capitalize">
                         {activeProfile}
                       </strong>{" "}
-                      to TOML
+                      for sharing or backup
                     </span>
                     <button
                       type="button"
                       onClick={onExportProfile}
                       style={{ backgroundColor: "var(--ghub-accent)" }}
-                      className="h-8 px-3 rounded-md text-[#08080A] text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap hover:opacity-90"
+                      className="h-10 px-4 rounded-md text-[#0B0C0E] text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap hover:opacity-90"
                     >
-                      <Download className="w-3.5 h-3.5" />
+                      <Download className="w-4 h-4" />
                       <span>Export Profile</span>
                     </button>
                   </div>
-                  <div className="flex items-center gap-2 pt-2 border-t border-[#1E1E26]">
+                  <div className="flex items-center gap-2 pt-3 border-t border-[#262A32]">
                     <input
                       type="text"
                       value={profileImportPath}
                       onChange={(e) => setProfileImportPath(e.target.value)}
                       placeholder="/path/to/profile.toml"
-                      className="flex-1 h-8 px-2.5 rounded-md bg-[#0F0F13] border border-[#2C2C36] text-xs text-white placeholder-[#6E6E7A] outline-none focus:border-[var(--ghub-accent)]"
+                      className="flex-1 h-10 px-3 rounded-md bg-[#181B20] border border-[#262A32] text-xs text-white placeholder-[#6E7682] outline-none focus:border-[var(--ghub-accent)]"
                     />
                     <button
                       type="button"
@@ -1211,9 +1200,9 @@ export const SettingsPanel = memo(function SettingsPanel({
                           setProfileImportPath("");
                         }
                       }}
-                      className="h-8 px-3 rounded-md bg-[#1C1C24] hover:bg-[#262630] border border-[#2E2E3A] text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                      className="h-10 px-4 rounded-md bg-[#181B20] hover:bg-[#20242C] border border-[#262A32] text-xs font-semibold text-white flex items-center gap-2 cursor-pointer whitespace-nowrap"
                     >
-                      <Upload className="w-3.5 h-3.5 text-[var(--ghub-accent)]" />
+                      <Upload className="w-4 h-4 text-[var(--ghub-accent)]" />
                       <span>Import</span>
                     </button>
                   </div>
@@ -1222,21 +1211,21 @@ export const SettingsPanel = memo(function SettingsPanel({
 
               <SectionCard
                 title="Factory Reset"
-                description="Restore default profiles, DPI stages, RGB lighting, sidetone, auto-off, button mappings, appearance, and notifications."
+                description="Restore all device profiles, sensitivity stages, lighting effects, button bindings, and notification settings to factory defaults."
               >
                 {!confirmReset ? (
                   <div className="flex items-center justify-end">
                     <button
                       type="button"
                       onClick={() => setConfirmReset(true)}
-                      className="h-9 px-3.5 rounded-md bg-[#FF4D6D]/15 hover:bg-[#FF4D6D]/25 border border-[#FF4D6D]/40 text-[#FF4D6D] text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                      className="h-10 px-4 rounded-md bg-[#FF4D6D]/15 hover:bg-[#FF4D6D]/25 border border-[#FF4D6D]/40 text-[#FF4D6D] text-xs font-semibold flex items-center gap-2 cursor-pointer whitespace-nowrap"
                     >
-                      <RotateCcw className="w-3.5 h-3.5" />
+                      <RotateCcw className="w-4 h-4" />
                       <span>Reset to Defaults</span>
                     </button>
                   </div>
                 ) : (
-                  <div className="p-3 rounded-lg bg-[#FF4D6D]/10 border border-[#FF4D6D]/40 space-y-2.5">
+                  <div className="p-4 rounded-md bg-[#FF4D6D]/10 border border-[#FF4D6D]/40 space-y-3">
                     <div className="text-xs text-white font-medium">
                       Reset all settings and connected devices to factory
                       defaults?
@@ -1245,7 +1234,7 @@ export const SettingsPanel = memo(function SettingsPanel({
                       <button
                         type="button"
                         onClick={() => setConfirmReset(false)}
-                        className="h-8 px-3 rounded-md bg-[#1C1C24] hover:bg-[#262630] border border-[#2E2E3A] text-xs text-[#D1D1DA] cursor-pointer"
+                        className="h-9 px-3.5 rounded-md bg-[#181B20] hover:bg-[#20242C] border border-[#262A32] text-xs text-[#D5DAE2] cursor-pointer"
                       >
                         Cancel
                       </button>
@@ -1255,7 +1244,7 @@ export const SettingsPanel = memo(function SettingsPanel({
                           setConfirmReset(false);
                           onResetDefaults();
                         }}
-                        className="h-8 px-3.5 rounded-md bg-[#FF4D6D] hover:bg-[#FF637F] text-white text-xs font-bold cursor-pointer"
+                        className="h-9 px-4 rounded-md bg-[#FF4D6D] hover:bg-[#FF637F] text-white text-xs font-bold cursor-pointer"
                       >
                         Confirm Reset
                       </button>

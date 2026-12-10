@@ -181,31 +181,31 @@ export function LightsyncPanel({
   const showBrightness = draft.effect !== "off";
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       <div>
         <h2 className="text-lg font-semibold text-white tracking-tight">
           LIGHTSYNC
         </h2>
-        <p className="text-xs text-[#9A9AA6] mt-0.5">
+        <p className="text-xs text-[#949BA6] mt-1">
           {deviceId === "g403"
-            ? "Primary wheel & logo lighting via HID++ 2.0 / ratbagd"
-            : "Dual-zone front & upper light bars via HID++ 2.0"}
+            ? "Customize primary wheel and logo illumination."
+            : "Configure dual-zone headset lighting effects."}
         </p>
       </div>
 
       {/* Cross-Device LIGHTSYNC Sync Toggle */}
-      <div className="p-3 rounded-lg bg-[#17171E] border border-[#24242E] space-y-2">
-        <div className="flex items-center justify-between gap-2">
+      <div className="p-4 rounded-md bg-[#181B20] border border-[#262A32] space-y-2.5">
+        <div className="flex items-center justify-between gap-3">
           <div className="space-y-0.5">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-white flex items-center gap-1.5">
+            <span className="text-xs font-bold uppercase tracking-wider text-white flex items-center gap-1.5">
               <Layers
                 className={`w-3.5 h-3.5 ${
-                  syncDevices ? "text-[#00B8FC]" : "text-[#9A9AA6]"
+                  syncDevices ? "text-[#00B8FC]" : "text-[#949BA6]"
                 }`}
               />
               <span>SYNC ALL DEVICES</span>
             </span>
-            <p className="text-[11px] text-[#8A8A96] leading-snug">
+            <p className="text-xs text-[#949BA6] leading-snug">
               Mirror effect, color, brightness &amp; speed across mouse and headset
             </p>
           </div>
@@ -218,12 +218,12 @@ export function LightsyncPanel({
             style={
               syncDevices ? { backgroundColor: "var(--ghub-accent)" } : undefined
             }
-            className={`w-10 h-5 shrink-0 rounded-full transition-colors p-0.5 cursor-pointer ${
-              syncDevices ? "" : "bg-[#2A2A34]"
+            className={`w-11 h-6 shrink-0 rounded-full transition-colors p-0.5 cursor-pointer ${
+              syncDevices ? "" : "bg-[#262A32]"
             }`}
           >
             <span
-              className={`block w-4 h-4 rounded-full bg-white transition-transform ${
+              className={`block w-5 h-5 rounded-full bg-white transition-transform ${
                 syncDevices ? "translate-x-5" : "translate-x-0"
               }`}
             />
@@ -232,33 +232,33 @@ export function LightsyncPanel({
         {syncDevices && (
           <div className="pt-0.5">
             <span
-              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider border ${
+              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-sm text-[11px] font-semibold uppercase tracking-wider border ${
                 bothRgbConnected
-                  ? "bg-[#00B8FC]/15 border-[#00B8FC]/35 text-[#00B8FC]"
-                  : "bg-[#22222C] border-[#32323F] text-[#B0B0BC]"
+                  ? "bg-[#00B8FC]/15 border-[#00B8FC]/40 text-[#00B8FC]"
+                  : "bg-[#131519] border-[#262A32] text-[#B8C0CC]"
               }`}
             >
               <span
                 className={`w-1.5 h-1.5 rounded-full ${
-                  bothRgbConnected ? "bg-[#00B8FC]" : "bg-[#8A8A96]"
+                  bothRgbConnected ? "bg-[#00B8FC]" : "bg-[#949BA6]"
                 }`}
               />
               {bothRgbConnected
-                ? "MOUSE + HEADSET SYNCED"
-                : "CROSS-DEVICE SYNC ON"}
+                ? "Mouse + Headset Synced"
+                : "Cross-Device Sync Active"}
             </span>
           </div>
         )}
       </div>
 
       {/* Zone Controls + Sync Lighting Zones Toggle */}
-      <div className="p-3 rounded-lg bg-[#17171E] border border-[#24242E] space-y-2.5">
+      <div className="p-4 rounded-md bg-[#181B20] border border-[#262A32] space-y-3">
         <div className="flex items-center justify-between">
-          <span className="text-[11px] font-semibold uppercase tracking-wider text-[#C4C4CE] flex items-center gap-1.5">
+          <span className="text-xs font-semibold uppercase tracking-wider text-[#D5DAE2] flex items-center gap-1.5">
             {syncZones ? (
               <Link2 className="w-3.5 h-3.5 text-[#00B8FC]" />
             ) : (
-              <Unlink2 className="w-3.5 h-3.5 text-[#9A9AA6]" />
+              <Unlink2 className="w-3.5 h-3.5 text-[#949BA6]" />
             )}
             <span>Sync Lighting Zones</span>
           </span>
@@ -271,19 +271,19 @@ export function LightsyncPanel({
             style={
               syncZones ? { backgroundColor: "var(--ghub-accent)" } : undefined
             }
-            className={`w-10 h-5 rounded-full transition-colors p-0.5 cursor-pointer ${
-              syncZones ? "" : "bg-[#2A2A34]"
+            className={`w-11 h-6 rounded-full transition-colors p-0.5 cursor-pointer ${
+              syncZones ? "" : "bg-[#262A32]"
             }`}
           >
             <span
-              className={`block w-4 h-4 rounded-full bg-white transition-transform ${
+              className={`block w-5 h-5 rounded-full bg-white transition-transform ${
                 syncZones ? "translate-x-5" : "translate-x-0"
               }`}
             />
           </button>
         </div>
 
-        <div className="grid grid-cols-2 gap-1.5">
+        <div className="grid grid-cols-2 gap-2">
           {([0, 1] as const).map((zoneIdx) => {
             const selected = syncZones || activeZone === zoneIdx;
             const zoneColor = zoneIdx === 0 ? primaryHex : secondaryHex;
@@ -296,12 +296,12 @@ export function LightsyncPanel({
                   setActiveZone(zoneIdx);
                   setHsv(hexToHsv(zoneColor));
                 }}
-                className={`h-8 px-2.5 rounded-md border text-[11px] font-bold tracking-wider uppercase flex items-center justify-between transition-colors ${
+                className={`h-10 px-3 rounded-md border text-xs font-bold tracking-wider uppercase flex items-center justify-between transition-colors ${
                   syncZones
-                    ? "bg-[#1D1D26] border-[#2C2C38] text-[#9A9AA6] cursor-default"
+                    ? "bg-[#131519] border-[#262A32] text-[#949BA6] cursor-default"
                     : selected
                       ? "bg-[#00B8FC]/15 border-[#00B8FC] text-white cursor-pointer"
-                      : "bg-[#14141A] border-[#262630] text-[#8A8A96] hover:text-white cursor-pointer"
+                      : "bg-[#131519] border-[#262A32] text-[#949BA6] hover:text-white cursor-pointer"
                 }`}
               >
                 <span>{zoneLabels[zoneIdx]}</span>
@@ -319,10 +319,10 @@ export function LightsyncPanel({
       </div>
 
       {/* Effect Selector */}
-      <div className="space-y-1.5">
+      <div className="space-y-2">
         <label
           htmlFor="lightsync-effect"
-          className="text-[11px] font-semibold uppercase tracking-wider text-[#9A9AA6]"
+          className="text-xs font-semibold uppercase tracking-wider text-[#949BA6] block"
         >
           Effect
         </label>
@@ -333,7 +333,7 @@ export function LightsyncPanel({
             const effect = e.target.value as RgbEffect;
             emit({ ...draft, effect });
           }}
-          className="w-full h-9 px-3 rounded-md bg-[#1A1A21] border border-[#2C2C36] text-xs font-medium text-white outline-none focus:border-[#00B8FC] cursor-pointer"
+          className="w-full h-10 px-3 rounded-md bg-[#181B20] border border-[#262A32] text-xs font-medium text-white outline-none focus:border-[#00B8FC] cursor-pointer"
         >
           {EFFECTS.map((ef) => {
             const disabled = syncDevices && ef.value === "battery_reactive";
@@ -342,7 +342,7 @@ export function LightsyncPanel({
                 key={ef.value}
                 value={ef.value}
                 disabled={disabled}
-                className="bg-[#141418]"
+                className="bg-[#131519]"
               >
                 {disabled
                   ? `${ef.label} (disable Sync All first)`
@@ -563,7 +563,7 @@ export function LightsyncPanel({
         type="button"
         onClick={() => emit(draft)}
         style={{ backgroundColor: "var(--ghub-accent)" }}
-        className="w-full h-9 rounded-md text-[#08080A] text-xs font-bold tracking-wide uppercase transition-opacity hover:opacity-90 cursor-pointer"
+        className="w-full h-10 rounded-md text-[#0B0C0E] text-xs font-bold tracking-wide uppercase transition-opacity hover:opacity-90 cursor-pointer"
       >
         {syncDevices ? "Apply Synced Lighting" : "Apply Lighting"}
       </button>

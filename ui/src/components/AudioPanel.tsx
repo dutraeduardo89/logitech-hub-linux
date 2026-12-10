@@ -55,7 +55,7 @@ export function AudioPanel({
   const easyeffectsAvailable = audio.easyeffects_available ?? true;
   const showWarning = !pipewireAvailable || Boolean(audio.warning);
   const warningMessage =
-    audio.warning ?? "PipeWire tools (wpctl/pactl) unavailable";
+    audio.warning ?? "System audio mixer controls are currently unavailable";
 
   const eqOptions = useMemo(() => {
     const set = new Set(audio.eq_presets ?? []);
@@ -80,8 +80,8 @@ export function AudioPanel({
         <h2 className="text-lg font-semibold text-white tracking-tight">
           Acoustics
         </h2>
-        <p className="text-xs text-[#9A9AA6] mt-0.5">
-          PipeWire levels, EasyEffects EQ, and G733 hardware sidetone.
+        <p className="text-xs text-[#949BA6] mt-1">
+          Audio levels, microphone sidetone, and equalizer presets.
         </p>
       </div>
 
@@ -139,7 +139,7 @@ export function AudioPanel({
             value={defaultOutId}
             disabled={!pipewireAvailable}
             onChange={(e) => onSetDefaultOutput(Number(e.target.value))}
-            className="w-full h-9 px-2.5 rounded-md bg-[#18181F] border border-[#26262E] text-xs text-white outline-none focus:border-[#00B8FC] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+            className="w-full h-10 px-3 rounded-md bg-[#181B20] border border-[#262A32] text-xs text-white outline-none focus:border-[#00B8FC] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
           >
             {audio.outputs.map((node) => (
               <option key={node.id} value={node.id} className="bg-[#141418]">
@@ -197,7 +197,7 @@ export function AudioPanel({
             value={defaultInId}
             disabled={!pipewireAvailable}
             onChange={(e) => onSetDefaultInput(Number(e.target.value))}
-            className="w-full h-9 px-2.5 rounded-md bg-[#18181F] border border-[#26262E] text-xs text-white outline-none focus:border-[#00B8FC] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+            className="w-full h-10 px-3 rounded-md bg-[#181B20] border border-[#262A32] text-xs text-white outline-none focus:border-[#00B8FC] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
           >
             {audio.inputs.map((node) => (
               <option key={node.id} value={node.id} className="bg-[#141418]">
@@ -256,13 +256,13 @@ export function AudioPanel({
         <select
           value={audio.active_eq_preset ?? ""}
           onChange={(e) => onSetEqPreset(e.target.value || null)}
-          className="w-full h-9 px-2.5 rounded-md bg-[#18181F] border border-[#26262E] text-xs text-white outline-none focus:border-[#00B8FC] cursor-pointer"
+          className="w-full h-10 px-3 rounded-md bg-[#181B20] border border-[#262A32] text-xs text-white outline-none focus:border-[#00B8FC] cursor-pointer"
         >
-          <option value="" className="bg-[#141418]">
+          <option value="" className="bg-[#131519]">
             Bypass / None
           </option>
           {eqOptions.map((preset) => (
-            <option key={preset} value={preset} className="bg-[#141418]">
+            <option key={preset} value={preset} className="bg-[#131519]">
               {preset}
             </option>
           ))}
@@ -273,26 +273,25 @@ export function AudioPanel({
             type="text"
             value={customPreset}
             maxLength={64}
-            placeholder="Custom EasyEffects preset..."
+            placeholder="Custom EQ preset..."
             onChange={(e) => setCustomPreset(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter") handleApplyCustomPreset();
             }}
-            className="flex-1 h-8 px-2.5 rounded-md bg-[#18181F] border border-[#26262E] text-xs text-white placeholder:text-[#6B6B76] outline-none focus:border-[#00B8FC]"
+            className="flex-1 h-10 px-3 rounded-md bg-[#181B20] border border-[#262A32] text-xs text-white placeholder:text-[#6E7682] outline-none focus:border-[#00B8FC]"
           />
           <button
             type="button"
             onClick={handleApplyCustomPreset}
-            className="h-8 px-3 rounded-md bg-[#18181F] border border-[#26262E] text-xs font-medium text-[#D1D1DA] hover:text-white hover:border-[#00B8FC] transition-colors cursor-pointer"
+            className="h-10 px-4 rounded-md bg-[#181B20] border border-[#262A32] text-xs font-semibold text-[#D5DAE2] hover:text-white hover:border-[#00B8FC] transition-colors cursor-pointer"
           >
             Apply
           </button>
         </div>
 
         {!easyeffectsAvailable && (
-          <p className="text-[11px] text-[#9A9AA6]">
-            EasyEffects not detected — selected preset is saved to active
-            profile.
+          <p className="text-xs text-[#949BA6]">
+            Equalizer integration not detected — your selection is saved to the active profile.
           </p>
         )}
       </div>

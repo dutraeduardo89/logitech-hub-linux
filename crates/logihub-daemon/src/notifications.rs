@@ -23,6 +23,10 @@ pub enum BatteryAlert {
     PowerStateChanged {
         /// `true` when charging started, `false` when unplugged.
         charging: bool,
+        /// Battery percentage observed on transition, if known.
+        percentage: Option<u8>,
+        /// Estimated minutes to full (when charging) or remaining runtime (when unplugged).
+        estimated_minutes: Option<u32>,
     },
 }
 
@@ -67,10 +71,20 @@ impl NotificationTracker {
         {
             match (prev, battery.charging) {
                 (ChargingState::Discharging, ChargingState::Charging | ChargingState::Full) => {
-                    alerts.push(BatteryAlert::PowerStateChanged { charging: true });
+                    alerts.push(BatteryAlert::PowerStateChanged {
+                        charging: true,
+                        percentage: battery.percentage,
+                        estimated_minutes: battery
+                            .estimated_charge_minutes
+                            .or(battery.estimated_minutes),
+                    });
                 }
                 (ChargingState::Charging | ChargingState::Full, ChargingState::Discharging) => {
-                    alerts.push(BatteryAlert::PowerStateChanged { charging: false });
+                    alerts.push(BatteryAlert::PowerStateChanged {
+                        charging: false,
+                        percentage: battery.percentage,
+                        estimated_minutes: battery.estimated_minutes,
+                    });
                 }
                 _ => {}
             }
@@ -163,6 +177,16 @@ impl NotificationTracker {
     }
 }
 
+fn format_eta_compact(minutes: u32) -> String {
+    let h = minutes / 60;
+    let m = minutes % 60;
+    if h > 0 {
+        format!("~{h}h {m}m")
+    } else {
+        format!("~{m}m")
+    }
+}
+
 /// Maps a `BatteryAlert` into `(summary, body, urgency, icon_name)`.
 pub fn notification_payload(alert: &BatteryAlert) -> (&'static str, String, u8, &'static str) {
     match alert {
@@ -184,18 +208,36 @@ pub fn notification_payload(alert: &BatteryAlert) -> (&'static str, String, u8, 
             1u8,
             "battery-full-charged",
         ),
-        BatteryAlert::PowerStateChanged { charging: true } => (
-            "Logitech G733 Charging",
-            "USB-C charger connected.".to_string(),
-            0u8,
-            "battery-good-charging",
-        ),
-        BatteryAlert::PowerStateChanged { charging: false } => (
-            "Logitech G733 Unplugged",
-            "Running on wireless battery.".to_string(),
-            0u8,
-            "audio-headset",
-        ),
+        BatteryAlert::PowerStateChanged {
+            charging: true,
+            percentage,
+            estimated_minutes,
+        } => {
+            let body = match (percentage, estimated_minutes) {
+                (Some(pct), Some(mins)) => format!(
+                    "USB-C charger connected ({pct}% • {} to full).",
+                    format_eta_compact(*mins)
+                ),
+                (Some(pct), None) => format!("USB-C charger connected ({pct}%)."),
+                (None, _) => "USB-C charger connected.".to_string(),
+            };
+            ("Logitech G733 Charging", body, 0u8, "battery-good-charging")
+        }
+        BatteryAlert::PowerStateChanged {
+            charging: false,
+            percentage,
+            estimated_minutes,
+        } => {
+            let body = match (percentage, estimated_minutes) {
+                (Some(pct), Some(mins)) => format!(
+                    "Running on wireless battery ({pct}% • {} left).",
+                    format_eta_compact(*mins)
+                ),
+                (Some(pct), None) => format!("Running on wireless battery ({pct}%)."),
+                (None, _) => "Running on wireless battery.".to_string(),
+            };
+            ("Logitech G733 Unplugged", body, 0u8, "audio-headset")
+        }
     }
 }
 
@@ -244,6 +286,7 @@ mod tests {
             percentage: Some(pct),
             charging,
             estimated_minutes: None,
+            estimated_charge_minutes: None,
         }
     }
 
@@ -315,11 +358,19 @@ mod tests {
         // Brief charge from 19% -> 24% (< 25% hysteresis) and unplug must NOT re-fire 20%.
         assert_eq!(
             tracker.evaluate(&state(24, ChargingState::Charging), &cfg),
-            vec![BatteryAlert::PowerStateChanged { charging: true }]
+            vec![BatteryAlert::PowerStateChanged {
+                charging: true,
+                percentage: Some(24),
+                estimated_minutes: None,
+            }]
         );
         assert_eq!(
             tracker.evaluate(&state(24, ChargingState::Discharging), &cfg),
-            vec![BatteryAlert::PowerStateChanged { charging: false }]
+            vec![BatteryAlert::PowerStateChanged {
+                charging: false,
+                percentage: Some(24),
+                estimated_minutes: None,
+            }]
         );
         assert!(
             tracker
@@ -384,7 +435,11 @@ mod tests {
         );
         assert_eq!(
             tracker.evaluate(&state(80, ChargingState::Charging), &cfg),
-            vec![BatteryAlert::PowerStateChanged { charging: true }]
+            vec![BatteryAlert::PowerStateChanged {
+                charging: true,
+                percentage: Some(80),
+                estimated_minutes: None,
+            }]
         );
         assert_eq!(
             tracker.evaluate(&state(100, ChargingState::Full), &cfg),
@@ -403,7 +458,11 @@ mod tests {
         );
         assert_eq!(
             tracker.evaluate(&state(99, ChargingState::Discharging), &cfg),
-            vec![BatteryAlert::PowerStateChanged { charging: false }]
+            vec![BatteryAlert::PowerStateChanged {
+                charging: false,
+                percentage: Some(99),
+                estimated_minutes: None,
+            }]
         );
         // Re-plugging above 95% still suppresses duplicate Full; discharging <= 95% re-arms it.
         assert_eq!(
@@ -412,11 +471,95 @@ mod tests {
         );
         assert_eq!(
             tracker.evaluate(&state(94, ChargingState::Charging), &cfg),
-            vec![BatteryAlert::PowerStateChanged { charging: true }]
+            vec![BatteryAlert::PowerStateChanged {
+                charging: true,
+                percentage: Some(94),
+                estimated_minutes: None,
+            }]
         );
         assert_eq!(
             tracker.evaluate(&state(100, ChargingState::Full), &cfg),
             vec![BatteryAlert::Full]
+        );
+    }
+
+    #[test]
+    fn discharging_charging_full_discharging_lifecycle_includes_pct_eta_and_low_thresholds() {
+        let mut tracker = NotificationTracker::new();
+        let cfg = NotificationSettings {
+            enabled: true,
+            thresholds: vec![25, 10, 5],
+            notify_full: true,
+            notify_power_events: true,
+        };
+
+        // Seed discharging at 40%
+        assert!(
+            tracker
+                .evaluate(&state(40, ChargingState::Discharging), &cfg)
+                .is_empty()
+        );
+
+        // Plug in at 40% with 112m to full
+        let plug_alerts = tracker.evaluate(
+            &BatteryState {
+                voltage_mv: Some(3880),
+                percentage: Some(40),
+                charging: ChargingState::Charging,
+                estimated_minutes: Some(112),
+                estimated_charge_minutes: Some(112),
+            },
+            &cfg,
+        );
+        assert_eq!(plug_alerts.len(), 1);
+        let (sum_plug, body_plug, _, _) = notification_payload(&plug_alerts[0]);
+        assert_eq!(sum_plug, "Logitech G733 Charging");
+        assert!(body_plug.contains("40%") && body_plug.contains("~1h 52m to full"));
+
+        // Reach 100% Full once (repeat 100% must not duplicate)
+        assert_eq!(
+            tracker.evaluate(&state(100, ChargingState::Full), &cfg),
+            vec![BatteryAlert::Full]
+        );
+        assert!(
+            tracker
+                .evaluate(&state(100, ChargingState::Full), &cfg)
+                .is_empty()
+        );
+
+        // Unplug at 100% with 1200m runtime left
+        let unplug_alerts = tracker.evaluate(
+            &BatteryState {
+                voltage_mv: Some(4180),
+                percentage: Some(100),
+                charging: ChargingState::Discharging,
+                estimated_minutes: Some(1200),
+                estimated_charge_minutes: None,
+            },
+            &cfg,
+        );
+        assert_eq!(unplug_alerts.len(), 1);
+        let (sum_unplug, body_unplug, _, _) = notification_payload(&unplug_alerts[0]);
+        assert_eq!(sum_unplug, "Logitech G733 Unplugged");
+        assert!(body_unplug.contains("100%") && body_unplug.contains("~20h 0m left"));
+
+        // Cross 25%, 10%, 5% thresholds without duplicates
+        assert_eq!(
+            tracker.evaluate(&state(25, ChargingState::Discharging), &cfg),
+            vec![BatteryAlert::Milestone(25)]
+        );
+        assert!(
+            tracker
+                .evaluate(&state(25, ChargingState::Discharging), &cfg)
+                .is_empty()
+        );
+        assert_eq!(
+            tracker.evaluate(&state(10, ChargingState::Discharging), &cfg),
+            vec![BatteryAlert::Milestone(10)]
+        );
+        assert_eq!(
+            tracker.evaluate(&state(5, ChargingState::Discharging), &cfg),
+            vec![BatteryAlert::Milestone(5)]
         );
     }
 }
