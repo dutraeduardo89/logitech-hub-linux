@@ -2070,7 +2070,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "logihub-cli"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "clap",
  "logihub-core",
@@ -2081,7 +2081,7 @@ dependencies = [
 
 [[package]]
 name = "logihub-core"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2091,7 +2091,7 @@ dependencies = [
 
 [[package]]
 name = "logihub-daemon"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "futures-util",
  "hidapi",
@@ -2109,7 +2109,7 @@ dependencies = [
 
 [[package]]
 name = "logihub-gui"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "logihub-core",
  "serde",
@@ -2121,7 +2121,7 @@ dependencies = [
 
 [[package]]
 name = "logihub-tray"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "ksni",
  "logihub-core",
