@@ -596,27 +596,33 @@ pub fn rate_hz_to_ms(rate_hz: u16) -> Result<u8, LogiHubError> {
 }
 
 /// Descriptor returned by `OnboardProfiles::getOnboardProfilesDesc` (`0x8100` fn `0`).
+///
+/// Field offsets match the Logitech HID++ 2.0 `hidpp20_onboard_profiles_info` layout
+/// (`memory_model`, `profile_format`, `macro_format`, `profile_count`, `profile_count_oob`,
+/// `button_count`, `sector_count`, `sector_size` BE, `mechanical_layout`, `various_info`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub struct OnboardProfilesDesc {
-    /// Device memory model ID.
+    /// Device memory model ID (`resp[4]`).
     pub memory_model_id: u8,
-    /// Onboard profile binary format version/ID.
+    /// Onboard profile binary format version/ID (`resp[5]`).
     pub profile_format_id: u8,
-    /// Onboard macro format ID.
+    /// Onboard macro format ID (`resp[6]`).
     pub macro_format_id: u8,
-    /// Generic feature flags.
-    pub generic_flags: u8,
-    /// Size of each onboard memory sector in bytes.
-    pub sector_size: u16,
-    /// Total number of onboard flash sectors.
-    pub sector_count: u8,
-    /// Maximum number of onboard profile slots.
+    /// Maximum number of onboard profile slots (`resp[7]`).
     pub profile_count: u8,
-    /// Number of physical mouse buttons.
+    /// Number of out-of-box ROM profile slots (`resp[8]`).
+    pub profile_count_oob: u8,
+    /// Number of physical mouse buttons (`resp[9]`).
     pub button_count: u8,
-    /// Number of onboard LED zones.
-    pub led_count: u8,
+    /// Total number of onboard flash sectors (`resp[10]`).
+    pub sector_count: u8,
+    /// Size of each onboard memory sector in bytes (`resp[11..13]` BE).
+    pub sector_size: u16,
+    /// Mechanical layout flags (`resp[13]`).
+    pub mechanical_layout: u8,
+    /// Various onboard profile flags (`resp[14]`).
+    pub various_info: u8,
 }
 
 /// Execution mode for `OnboardProfiles` (`0x8100`).
@@ -1112,12 +1118,13 @@ impl<T: HidppAsyncTransport> HidppClient<T> {
             memory_model_id: resp[4],
             profile_format_id: resp[5],
             macro_format_id: resp[6],
-            generic_flags: resp[7],
-            sector_size: u16::from_be_bytes([resp[8], resp[9]]),
+            profile_count: resp[7],
+            profile_count_oob: resp[8],
+            button_count: resp[9],
             sector_count: resp[10],
-            profile_count: resp[11],
-            button_count: resp[12],
-            led_count: resp[13],
+            sector_size: u16::from_be_bytes([resp[11], resp[12]]),
+            mechanical_layout: resp[13],
+            various_info: resp[14],
         })
     }
 
@@ -1352,6 +1359,12 @@ impl<T: HidppAsyncTransport> HidppClient<T> {
         }
 
         let active_sector = self.get_active_profile_sector().await?;
+        if active_sector == 0x0000 {
+            return Err(LogiHubError::Unsupported(
+                "device is in host mode or has no active 0x8100 onboard profile sector (0x0000)"
+                    .into(),
+            ));
+        }
         let sector = self
             .read_onboard_sector(active_sector, usize::from(desc.sector_size))
             .await?;
@@ -1391,6 +1404,12 @@ impl<T: HidppAsyncTransport> HidppClient<T> {
 
         let desc = self.get_onboard_profiles_desc().await?;
         let active_sector = self.get_active_profile_sector().await?;
+        if active_sector == 0x0000 {
+            return Err(LogiHubError::Unsupported(
+                "device is in host mode or has no active 0x8100 onboard profile sector (0x0000)"
+                    .into(),
+            ));
+        }
         let mut sector = self
             .read_onboard_sector(active_sector, usize::from(desc.sector_size))
             .await?;
@@ -1719,8 +1738,8 @@ mod tests {
     async fn onboard_profiles_lists_slots_selects_profile_and_reads_writes_memory() {
         let transport = MockHidppTransport::new();
         transport.push_frame(0x00, 0x0a, &[0x0A, 0x00, 0x00]); // 0x8100 -> 0x0A
-        // getOnboardProfilesDesc: 3 profiles, 6 buttons, 256-byte sectors
-        transport.push_frame(0x0A, 0x0a, &[1, 1, 1, 0, 0x01, 0x00, 4, 3, 6, 2]);
+        // getOnboardProfilesDesc: 3 profiles, 1 oob, 6 buttons, 4 sectors, 256-byte sectors
+        transport.push_frame(0x0A, 0x0a, &[1, 1, 1, 3, 1, 6, 4, 0x01, 0x00, 0, 2]);
         // getActiveProfile -> sector 0x0001
         transport.push_frame(0x0A, 0x4a, &[0x00, 0x01]);
         // memoryRead(0x0000, 0x0000) directory:
@@ -1914,7 +1933,7 @@ mod tests {
         // Resolve 0x8100 -> 0x0A
         transport.push_frame(0x00, 0x0a, &[0x0A, 0x00, 0x00]);
         // read_onboard_buttons: desc (sector_size=64, 6 buttons), active_sector=1, 4x16B chunks
-        transport.push_frame(0x0A, 0x0a, &[1, 1, 1, 0, 0x00, 64, 4, 3, 6, 2]);
+        transport.push_frame(0x0A, 0x0a, &[1, 1, 1, 3, 1, 6, 4, 0x00, 64, 0, 2]);
         transport.push_frame(0x0A, 0x4a, &[0x00, 0x01]);
         for chunk in sector.chunks(16) {
             transport.push_frame(0x0A, 0x5a, chunk);
@@ -1928,7 +1947,7 @@ mod tests {
         assert_eq!(btns[5].action, "dpi_cycle_up");
 
         // No-op prepare returns None without needing write frames
-        transport.push_frame(0x0A, 0x0a, &[1, 1, 1, 0, 0x00, 64, 4, 3, 6, 2]);
+        transport.push_frame(0x0A, 0x0a, &[1, 1, 1, 3, 1, 6, 4, 0x00, 64, 0, 2]);
         transport.push_frame(0x0A, 0x4a, &[0x00, 0x01]);
         for chunk in sector.chunks(16) {
             transport.push_frame(0x0A, 0x5a, chunk);
@@ -1942,7 +1961,7 @@ mod tests {
         );
 
         // Actual change prepares sector patch and writes atomically (1x fn6 + 4x fn7 + 1x fn8)
-        transport.push_frame(0x0A, 0x0a, &[1, 1, 1, 0, 0x00, 64, 4, 3, 6, 2]);
+        transport.push_frame(0x0A, 0x0a, &[1, 1, 1, 3, 1, 6, 4, 0x00, 64, 0, 2]);
         transport.push_frame(0x0A, 0x4a, &[0x00, 0x01]);
         for chunk in sector.chunks(16) {
             transport.push_frame(0x0A, 0x5a, chunk);
@@ -1971,5 +1990,28 @@ mod tests {
         assert_eq!(tail[0].3, vec![0x00, 0x01, 0x00, 0x00, 0x00, 64]);
         assert_eq!(tail[1].2, make_fn_sw(7, DEFAULT_SOFTWARE_ID));
         assert_eq!(tail[5].2, make_fn_sw(8, DEFAULT_SOFTWARE_ID));
+    }
+
+    #[tokio::test]
+    async fn onboard_desc_decodes_real_g403_layout_and_rejects_host_mode_sector_zero() {
+        let transport = MockHidppTransport::new();
+        // Resolve 0x8100 -> 0x0A
+        transport.push_frame(0x00, 0x0a, &[0x0A, 0x00, 0x00]);
+        // Real G403 HERO 0x8100 fn0 response:
+        // mem=1, prof_fmt=1, macro_fmt=1, prof_count=5, prof_oob=1, btn_count=6, sector_count=16, sector_size=256 (0x0100)
+        transport.push_frame(0x0A, 0x0a, &[1, 1, 1, 5, 1, 6, 16, 0x01, 0x00, 1, 2]);
+
+        let mut client = HidppClient::new(transport.clone(), G403_HIDPP_TARGET);
+        let desc = client.get_onboard_profiles_desc().await.unwrap();
+        assert_eq!(desc.profile_count, 5);
+        assert_eq!(desc.button_count, 6);
+        assert_eq!(desc.sector_size, 256);
+
+        // read_onboard_buttons must reject active_sector=0x0000 cleanly without reading sector 0
+        transport.push_frame(0x0A, 0x0a, &[1, 1, 1, 5, 1, 6, 16, 0x01, 0x00, 1, 2]);
+        transport.push_frame(0x0A, 0x4a, &[0x00, 0x00]);
+        let err = client.read_onboard_buttons().await.unwrap_err();
+        assert!(matches!(err, LogiHubError::Unsupported(msg) if msg.contains("host mode")));
+        assert_eq!(transport.requests().len(), 4);
     }
 }

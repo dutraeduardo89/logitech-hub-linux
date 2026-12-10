@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1363,6 +1363,7 @@ pub struct NativeHidppG403Backend<T: HidppAsyncTransport> {
     target: HidppTarget,
     eeprom: Option<Arc<Mutex<EepromCommitGuard>>>,
     last_rgb: Mutex<Option<RgbConfig>>,
+    onboard_read_warned: AtomicBool,
 }
 
 impl<T: HidppAsyncTransport> NativeHidppG403Backend<T> {
@@ -1373,6 +1374,7 @@ impl<T: HidppAsyncTransport> NativeHidppG403Backend<T> {
             target: G403_HIDPP_TARGET,
             eeprom: None,
             last_rgb: Mutex::new(None),
+            onboard_read_warned: AtomicBool::new(false),
         }
     }
 
@@ -1384,6 +1386,23 @@ impl<T: HidppAsyncTransport> NativeHidppG403Backend<T> {
             target: G403_HIDPP_TARGET,
             eeprom: Some(guard),
             last_rgb: Mutex::new(None),
+            onboard_read_warned: AtomicBool::new(false),
+        }
+    }
+
+    fn log_onboard_unavailable(&self, stage: &str, err: &LogiHubError) {
+        if !self.onboard_read_warned.swap(true, Ordering::Relaxed) {
+            warn!(
+                stage = stage,
+                error = %err,
+                "G403 HID++ 0x8100 onboard read unavailable; enriching missing fields from ratbagd if available"
+            );
+        } else {
+            debug!(
+                stage = stage,
+                error = %err,
+                "G403 HID++ 0x8100 onboard read unavailable"
+            );
         }
     }
 
@@ -1423,7 +1442,10 @@ impl<T: HidppAsyncTransport> NativeHidppG403Backend<T> {
                 let avail = extract_available_profiles(&mapped);
                 (active, avail)
             }
-            Err(_) => (None, Vec::new()),
+            Err(err) => {
+                self.log_onboard_unavailable("list_onboard_slots", &err);
+                (None, Vec::new())
+            }
         };
 
         let mut dpi_stages = Vec::new();
@@ -1434,7 +1456,18 @@ impl<T: HidppAsyncTransport> NativeHidppG403Backend<T> {
         }
         dpi_stages.push(dpi);
 
-        let buttons = client.read_onboard_buttons().await.unwrap_or_default();
+        let buttons = match client.read_onboard_buttons().await {
+            Ok(btns) => {
+                if !btns.is_empty() {
+                    self.onboard_read_warned.store(false, Ordering::Relaxed);
+                }
+                btns
+            }
+            Err(err) => {
+                self.log_onboard_unavailable("read_onboard_buttons", &err);
+                Vec::new()
+            }
+        };
 
         Ok(G403State {
             connected: true,
@@ -1461,13 +1494,22 @@ impl<T: HidppAsyncTransport> NativeHidppG403Backend<T> {
         client.set_dpi(0, dpi).await
     }
 
-    /// Validates `stages` and updates the active sensor DPI via `0x2201` if changed.
+    /// Validates `stages` and updates a single active DPI via `0x2201` if changed.
+    ///
+    /// Returns [`LogiHubError::Unsupported`] when `stages.len() > 1` because HID++ `0x2201`
+    /// only exposes the current/default sensor DPI rather than the multi-stage onboard table,
+    /// allowing [`G403HybridBackend`] to delegate multi-stage configuration to `ratbagd`.
     pub async fn set_dpi_stages(&self, stages: &[u16]) -> Result<(), LogiHubError> {
         validate_dpi_stages(stages)?;
+        if stages.len() > 1 {
+            return Err(LogiHubError::Unsupported(
+                "native HID++ 0x2201 cannot write multi-stage DPI list; requires ratbagd".into(),
+            ));
+        }
         let _op_guard = g403_op_lock().lock().await;
         let mut client = HidppClient::new(&self.transport, self.target);
         let (current, _) = client.get_dpi(0).await?;
-        if stages.contains(&current) {
+        if current == stages[0] {
             self.record_noop("native_set_dpi_stages").await;
             return Ok(());
         }
@@ -1656,32 +1698,169 @@ impl<T: HidppAsyncTransport> NativeHidppG403Backend<T> {
 const BACKEND_UNKNOWN: u8 = 0;
 const BACKEND_NATIVE: u8 = 1;
 const BACKEND_RATBAGD: u8 = 2;
+const ENRICHMENT_CACHE_TTL: Duration = Duration::from_secs(30);
 
-/// Unified G403 HERO controller: prefers native HID++ 2.0 over [`HidActorHandle`]
-/// and automatically falls back to `ratbagd` when `hidraw` or a feature is unavailable.
+static GLOBAL_ENRICHMENT_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+enum EpochCounter {
+    Shared(&'static AtomicU64),
+    #[cfg(test)]
+    Local(AtomicU64),
+}
+
+impl EpochCounter {
+    fn load(&self) -> u64 {
+        match self {
+            Self::Shared(counter) => counter.load(Ordering::Acquire),
+            #[cfg(test)]
+            Self::Local(counter) => counter.load(Ordering::Acquire),
+        }
+    }
+
+    fn bump(&self) {
+        match self {
+            Self::Shared(counter) => {
+                counter.fetch_add(1, Ordering::AcqRel);
+            }
+            #[cfg(test)]
+            Self::Local(counter) => {
+                counter.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedFallbackEnrichment {
+    fetched_at: Instant,
+    epoch: u64,
+    active_profile: Option<u8>,
+    state: Option<G403State>,
+}
+
+fn needs_ratbag_enrichment(state: &G403State) -> bool {
+    state.buttons.is_empty() || state.dpi_stages.len() <= 1 || state.available_profiles.is_empty()
+}
+
+fn merge_g403_state_with_fallback(mut native: G403State, fallback: &G403State) -> G403State {
+    if native.dpi_stages.len() <= 1 && fallback.dpi_stages.len() > native.dpi_stages.len() {
+        native.dpi_stages = fallback.dpi_stages.clone();
+    }
+    if native.buttons.is_empty() && !fallback.buttons.is_empty() {
+        native.buttons = fallback.buttons.clone();
+    }
+    if native.available_profiles.is_empty() && !fallback.available_profiles.is_empty() {
+        native.available_profiles = fallback.available_profiles.clone();
+    }
+    if native.active_profile.is_none() && fallback.active_profile.is_some() {
+        native.active_profile = fallback.active_profile;
+    }
+    if native.active_dpi.is_none() {
+        native.active_dpi = fallback.active_dpi;
+    }
+    if native.polling_rate_hz.is_none() {
+        native.polling_rate_hz = fallback.polling_rate_hz;
+    }
+    native
+}
+
+/// Unified G403 HERO controller implementing hybrid HID++ 2.0 + `ratbagd` orchestration.
+///
+/// ## Hybrid Enrichment & Fallback Contract
+/// - **Reads (`read_state`)**: Queries native HID++ 2.0 over [`HidActorHandle`] first for low-latency
+///   live sensor state (`active_dpi` via `0x2201`, `polling_rate_hz` via `0x8060`, and `0x8100`
+///   slots/buttons when active). Because `0x2201` only reports `(current_dpi, default_dpi)` and
+///   mice in Host mode (`active_sector == 0x0000`) or with unavailable `0x8100` sectors return empty
+///   buttons or a single-element `dpi_stages` slice, any missing/truncated `buttons`, `dpi_stages`
+///   (`len <= 1`), or `available_profiles` are automatically merged from `ratbagd` using a short-lived
+///   TTL cache (`30s`, invalidated on mutations or profile switches) so D-Bus is never spammed.
+/// - **Writes (`set_button_mapping`, `set_dpi_stages`, etc.)**: Prefers native HID++ 2.0 when
+///   supported, falling back cleanly to `ratbagd` when `0x8100` is unsupported/fails in Host mode or
+///   when writing multi-stage DPI lists (`len > 1`). Both paths strictly preserve [`EepromCommitGuard`]
+///   and anti-no-op hardware diffing (`RateLimited` never triggers fallback).
 pub struct G403HybridBackend<N: HidppAsyncTransport = HidActorHandle, F = RatbagG403Backend> {
     native: Option<NativeHidppG403Backend<N>>,
     fallback: F,
     active_mode: AtomicU8,
+    enrichment_cache: Mutex<Option<CachedFallbackEnrichment>>,
+    enrichment_epoch: EpochCounter,
 }
 
 impl G403HybridBackend<HidActorHandle, RatbagG403Backend> {
-    /// Creates a hybrid controller using `hid_actor` for native HID++ 2.0 and `ratbagd` fallback.
+    /// Creates a hybrid controller using `hid_actor` for native HID++ 2.0 and `ratbagd` fallback,
+    /// sharing the daemon-wide cache invalidation epoch so IPC mutations refresh poll enrichment immediately.
     pub fn new(hid_actor: Option<HidActorHandle>) -> Self {
-        Self::with_backends(
-            hid_actor.map(NativeHidppG403Backend::new),
-            RatbagG403Backend::new(),
-        )
+        Self {
+            native: hid_actor.map(NativeHidppG403Backend::new),
+            fallback: RatbagG403Backend::new(),
+            active_mode: AtomicU8::new(BACKEND_UNKNOWN),
+            enrichment_cache: Mutex::new(None),
+            enrichment_epoch: EpochCounter::Shared(&GLOBAL_ENRICHMENT_EPOCH),
+        }
     }
 }
 
 impl<N: HidppAsyncTransport, F: G403FallbackBackend> G403HybridBackend<N, F> {
-    /// Creates a hybrid controller with explicit native and fallback backends (useful for tests).
+    /// Creates a hybrid controller with explicit native and fallback backends (isolated cache for tests).
+    #[cfg(test)]
     pub fn with_backends(native: Option<NativeHidppG403Backend<N>>, fallback: F) -> Self {
         Self {
             native,
             fallback,
             active_mode: AtomicU8::new(BACKEND_UNKNOWN),
+            enrichment_cache: Mutex::new(None),
+            enrichment_epoch: EpochCounter::Local(AtomicU64::new(1)),
+        }
+    }
+
+    async fn invalidate_enrichment_cache(&self) {
+        self.enrichment_epoch.bump();
+        *self.enrichment_cache.lock().await = None;
+    }
+
+    async fn enrich_from_fallback(&self, native_state: G403State) -> G403State {
+        let epoch = self.enrichment_epoch.load();
+        let active_profile = native_state.active_profile;
+        {
+            let guard = self.enrichment_cache.lock().await;
+            if let Some(ref cached) = *guard
+                && cached.epoch == epoch
+                && cached.active_profile == active_profile
+                && cached.fetched_at.elapsed() < ENRICHMENT_CACHE_TTL
+            {
+                return match cached.state {
+                    Some(ref fb_state) => merge_g403_state_with_fallback(native_state, fb_state),
+                    None => native_state,
+                };
+            }
+        }
+
+        match self.fallback.read_state().await {
+            Ok(fb_state) => {
+                let merged = merge_g403_state_with_fallback(native_state, &fb_state);
+                let mut guard = self.enrichment_cache.lock().await;
+                *guard = Some(CachedFallbackEnrichment {
+                    fetched_at: Instant::now(),
+                    epoch,
+                    active_profile,
+                    state: Some(fb_state),
+                });
+                merged
+            }
+            Err(err) => {
+                debug!(
+                    error = %err,
+                    "G403 ratbagd enrichment unavailable; keeping native HID++ state"
+                );
+                let mut guard = self.enrichment_cache.lock().await;
+                *guard = Some(CachedFallbackEnrichment {
+                    fetched_at: Instant::now(),
+                    epoch,
+                    active_profile,
+                    state: None,
+                });
+                native_state
+            }
         }
     }
 
@@ -1704,12 +1883,16 @@ impl<N: HidppAsyncTransport, F: G403FallbackBackend> G403HybridBackend<N, F> {
         }
     }
 
-    /// Reads G403 state via native HID++ 2.0 first, falling back to `ratbagd`.
+    /// Reads G403 state via native HID++ 2.0 first, merging missing `buttons`, `dpi_stages`, or
+    /// `available_profiles` from cached `ratbagd` metadata without overwriting live native sensor fields.
     pub async fn read_state(&self) -> Result<G403State, LogiHubError> {
         if let Some(ref native) = self.native {
             match native.read_state().await {
                 Ok(state) => {
                     self.note_native_active();
+                    if needs_ratbag_enrichment(&state) {
+                        return Ok(self.enrich_from_fallback(state).await);
+                    }
                     return Ok(state);
                 }
                 Err(err) => self.note_fallback_active(Some(&err)),
@@ -1722,6 +1905,7 @@ impl<N: HidppAsyncTransport, F: G403FallbackBackend> G403HybridBackend<N, F> {
 
     /// Sets active DPI via native HID++ 2.0 first, falling back to `ratbagd`.
     pub async fn set_active_dpi(&self, dpi: u16) -> Result<(), LogiHubError> {
+        self.invalidate_enrichment_cache().await;
         if let Some(ref native) = self.native {
             match native.set_active_dpi(dpi).await {
                 Ok(()) => {
@@ -1735,8 +1919,12 @@ impl<N: HidppAsyncTransport, F: G403FallbackBackend> G403HybridBackend<N, F> {
         self.fallback.set_active_dpi(dpi).await
     }
 
-    /// Sets DPI stages via native HID++ 2.0 first, falling back to `ratbagd`.
+    /// Sets DPI stages via native HID++ 2.0 when single-stage, or falls back cleanly to `ratbagd`
+    /// for multi-stage onboard lists (`stages.len() > 1`) while preserving `EepromCommitGuard` and
+    /// anti-no-op diffing.
     pub async fn set_dpi_stages(&self, stages: &[u16]) -> Result<(), LogiHubError> {
+        validate_dpi_stages(stages)?;
+        self.invalidate_enrichment_cache().await;
         if let Some(ref native) = self.native {
             match native.set_dpi_stages(stages).await {
                 Ok(()) => {
@@ -1744,7 +1932,13 @@ impl<N: HidppAsyncTransport, F: G403FallbackBackend> G403HybridBackend<N, F> {
                     return Ok(());
                 }
                 Err(err) if is_eeprom_rate_limited_error(&err) => return Err(err),
-                Err(err) => self.note_fallback_active(Some(&err)),
+                Err(err) => {
+                    if stages.len() > 1 {
+                        debug!(error = %err, "G403 multi-stage DPI write delegated to ratbagd");
+                    } else {
+                        self.note_fallback_active(Some(&err));
+                    }
+                }
             }
         }
         self.fallback.set_dpi_stages(stages).await
@@ -1752,6 +1946,7 @@ impl<N: HidppAsyncTransport, F: G403FallbackBackend> G403HybridBackend<N, F> {
 
     /// Sets USB polling rate via native HID++ 2.0 first, falling back to `ratbagd`.
     pub async fn set_polling_rate(&self, rate_hz: u16) -> Result<(), LogiHubError> {
+        self.invalidate_enrichment_cache().await;
         if let Some(ref native) = self.native {
             match native.set_polling_rate(rate_hz).await {
                 Ok(()) => {
@@ -1767,6 +1962,7 @@ impl<N: HidppAsyncTransport, F: G403FallbackBackend> G403HybridBackend<N, F> {
 
     /// Switches active onboard profile via native HID++ 2.0 (`0x8100`) first, falling back to `ratbagd`.
     pub async fn set_onboard_profile(&self, index: u8) -> Result<(), LogiHubError> {
+        self.invalidate_enrichment_cache().await;
         if let Some(ref native) = self.native {
             match native.set_onboard_profile(index).await {
                 Ok(()) => {
@@ -1795,12 +1991,14 @@ impl<N: HidppAsyncTransport, F: G403FallbackBackend> G403HybridBackend<N, F> {
         self.fallback.set_leds(config).await
     }
 
-    /// Remaps a mouse button via native HID++ 2.0 (`0x8100`) first, falling back to `ratbagd`.
+    /// Remaps a mouse button via native HID++ 2.0 (`0x8100`) first, falling back cleanly to `ratbagd`
+    /// when `0x8100` sector read/write is unavailable or the mouse is in Host mode.
     ///
     /// Rejects invalid actions upfront and never falls back to `ratbagd` when `EepromCommitGuard`
     /// trips its burst protection (`RateLimited`).
     pub async fn set_button_mapping(&self, index: u8, action: &str) -> Result<(), LogiHubError> {
         let canonical = validate_button_action(action)?;
+        self.invalidate_enrichment_cache().await;
         if let Some(ref native) = self.native {
             match native.set_button_mapping(index, &canonical).await {
                 Ok(()) => {
@@ -1815,7 +2013,8 @@ impl<N: HidppAsyncTransport, F: G403FallbackBackend> G403HybridBackend<N, F> {
     }
 
     /// Applies an entire [`MouseSettings`] natively first (including atomic `0x8100` button batch),
-    /// falling back to `ratbagd` for unsupported/offline hardware without bypassing `EepromCommitGuard`.
+    /// delegating multi-stage DPI lists and unavailable `0x8100` writes to `ratbagd` without
+    /// bypassing `EepromCommitGuard`.
     pub async fn apply_mouse_profile(&self, mouse: &MouseSettings) -> Vec<String> {
         self.apply_mouse_profile_opts(mouse, true).await
     }
@@ -1827,11 +2026,28 @@ impl<N: HidppAsyncTransport, F: G403FallbackBackend> G403HybridBackend<N, F> {
         mouse: &MouseSettings,
         include_rgb: bool,
     ) -> Vec<String> {
+        self.invalidate_enrichment_cache().await;
         let mut warnings = Vec::new();
         if let Some(ref native) = self.native {
             match native.apply_mouse_profile_core(mouse, include_rgb).await {
                 Ok(()) => {
                     self.note_native_active();
+                    if mouse.dpi_stages.len() > 1 {
+                        match validate_dpi_stages(&mouse.dpi_stages) {
+                            Ok(()) => match self.fallback.set_dpi_stages(&mouse.dpi_stages).await {
+                                Ok(()) => {}
+                                Err(err) if is_eeprom_rate_limited_error(&err) => {
+                                    warnings.push(format!("G403 commit: {err}"));
+                                    return warnings;
+                                }
+                                Err(LogiHubError::DeviceNotFound(msg)) => {
+                                    debug!(error = %msg, "G403 ratbagd unavailable for multi-stage DPI sync");
+                                }
+                                Err(err) => warnings.push(format!("G403 dpi_stages: {err}")),
+                            },
+                            Err(err) => warnings.push(format!("G403 dpi_stages: {err}")),
+                        }
+                    }
                     if !mouse.buttons.is_empty() {
                         match native.set_button_mappings_batch(&mouse.buttons).await {
                             Ok(()) => return warnings,
@@ -2177,6 +2393,10 @@ mod tests {
             self.responses.lock().unwrap().push_back(Ok(f));
         }
 
+        fn push_err(&self, err: LogiHubError) {
+            self.responses.lock().unwrap().push_back(Err(err));
+        }
+
         fn call_count(&self) -> usize {
             self.calls.lock().unwrap().len()
         }
@@ -2204,17 +2424,42 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
     struct MockFallback {
         read_calls: std::sync::atomic::AtomicUsize,
         dpi_calls: std::sync::Mutex<Vec<u16>>,
+        dpi_stages_calls: std::sync::Mutex<Vec<Vec<u16>>>,
         button_calls: std::sync::Mutex<Vec<(u8, String)>>,
+        state_override: std::sync::Mutex<Option<G403State>>,
+    }
+
+    impl Default for MockFallback {
+        fn default() -> Self {
+            Self {
+                read_calls: std::sync::atomic::AtomicUsize::new(0),
+                dpi_calls: std::sync::Mutex::new(Vec::new()),
+                dpi_stages_calls: std::sync::Mutex::new(Vec::new()),
+                button_calls: std::sync::Mutex::new(Vec::new()),
+                state_override: std::sync::Mutex::new(None),
+            }
+        }
+    }
+
+    impl MockFallback {
+        fn with_state(state: G403State) -> Self {
+            Self {
+                state_override: std::sync::Mutex::new(Some(state)),
+                ..Self::default()
+            }
+        }
     }
 
     impl G403FallbackBackend for MockFallback {
         fn read_state(&self) -> BoxFuture<'_, Result<G403State, LogiHubError>> {
             Box::pin(async move {
                 self.read_calls.fetch_add(1, Ordering::Relaxed);
+                if let Some(state) = self.state_override.lock().unwrap().clone() {
+                    return Ok(state);
+                }
                 Ok(G403State {
                     connected: true,
                     dpi_stages: vec![800],
@@ -2236,9 +2481,12 @@ mod tests {
 
         fn set_dpi_stages<'a>(
             &'a self,
-            _stages: &'a [u16],
+            stages: &'a [u16],
         ) -> BoxFuture<'a, Result<(), LogiHubError>> {
-            Box::pin(async move { Ok(()) })
+            Box::pin(async move {
+                self.dpi_stages_calls.lock().unwrap().push(stages.to_vec());
+                Ok(())
+            })
         }
 
         fn set_polling_rate(&self, _rate_hz: u16) -> BoxFuture<'_, Result<(), LogiHubError>> {
@@ -2287,9 +2535,9 @@ mod tests {
         // resolve 0x8060 -> 0x05, get_report_rate -> 1ms (1000Hz)
         transport.push_ok(0x00, 0x0a, &[0x05, 0, 0]);
         transport.push_ok(0x05, 0x1a, &[0x01]);
-        // resolve 0x8100 -> 0x08, desc(2 profiles), active(0x0002), dir
+        // resolve 0x8100 -> 0x08, desc(2 profiles, 6 buttons, 256B), active(0x0002), dir
         transport.push_ok(0x00, 0x0a, &[0x08, 0, 0]);
-        transport.push_ok(0x08, 0x0a, &[1, 1, 1, 0, 0x01, 0x00, 4, 2, 6, 2]);
+        transport.push_ok(0x08, 0x0a, &[1, 1, 1, 2, 1, 6, 4, 0x01, 0x00, 0, 2]);
         transport.push_ok(0x08, 0x4a, &[0x00, 0x02]);
         transport.push_ok(
             0x08,
@@ -2404,7 +2652,7 @@ mod tests {
 
         // 1) No-op remap (button 5 is already dpi_cycle_up) -> no EEPROM commit, no fallback
         transport.push_ok(0x00, 0x0a, &[0x08, 0, 0]); // resolve 0x8100 -> 0x08
-        transport.push_ok(0x08, 0x0a, &[1, 1, 1, 0, 0x00, 64, 4, 3, 6, 2]);
+        transport.push_ok(0x08, 0x0a, &[1, 1, 1, 3, 1, 6, 4, 0x00, 64, 0, 2]);
         transport.push_ok(0x08, 0x4a, &[0x00, 0x01]);
         for chunk in sector.chunks(16) {
             transport.push_ok(0x08, 0x5a, chunk);
@@ -2425,7 +2673,7 @@ mod tests {
 
         // 2) Real remap -> commits once via 0x8100 fn6..fn8
         transport.push_ok(0x00, 0x0a, &[0x08, 0, 0]);
-        transport.push_ok(0x08, 0x0a, &[1, 1, 1, 0, 0x00, 64, 4, 3, 6, 2]);
+        transport.push_ok(0x08, 0x0a, &[1, 1, 1, 3, 1, 6, 4, 0x00, 64, 0, 2]);
         transport.push_ok(0x08, 0x4a, &[0x00, 0x01]);
         for chunk in sector.chunks(16) {
             transport.push_ok(0x08, 0x5a, chunk);
@@ -2445,7 +2693,7 @@ mod tests {
 
         // 3) 2nd write hits EepromCommitGuard burst limit (1/10s) and must NOT fall back to ratbagd
         transport.push_ok(0x00, 0x0a, &[0x08, 0, 0]);
-        transport.push_ok(0x08, 0x0a, &[1, 1, 1, 0, 0x00, 64, 4, 3, 6, 2]);
+        transport.push_ok(0x08, 0x0a, &[1, 1, 1, 3, 1, 6, 4, 0x00, 64, 0, 2]);
         transport.push_ok(0x08, 0x4a, &[0x00, 0x01]);
         for chunk in sector.chunks(16) {
             transport.push_ok(0x08, 0x5a, chunk);
@@ -2483,7 +2731,7 @@ mod tests {
         transport.push_ok(0x09, 0x1a, &[]);
         // batch buttons: resolve 0x8100 -> 0x08, desc, active, 4 chunks, fn6, 4x fn7, fn8
         transport.push_ok(0x00, 0x0a, &[0x08, 0, 0]);
-        transport.push_ok(0x08, 0x0a, &[1, 1, 1, 0, 0x00, 64, 4, 3, 6, 2]);
+        transport.push_ok(0x08, 0x0a, &[1, 1, 1, 3, 1, 6, 4, 0x00, 64, 0, 2]);
         transport.push_ok(0x08, 0x4a, &[0x00, 0x01]);
         for chunk in sector.chunks(16) {
             transport.push_ok(0x08, 0x5a, chunk);
@@ -2522,5 +2770,228 @@ mod tests {
         // 1 commit for RGB + 1 batched commit for both buttons; 2 no-ops (DPI + polling)
         assert_eq!(guard.lock().await.stats(), (2, 2));
         assert!(hybrid.fallback.button_calls.lock().unwrap().is_empty());
+    }
+
+    fn sample_g403_buttons() -> Vec<ButtonMapping> {
+        vec![
+            ButtonMapping {
+                index: 0,
+                action: "button 1".into(),
+            },
+            ButtonMapping {
+                index: 1,
+                action: "button 2".into(),
+            },
+            ButtonMapping {
+                index: 2,
+                action: "button 3".into(),
+            },
+            ButtonMapping {
+                index: 3,
+                action: "button 4".into(),
+            },
+            ButtonMapping {
+                index: 4,
+                action: "button 5".into(),
+            },
+            ButtonMapping {
+                index: 5,
+                action: "dpi_cycle_up".into(),
+            },
+        ]
+    }
+
+    fn push_native_host_mode_read(transport: &MockHidppMouseTransport) {
+        // 0x2201 -> current=800, default=800 (produces dpi_stages=[800])
+        transport.push_ok(0x00, 0x0a, &[0x03, 0, 1]);
+        transport.push_ok(0x03, 0x2a, &[0x00, 0x03, 0x20, 0x03, 0x20]);
+        // 0x8060 -> 1ms (1000 Hz)
+        transport.push_ok(0x00, 0x0a, &[0x05, 0, 0]);
+        transport.push_ok(0x05, 0x1a, &[0x01]);
+        // 0x8100 -> Host mode (active_sector=0x0000): list_onboard_slots + read_onboard_buttons
+        transport.push_ok(0x00, 0x0a, &[0x08, 0, 0]);
+        transport.push_ok(0x08, 0x0a, &[1, 1, 1, 3, 1, 6, 4, 0x00, 64, 0, 2]);
+        transport.push_ok(0x08, 0x4a, &[0x00, 0x00]);
+        transport.push_ok(
+            0x08,
+            0x5a,
+            &[0x00, 0x01, 0x01, 0, 0xFF, 0xFF, 0, 0, 0xFF, 0xFF, 0, 0],
+        );
+        // read_onboard_buttons: desc + active_sector=0x0000 -> Unsupported(host mode) -> buttons=[]
+        transport.push_ok(0x08, 0x0a, &[1, 1, 1, 3, 1, 6, 4, 0x00, 64, 0, 2]);
+        transport.push_ok(0x08, 0x4a, &[0x00, 0x00]);
+    }
+
+    #[tokio::test]
+    async fn hybrid_enriches_empty_buttons_and_single_stage_from_ratbagd_with_cache() {
+        let transport = MockHidppMouseTransport::new();
+        push_native_host_mode_read(&transport);
+        push_native_host_mode_read(&transport);
+
+        let fallback = MockFallback::with_state(G403State {
+            connected: true,
+            dpi_stages: vec![400, 800, 1600, 3200, 6000],
+            active_dpi: Some(1600),
+            polling_rate_hz: Some(500),
+            active_profile: Some(0),
+            available_profiles: vec![0, 1],
+            rgb: RgbConfig {
+                color_hex: "#FF0000".into(),
+                ..RgbConfig::default()
+            },
+            buttons: sample_g403_buttons(),
+        });
+
+        let guard = Arc::new(Mutex::new(EepromCommitGuard::default()));
+        let native = NativeHidppG403Backend::with_eeprom_guard(transport, guard);
+        let hybrid = G403HybridBackend::with_backends(Some(native), fallback);
+
+        let state = hybrid.read_state().await.unwrap();
+        assert_eq!(state.dpi_stages, vec![400, 800, 1600, 3200, 6000]);
+        assert_eq!(state.buttons, sample_g403_buttons());
+        // Native live sensor / RGB values are preserved rather than overwritten by ratbagd
+        assert_eq!(state.active_dpi, Some(800));
+        assert_eq!(state.polling_rate_hz, Some(1000));
+        assert_eq!(state.rgb, RgbConfig::default());
+        assert_eq!(state.active_profile, Some(0));
+        assert_eq!(state.available_profiles, vec![0]);
+        assert_eq!(hybrid.fallback.read_calls.load(Ordering::Relaxed), 1);
+
+        // Second poll reuses cached ratbagd enrichment without querying D-Bus again
+        let state2 = hybrid.read_state().await.unwrap();
+        assert_eq!(state2.dpi_stages, vec![400, 800, 1600, 3200, 6000]);
+        assert_eq!(state2.buttons.len(), 6);
+        assert_eq!(hybrid.fallback.read_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn hybrid_preserves_complete_native_state_without_querying_ratbagd() {
+        let sector = build_g403_sector(&[
+            [0x80, 0x01, 0x01, 0x00],
+            [0x80, 0x01, 0x02, 0x00],
+            [0x80, 0x01, 0x04, 0x00],
+            [0x80, 0x01, 0x08, 0x00],
+            [0x80, 0x01, 0x10, 0x00],
+            [0x90, 0x03, 0x00, 0x00],
+        ]);
+        let transport = MockHidppMouseTransport::new();
+        // 0x2201 -> current=1600, default=800 (2 distinct stages)
+        transport.push_ok(0x00, 0x0a, &[0x03, 0, 1]);
+        transport.push_ok(0x03, 0x2a, &[0x00, 0x06, 0x40, 0x03, 0x20]);
+        // 0x8060 -> 1000 Hz
+        transport.push_ok(0x00, 0x0a, &[0x05, 0, 0]);
+        transport.push_ok(0x05, 0x1a, &[0x01]);
+        // 0x8100 -> 2 onboard profiles + 6 buttons read natively
+        transport.push_ok(0x00, 0x0a, &[0x08, 0, 0]);
+        transport.push_ok(0x08, 0x0a, &[1, 1, 1, 2, 1, 6, 4, 0x00, 64, 0, 2]);
+        transport.push_ok(0x08, 0x4a, &[0x00, 0x01]);
+        transport.push_ok(
+            0x08,
+            0x5a,
+            &[0x00, 0x01, 0x01, 0, 0x00, 0x02, 0x01, 0, 0xFF, 0xFF, 0, 0],
+        );
+        transport.push_ok(0x08, 0x0a, &[1, 1, 1, 2, 1, 6, 4, 0x00, 64, 0, 2]);
+        transport.push_ok(0x08, 0x4a, &[0x00, 0x01]);
+        for chunk in sector.chunks(16) {
+            transport.push_ok(0x08, 0x5a, chunk);
+        }
+
+        let fallback = MockFallback::with_state(G403State {
+            connected: true,
+            dpi_stages: vec![400, 800, 1600, 3200, 6000],
+            active_dpi: Some(400),
+            polling_rate_hz: Some(250),
+            active_profile: Some(0),
+            available_profiles: vec![0],
+            rgb: RgbConfig::default(),
+            buttons: vec![ButtonMapping {
+                index: 0,
+                action: "disabled".into(),
+            }],
+        });
+
+        let guard = Arc::new(Mutex::new(EepromCommitGuard::default()));
+        let native = NativeHidppG403Backend::with_eeprom_guard(transport, guard);
+        let hybrid = G403HybridBackend::with_backends(Some(native), fallback);
+
+        let state = hybrid.read_state().await.unwrap();
+        assert_eq!(state.dpi_stages, vec![800, 1600]);
+        assert_eq!(state.buttons, sample_g403_buttons());
+        assert_eq!(state.available_profiles, vec![0, 1]);
+        assert_eq!(hybrid.fallback.read_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn hybrid_button_and_dpi_stages_fall_back_on_host_mode_and_respect_rate_limit() {
+        // 1) Host mode (active_sector = 0x0000) -> native 0x8100 fails cleanly -> ratbagd fallback
+        let transport = MockHidppMouseTransport::new();
+        transport.push_ok(0x00, 0x0a, &[0x08, 0, 0]);
+        transport.push_ok(0x08, 0x0a, &[1, 1, 1, 3, 1, 6, 4, 0x00, 64, 0, 2]);
+        transport.push_ok(0x08, 0x4a, &[0x00, 0x00]);
+
+        let guard = Arc::new(Mutex::new(EepromCommitGuard::new(
+            Duration::from_millis(0),
+            Duration::from_secs(10),
+            1,
+        )));
+        let native = NativeHidppG403Backend::with_eeprom_guard(transport.clone(), guard.clone());
+        let hybrid = G403HybridBackend::with_backends(Some(native), MockFallback::default());
+
+        hybrid
+            .set_button_mapping(4, "dpi_cycle_down")
+            .await
+            .unwrap();
+        assert_eq!(
+            *hybrid.fallback.button_calls.lock().unwrap(),
+            vec![(4, "dpi_cycle_down".to_string())]
+        );
+        // Native failed before committing, so native EEPROM guard budget was not consumed
+        assert_eq!(guard.lock().await.stats(), (0, 0));
+
+        // 2) Multi-stage DPI list delegates cleanly to ratbagd even when active DPI is in the list
+        let stages = vec![400, 800, 1600, 3200, 6000];
+        hybrid.set_dpi_stages(&stages).await.unwrap();
+        assert_eq!(
+            *hybrid.fallback.dpi_stages_calls.lock().unwrap(),
+            vec![stages]
+        );
+
+        // 3) Once EepromCommitGuard is RateLimited, set_button_mapping MUST NOT fall back to ratbagd
+        let sector = build_g403_sector(&[
+            [0x80, 0x01, 0x01, 0x00],
+            [0x80, 0x01, 0x02, 0x00],
+            [0x80, 0x01, 0x04, 0x00],
+            [0x80, 0x01, 0x08, 0x00],
+            [0x80, 0x01, 0x10, 0x00],
+            [0x90, 0x03, 0x00, 0x00],
+        ]);
+        guard.lock().await.record_commit(Instant::now());
+        transport.push_ok(0x00, 0x0a, &[0x08, 0, 0]);
+        transport.push_ok(0x08, 0x0a, &[1, 1, 1, 3, 1, 6, 4, 0x00, 64, 0, 2]);
+        transport.push_ok(0x08, 0x4a, &[0x00, 0x01]);
+        for chunk in sector.chunks(16) {
+            transport.push_ok(0x08, 0x5a, chunk);
+        }
+        let err = hybrid.set_button_mapping(4, "disabled").await.unwrap_err();
+        assert!(is_eeprom_rate_limited_error(&err));
+        assert_eq!(hybrid.fallback.button_calls.lock().unwrap().len(), 1);
+
+        // 4) Hardware/transport error on native 0x8100 falls back cleanly to ratbagd
+        let err_transport = MockHidppMouseTransport::new();
+        err_transport.push_err(LogiHubError::Unsupported(
+            "HID++ 0x8100 unsupported in current mode".into(),
+        ));
+        let hybrid_err = G403HybridBackend::with_backends(
+            Some(NativeHidppG403Backend::with_eeprom_guard(
+                err_transport,
+                Arc::new(Mutex::new(EepromCommitGuard::default())),
+            )),
+            MockFallback::default(),
+        );
+        hybrid_err.set_button_mapping(3, "button 4").await.unwrap();
+        assert_eq!(
+            *hybrid_err.fallback.button_calls.lock().unwrap(),
+            vec![(3, "button 4".to_string())]
+        );
     }
 }
