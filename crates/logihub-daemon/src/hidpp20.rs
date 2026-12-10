@@ -18,9 +18,9 @@ use logihub_core::error::LogiHubError;
 use logihub_core::models::{ButtonMapping, RgbConfig, RgbEffect, validate_button_action};
 use tracing::{debug, trace, warn};
 
-use crate::g733::{build_g733_led_params_with_brightness, speed_to_period_ms};
+use crate::g733::build_g733_led_params_with_brightness;
 use crate::hid_actor::{HidActorHandle, HidppRawTransport, HidppTarget};
-use crate::rgb::{normalize_rgb_config, parse_hex_color, scale_rgb_brightness};
+use crate::rgb::{normalize_rgb_config, parse_hex_color, scale_rgb_brightness, speed_to_period_ms};
 
 /// Logitech USB vendor ID.
 pub const LOGITECH_VID: u16 = 0x046d;

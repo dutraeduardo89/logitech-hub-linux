@@ -181,10 +181,8 @@ pub(crate) fn parse_battery_1000(buf: &[u8]) -> Option<G733RawBattery> {
     })
 }
 
-/// Maps UI speed (`1..=10`) to HID++ `0x8070` effect period in milliseconds (`10000..=1000`).
-pub fn speed_to_period_ms(speed: u8) -> u16 {
-    11_000 - u16::from(speed.clamp(1, 10)) * 1_000
-}
+/// Re-exported unified period mapping so G733 (`0x8070`) and G403 share identical animation cadence.
+pub use crate::rgb::speed_to_period_ms;
 
 /// Builds the 16-byte parameter payload for HID++ `0x8070` `setZoneEffect` (`fn 0x3a`)
 /// at full brightness (`100%`).

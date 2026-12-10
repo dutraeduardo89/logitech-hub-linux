@@ -11,7 +11,7 @@ use logihub_core::config::AppConfig;
 use logihub_core::error::LogiHubError;
 use logihub_core::ipc::{IPC_PROTOCOL_VERSION, IpcCommand, IpcPayload, IpcRequest, IpcResponse};
 use logihub_core::models::{
-    ButtonMapping, RgbConfig, validate_button_action, validate_eq_preset_name,
+    ButtonMapping, RgbEffect, validate_button_action, validate_eq_preset_name,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -22,8 +22,10 @@ use tracing::{debug, warn};
 use crate::audio::WpctlAudioBackend;
 use crate::g403::G403HybridBackend;
 use crate::g733::HidapiG733Backend;
-use crate::profiles::apply_profile;
-use crate::rgb::normalize_rgb_config;
+use crate::profiles::{
+    apply_g403_rgb, apply_g733_rgb, apply_profile, apply_synced_rgb, persist_rgb_in_state,
+};
+use crate::rgb::{normalize_rgb_config, sanitize_synced_rgb};
 use crate::state::DaemonState;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -312,6 +314,7 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
                 guard.config.active_profile = name.clone();
                 guard.status.active_profile = name;
                 guard.status.active_auto_app = None;
+                guard.status.sync_lightsync_devices = profile.sync_lightsync_devices;
                 guard.mark_manual_profile_switch();
                 if let Err(err) = guard.config.save_to_path(&guard.config_path) {
                     warn!(error = %err, "failed to persist active profile");
@@ -583,6 +586,37 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
         }
         IpcCommand::SetRgb { device, config } => {
             let key = device.to_ascii_lowercase();
+            let sync_all_active = {
+                let guard = state.read().await;
+                guard
+                    .config
+                    .profiles
+                    .get(&guard.config.active_profile)
+                    .is_some_and(|p| p.sync_lightsync_devices)
+            };
+
+            if sync_all_active {
+                if !matches!(key.as_str(), "g733" | "g403" | "all" | "sync") {
+                    return IpcResponse::err(
+                        "unsupported",
+                        format!(
+                            "unknown RGB device '{device}' (expected 'g733', 'g403', 'all', or 'sync')"
+                        ),
+                    );
+                }
+                if config.effect == RgbEffect::BatteryReactive {
+                    return IpcResponse::err(
+                        "unsupported",
+                        "Battery Reactive is unavailable while Sync All Devices is active; disable cross-device sync first",
+                    );
+                }
+                let synced = sanitize_synced_rgb(config, None);
+                return match apply_synced_rgb(state, synced, true).await {
+                    Ok(()) => IpcResponse::ok(IpcPayload::Ack),
+                    Err(err) => error_to_ipc(err),
+                };
+            }
+
             let normalized = normalize_rgb_config(config);
             match key.as_str() {
                 "g733" => match apply_g733_rgb(state, normalized.clone()).await {
@@ -601,15 +635,10 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
                     }
                     Err(err) => error_to_ipc(err),
                 },
-                "all" | "sync" => {
-                    sync_rgb_parallel(
-                        state,
-                        normalized.clone(),
-                        apply_g733_rgb(state, normalized.clone()),
-                        apply_g403_rgb(state, &normalized),
-                    )
-                    .await
-                }
+                "all" | "sync" => match apply_synced_rgb(state, normalized, false).await {
+                    Ok(()) => IpcResponse::ok(IpcPayload::Ack),
+                    Err(err) => error_to_ipc(err),
+                },
                 _ => IpcResponse::err(
                     "unsupported",
                     format!(
@@ -618,6 +647,10 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
                 ),
             }
         }
+        IpcCommand::SetSyncLightsyncDevices {
+            enabled,
+            source_device,
+        } => handle_set_sync_lightsync_devices(state, enabled, source_device.as_deref()).await,
     }
 }
 
@@ -640,6 +673,7 @@ pub(crate) fn apply_imported_config_in_state(
     guard.config = imported;
     guard.status.active_profile = active_prof.name.clone();
     guard.status.active_auto_app = None;
+    guard.status.sync_lightsync_devices = active_prof.sync_lightsync_devices;
     guard.status.notifications = guard.config.notifications.clone();
     guard.status.auto_profile = guard.config.auto_profile.clone();
     guard.mark_manual_profile_switch();
@@ -697,6 +731,7 @@ pub(crate) fn reset_state_to_defaults(guard: &mut DaemonState) -> logihub_core::
     guard.config = cfg;
     guard.status.active_profile = "default".to_string();
     guard.status.active_auto_app = None;
+    guard.status.sync_lightsync_devices = active_prof.sync_lightsync_devices;
     guard.status.notifications = guard.config.notifications.clone();
     guard.status.auto_profile = guard.config.auto_profile.clone();
     guard.mark_manual_profile_switch();
@@ -716,111 +751,109 @@ pub(crate) fn reset_state_to_defaults(guard: &mut DaemonState) -> logihub_core::
     active_prof
 }
 
-async fn apply_g733_rgb(
+async fn handle_set_sync_lightsync_devices(
     state: &Arc<RwLock<DaemonState>>,
-    config: RgbConfig,
-) -> Result<(), LogiHubError> {
-    let (battery, hid_actor) = {
-        let guard = state.read().await;
-        (guard.status.g733.battery.clone(), guard.hid_actor.clone())
-    };
-    let hw_res = if let Some(actor) = hid_actor {
-        actor.set_g733_rgb(config, Some(battery)).await
-    } else {
-        match tokio::task::spawn_blocking(move || {
-            HidapiG733Backend::new().set_rgb(&config, Some(&battery))
-        })
-        .await
-        {
-            Ok(r) => r,
-            Err(err) => Err(LogiHubError::Hardware(err.to_string())),
+    enabled: bool,
+    source_device: Option<&str>,
+) -> IpcResponse {
+    let source_norm = match source_device.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(ref s) if s == "g733" || s == "g403" => Some(s.clone()),
+        Some(other) => {
+            return IpcResponse::err(
+                "unsupported",
+                format!("unknown source_device '{other}' (expected 'g733' or 'g403')"),
+            );
         }
+        None => None,
     };
-    if let Err(err) = hw_res {
-        state.read().await.wake_g733_probe();
-        return Err(err);
-    }
-    Ok(())
-}
 
-async fn apply_g403_rgb(
-    state: &Arc<RwLock<DaemonState>>,
-    config: &RgbConfig,
-) -> Result<(), LogiHubError> {
-    let hid_actor = state.read().await.hid_actor.clone();
-    G403HybridBackend::new(hid_actor).set_leds(config).await
-}
-
-async fn sync_rgb_parallel<F733, F403>(
-    state: &Arc<RwLock<DaemonState>>,
-    normalized: RgbConfig,
-    run_g733: F733,
-    run_g403: F403,
-) -> IpcResponse
-where
-    F733: std::future::Future<Output = Result<(), LogiHubError>>,
-    F403: std::future::Future<Output = Result<(), LogiHubError>>,
-{
-    let (res_g733, res_g403) = tokio::join!(run_g733, run_g403);
-    let mut succeeded = Vec::new();
-    if res_g733.is_ok() {
-        succeeded.push("g733");
-    }
-    if res_g403.is_ok() {
-        succeeded.push("g403");
-    }
-    if !succeeded.is_empty() {
+    let (synced_to_apply, g733_connected, g403_connected) = {
         let mut guard = state.write().await;
-        persist_rgb_devices(&mut guard, &succeeded, &normalized);
-    }
+        let active_name = guard.config.active_profile.clone();
+        let g403_connected = guard.status.g403.connected;
+        let g733_connected = guard.status.g733.connected;
 
-    match (res_g733, res_g403) {
-        (Ok(()), Ok(())) => IpcResponse::ok(IpcPayload::Ack),
-        (Ok(()), Err(LogiHubError::DeviceNotFound(_)))
-        | (Err(LogiHubError::DeviceNotFound(_)), Ok(())) => IpcResponse::ok(IpcPayload::Ack),
-        (Ok(()), Err(err)) | (Err(err), Ok(())) => error_to_ipc(err),
-        (Err(LogiHubError::DeviceNotFound(_)), Err(err))
-            if !matches!(err, LogiHubError::DeviceNotFound(_)) =>
-        {
-            error_to_ipc(err)
-        }
-        (Err(err), Err(_)) => error_to_ipc(err),
-    }
-}
+        let Some(profile) = guard.config.profiles.get_mut(&active_name) else {
+            return IpcResponse::err(
+                "profile_not_found",
+                format!("active profile '{active_name}' not found"),
+            );
+        };
 
-fn persist_rgb_devices(guard: &mut DaemonState, devices: &[&str], config: &RgbConfig) {
-    let normalized = normalize_rgb_config(config.clone());
-    let mut updated = false;
-    for &device in devices {
-        match device {
-            "g733" => {
-                guard.status.g733.rgb = normalized.clone();
-                if let Some(profile) = guard.config.profiles.get_mut(&guard.config.active_profile) {
-                    profile.headset.rgb = normalized.clone();
-                }
-                updated = true;
+        if !enabled {
+            profile.sync_lightsync_devices = false;
+            guard.status.sync_lightsync_devices = false;
+            if let Err(err) = guard.config.save_to_path(&guard.config_path) {
+                warn!(error = %err, "failed to persist sync_lightsync_devices=false");
             }
-            "g403" => {
-                guard.status.g403.rgb = normalized.clone();
-                if let Some(profile) = guard.config.profiles.get_mut(&guard.config.active_profile) {
-                    profile.mouse.rgb = normalized.clone();
-                }
-                updated = true;
-            }
-            _ => {}
+            guard.publish_status();
+            return IpcResponse::ok(IpcPayload::Ack);
         }
-    }
-    if !updated {
-        return;
-    }
-    if let Err(err) = guard.config.save_to_path(&guard.config_path) {
-        warn!(error = %err, "failed to persist RGB config");
-    }
-    guard.publish_status();
-}
 
-pub(crate) fn persist_rgb_in_state(guard: &mut DaemonState, device: &str, config: RgbConfig) {
-    persist_rgb_devices(guard, &[device], &config);
+        let reference = match source_norm.as_deref() {
+            Some("g403") => {
+                sanitize_synced_rgb(profile.mouse.rgb.clone(), Some(&profile.headset.rgb))
+            }
+            Some("g733") => {
+                sanitize_synced_rgb(profile.headset.rgb.clone(), Some(&profile.mouse.rgb))
+            }
+            _ => {
+                if profile.headset.rgb.effect == RgbEffect::BatteryReactive {
+                    sanitize_synced_rgb(profile.mouse.rgb.clone(), None)
+                } else if g403_connected && !g733_connected {
+                    sanitize_synced_rgb(profile.mouse.rgb.clone(), Some(&profile.headset.rgb))
+                } else {
+                    sanitize_synced_rgb(profile.headset.rgb.clone(), Some(&profile.mouse.rgb))
+                }
+            }
+        };
+
+        profile.sync_lightsync_devices = true;
+        profile.headset.rgb = reference.clone();
+        profile.mouse.rgb = reference.clone();
+
+        guard.status.sync_lightsync_devices = true;
+        guard.status.g733.rgb = reference.clone();
+        guard.status.g403.rgb = reference.clone();
+
+        if let Err(err) = guard.config.save_to_path(&guard.config_path) {
+            warn!(error = %err, "failed to persist sync_lightsync_devices=true");
+        }
+        guard.publish_status();
+        (reference, g733_connected, g403_connected)
+    };
+
+    if !g733_connected && !g403_connected {
+        return IpcResponse::ok(IpcPayload::Ack);
+    }
+
+    let cfg_g733 = synced_to_apply.clone();
+    let cfg_g403 = synced_to_apply.clone();
+    let res = crate::profiles::apply_synced_rgb_with(
+        state,
+        synced_to_apply,
+        true,
+        async move {
+            if g733_connected {
+                apply_g733_rgb(state, cfg_g733).await
+            } else {
+                Err(LogiHubError::DeviceNotFound("g733 offline".into()))
+            }
+        },
+        async move {
+            if g403_connected {
+                apply_g403_rgb(state, &cfg_g403).await
+            } else {
+                Err(LogiHubError::DeviceNotFound("g403 offline".into()))
+            }
+        },
+    )
+    .await;
+
+    match res {
+        Ok(()) | Err(LogiHubError::DeviceNotFound(_)) => IpcResponse::ok(IpcPayload::Ack),
+        Err(err) => error_to_ipc(err),
+    }
 }
 
 async fn handle_audio_op<F, P>(state: &Arc<RwLock<DaemonState>>, op: F, persist: P) -> IpcResponse
@@ -1371,6 +1404,24 @@ mod tests {
         let _ = fs::remove_file(&config_path);
     }
 
+    async fn sync_rgb_parallel_helper<F733, F403>(
+        state: &Arc<RwLock<DaemonState>>,
+        normalized: RgbConfig,
+        run_g733: F733,
+        run_g403: F403,
+    ) -> IpcResponse
+    where
+        F733: std::future::Future<Output = Result<(), LogiHubError>>,
+        F403: std::future::Future<Output = Result<(), LogiHubError>>,
+    {
+        match crate::profiles::apply_synced_rgb_with(state, normalized, false, run_g733, run_g403)
+            .await
+        {
+            Ok(()) => IpcResponse::ok(IpcPayload::Ack),
+            Err(err) => error_to_ipc(err),
+        }
+    }
+
     #[tokio::test]
     async fn sync_rgb_parallel_runs_concurrently_and_persists_both() {
         use logihub_core::models::RgbEffect;
@@ -1398,7 +1449,7 @@ mod tests {
 
         let resp = timeout(
             Duration::from_millis(500),
-            sync_rgb_parallel(
+            sync_rgb_parallel_helper(
                 &state,
                 target.clone(),
                 async move {
@@ -1449,7 +1500,7 @@ mod tests {
             battery_reactive: false,
         });
 
-        let resp = sync_rgb_parallel(&state, target.clone(), async { Ok(()) }, async {
+        let resp = sync_rgb_parallel_helper(&state, target.clone(), async { Ok(()) }, async {
             Err(LogiHubError::DeviceNotFound("g403 offline".into()))
         })
         .await;
@@ -1470,13 +1521,13 @@ mod tests {
         )));
         let target = RgbConfig::default();
 
-        let hw_resp = sync_rgb_parallel(&state, target.clone(), async { Ok(()) }, async {
+        let hw_resp = sync_rgb_parallel_helper(&state, target.clone(), async { Ok(()) }, async {
             Err(LogiHubError::Hardware("ratbagd failed".into()))
         })
         .await;
         assert_eq!(hw_resp.result.unwrap_err().code, "hardware_error");
 
-        let offline_resp = sync_rgb_parallel(
+        let offline_resp = sync_rgb_parallel_helper(
             &state,
             target,
             async { Err(LogiHubError::DeviceNotFound("g733 offline".into())) },
@@ -1880,5 +1931,88 @@ mod tests {
         let _ = tx.send(true);
         handle.await.unwrap().unwrap();
         let _ = fs::remove_file(&config_path);
+    }
+
+    #[tokio::test]
+    async fn set_sync_lightsync_devices_disables_battery_reactive_persists_and_blocks_reactive_until_disabled()
+     {
+        let cfg_path = temp_path("sync_toggle", "toml");
+        let mut cfg = AppConfig::default();
+        if let Some(p) = cfg.profiles.get_mut("default") {
+            p.headset.rgb.effect = RgbEffect::BatteryReactive;
+            p.headset.rgb.battery_reactive = true;
+            p.mouse.rgb = RgbConfig {
+                enabled: true,
+                effect: RgbEffect::Breathing,
+                color_hex: "#FF2A54".into(),
+                speed: 7,
+                battery_reactive: false,
+                brightness: 85,
+                sync_zones: true,
+                secondary_color_hex: None,
+            };
+        }
+        let state = Arc::new(RwLock::new(DaemonState::new(cfg, cfg_path.clone())));
+
+        let enable_resp = dispatch_command(
+            IpcCommand::SetSyncLightsyncDevices {
+                enabled: true,
+                source_device: Some("g403".into()),
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(enable_resp.result, Ok(IpcPayload::Ack));
+
+        {
+            let guard = state.read().await;
+            assert!(guard.status.sync_lightsync_devices);
+            assert_eq!(guard.status.g733.rgb.effect, RgbEffect::Breathing);
+            assert_eq!(guard.status.g733.rgb.color_hex, "#FF2A54");
+            assert_eq!(guard.status.g733.rgb.speed, 7);
+            assert_eq!(guard.status.g733.rgb.brightness, 85);
+            assert!(!guard.status.g733.rgb.battery_reactive);
+            assert_eq!(guard.status.g403.rgb, guard.status.g733.rgb);
+            let prof = guard.config.profiles.get("default").unwrap();
+            assert!(prof.sync_lightsync_devices);
+            assert!(!prof.headset.rgb.battery_reactive);
+        }
+
+        // BatteryReactive must be blocked while cross-device sync is enabled.
+        let blocked = dispatch_command(
+            IpcCommand::SetRgb {
+                device: "g733".into(),
+                config: RgbConfig {
+                    enabled: true,
+                    effect: RgbEffect::BatteryReactive,
+                    battery_reactive: true,
+                    ..RgbConfig::default()
+                },
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(blocked.result.unwrap_err().code, "unsupported");
+
+        // Disabling cross-device sync restores independent control.
+        let disable_resp = dispatch_command(
+            IpcCommand::SetSyncLightsyncDevices {
+                enabled: false,
+                source_device: None,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(disable_resp.result, Ok(IpcPayload::Ack));
+        assert!(!state.read().await.status.sync_lightsync_devices);
+
+        let (reloaded, warn) = AppConfig::load_from_path(&cfg_path);
+        assert!(warn.is_none());
+        assert!(!reloaded.profiles["default"].sync_lightsync_devices);
+        assert_eq!(
+            reloaded.profiles["default"].headset.rgb.color_hex,
+            "#FF2A54"
+        );
+        let _ = fs::remove_file(&cfg_path);
     }
 }

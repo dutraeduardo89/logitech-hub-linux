@@ -137,6 +137,7 @@ export interface DeviceStatus {
   auto_profile: AutoProfileSettings;
   devices: DetectedDevice[];
   active_auto_app: string | null;
+  sync_lightsync_devices?: boolean;
   active_profile: string;
 }
 
@@ -169,6 +170,11 @@ export type IpcCommand =
   | { type: "set_g403_profile"; index: number }
   | { type: "set_g403_button"; index: number; action: string }
   | { type: "set_rgb"; device: string; config: RgbConfig }
+  | {
+      type: "set_sync_lightsync_devices";
+      enabled: boolean;
+      source_device?: string | null;
+    }
   | { type: "load_profile"; name: string }
   | { type: "set_output_volume"; volume: number }
   | { type: "set_output_mute"; muted: boolean }
@@ -316,5 +322,6 @@ export const DEFAULT_DEVICE_STATUS: DeviceStatus = {
   },
   devices: [],
   active_auto_app: null,
+  sync_lightsync_devices: false,
   active_profile: "default",
 };

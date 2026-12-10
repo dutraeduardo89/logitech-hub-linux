@@ -89,6 +89,20 @@ export async function updateAutoProfileSettings(
   return invoke<string>("update_auto_profile_settings", { settings });
 }
 
+/** Toggles cross-device LIGHTSYNC RGB synchronization on the active profile. */
+export async function setSyncLightsyncDevices(
+  enabled: boolean,
+  sourceDevice?: "g733" | "g403"
+): Promise<string> {
+  if (!isTauri()) {
+    throw new Error("Tauri runtime unavailable");
+  }
+  return invoke<string>("set_sync_lightsync_devices", {
+    enabled,
+    sourceDevice: sourceDevice ?? null,
+  });
+}
+
 export async function getStartupStatus(): Promise<boolean> {
   if (!isTauri()) {
     return false;

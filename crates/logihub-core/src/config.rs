@@ -45,6 +45,7 @@ impl Default for AppConfig {
                 headset: HeadsetSettings::default(),
                 mouse: MouseSettings::default(),
                 easyeffects_preset: None,
+                sync_lightsync_devices: false,
             },
         );
 
@@ -75,6 +76,7 @@ impl Default for AppConfig {
                     buttons: Vec::new(),
                 },
                 easyeffects_preset: None,
+                sync_lightsync_devices: false,
             },
         );
 
@@ -104,6 +106,7 @@ impl Default for AppConfig {
                     buttons: Vec::new(),
                 },
                 easyeffects_preset: None,
+                sync_lightsync_devices: false,
             },
         );
 
@@ -254,6 +257,14 @@ impl AppConfig {
                 )));
             }
             validate_rgb(&profile.mouse.rgb, &format!("profile '{key}' mouse"))?;
+            if profile.sync_lightsync_devices
+                && (profile.headset.rgb.effect == RgbEffect::BatteryReactive
+                    || profile.mouse.rgb.effect == RgbEffect::BatteryReactive)
+            {
+                return Err(LogiHubError::Config(format!(
+                    "profile '{key}': sync_lightsync_devices cannot be enabled while effect is battery_reactive"
+                )));
+            }
         }
 
         for &threshold in &self.notifications.thresholds {
@@ -784,5 +795,74 @@ cs2 = "gaming"
             },
         ];
         assert!(matches!(cfg.validate(), Err(LogiHubError::Config(_))));
+    }
+
+    #[test]
+    fn legacy_config_without_sync_lightsync_devices_defaults_false_and_validates() {
+        let legacy_toml = r##"
+active_profile = "default"
+poll_interval_secs = 15
+
+[profiles.default]
+name = "default"
+
+[profiles.default.headset]
+sidetone = 20
+inactive_timeout_min = 15
+
+[profiles.default.headset.rgb]
+enabled = true
+effect = "fixed"
+color_hex = "#00B8FC"
+speed = 5
+battery_reactive = true
+
+[profiles.default.mouse]
+dpi_stages = [400, 800, 1600, 3200]
+active_dpi = 800
+polling_rate_hz = 1000
+
+[profiles.default.mouse.rgb]
+enabled = true
+effect = "fixed"
+color_hex = "#00B8FC"
+speed = 5
+battery_reactive = false
+"##;
+        let cfg = AppConfig::from_validated_toml(legacy_toml)
+            .expect("legacy config without sync_lightsync_devices must load");
+        assert!(!cfg.profiles["default"].sync_lightsync_devices);
+    }
+
+    #[test]
+    fn sync_lightsync_devices_validation_and_atomic_0600_persistence() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut cfg = AppConfig::default();
+        let default_prof = cfg.profiles.get_mut("default").unwrap();
+        default_prof.sync_lightsync_devices = true;
+        default_prof.headset.rgb.effect = RgbEffect::BatteryReactive;
+        assert!(matches!(cfg.validate(), Err(LogiHubError::Config(_))));
+
+        let default_prof = cfg.profiles.get_mut("default").unwrap();
+        default_prof.headset.rgb.effect = RgbEffect::Breathing;
+        default_prof.headset.rgb.battery_reactive = false;
+        default_prof.headset.rgb.speed = 8;
+        default_prof.mouse.rgb = default_prof.headset.rgb.clone();
+        cfg.validate().expect("valid cross-device sync profile");
+
+        let path = temp_file("sync_0600");
+        cfg.save_to_path(&path).expect("save synced config");
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let (reloaded, warn) = AppConfig::load_from_path(&path);
+        assert!(warn.is_none());
+        assert!(reloaded.profiles["default"].sync_lightsync_devices);
+        assert_eq!(reloaded.profiles["default"].headset.rgb.speed, 8);
+        let _ = fs::remove_file(&path);
     }
 }

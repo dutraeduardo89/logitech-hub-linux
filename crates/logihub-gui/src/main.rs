@@ -294,6 +294,19 @@ async fn update_auto_profile_settings(settings: AutoProfileSettings) -> Result<S
     dispatch_ipc(IpcCommand::UpdateAutoProfileSettings { settings }).await
 }
 
+/// Enables or disables cross-device LIGHTSYNC RGB synchronization on the active profile.
+#[tauri::command]
+async fn set_sync_lightsync_devices(
+    enabled: bool,
+    source_device: Option<String>,
+) -> Result<String, String> {
+    dispatch_ipc(IpcCommand::SetSyncLightsyncDevices {
+        enabled,
+        source_device,
+    })
+    .await
+}
+
 fn focus_main_window(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
@@ -381,7 +394,8 @@ fn main() {
             import_config_from_file,
             get_startup_status,
             set_startup_enabled,
-            update_auto_profile_settings
+            update_auto_profile_settings,
+            set_sync_lightsync_devices
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Logitech Hub Linux GUI");

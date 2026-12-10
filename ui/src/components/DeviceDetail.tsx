@@ -48,6 +48,7 @@ interface DeviceDetailProps {
   device: DetectedDevice;
   status: DeviceStatus;
   onSetRgb: (device: "g733" | "g403", config: RgbConfig) => void;
+  onToggleSyncDevices: (enabled: boolean, sourceDevice: "g733" | "g403") => void;
   onSelectDpi: (dpi: number) => void;
   onApplyDpiStages: (stages: number[]) => void;
   onSetPollingRate: (hz: number) => void;
@@ -348,6 +349,9 @@ export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps)
             <LightsyncPanel
               deviceId="g403"
               config={status.g403.rgb}
+              syncDevices={Boolean(status.sync_lightsync_devices)}
+              bothRgbConnected={status.g733.connected && status.g403.connected}
+              onToggleSyncDevices={props.onToggleSyncDevices}
               onApply={handleApplyG403Rgb}
             />
           )}
@@ -355,6 +359,9 @@ export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps)
             <LightsyncPanel
               deviceId="g733"
               config={status.g733.rgb}
+              syncDevices={Boolean(status.sync_lightsync_devices)}
+              bothRgbConnected={status.g733.connected && status.g403.connected}
+              onToggleSyncDevices={props.onToggleSyncDevices}
               onApply={handleApplyG733Rgb}
             />
           )}

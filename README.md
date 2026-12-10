@@ -22,6 +22,9 @@ Official Logitech G HUB is unavailable on Linux and heavy on resources. **Logite
 - **Reactive Hardware Engine (`v0.8.0`):**
   - Persistent `/dev/hidraw` actor (`hid_actor.rs`) with `udev` netlink hotplug (`hotplug.rs`, `046d` filter, `200ms` debounce) and `systemd-logind` `PrepareForSleep` D-Bus integration (`sleep.rs`) for clean handle lifecycle and post-resume resync.
   - Native **HID++ 2.0** protocol (`hidpp20.rs`: `IRoot 0x0000`, `AdjustableDpi 0x2201`, `ReportRate 0x8060`, `ColorLedEffects 0x8070`/`RgbEffects 0x8071`, `OnboardProfiles 0x8100` with CRC-16/CCITT and atomic sector writes) with automatic fallback to `ratbagd` (`G403HybridBackend`).
+- **Cross-Device LIGHTSYNC Sync (`v0.8.0`):**
+  - Per-profile `sync_lightsync_devices` toggle (`SYNC ALL DEVICES` in UI & `logihub led --sync-devices`) synchronizing effect, primary/secondary color, brightness (`0–100%`), and speed (`1–10`) in parallel via `tokio::join!` with unified `speed_to_period_ms` (`10000–1000 ms`) cadence parity across G403 HERO and G733.
+  - Automatically suppresses G733 `battery_reactive` overrides while a synced theme is active and re-aligns animation phase on profile switches, `PrepareForSleep(false)` resume, and `udev` hotplug reconnects without bypassing `EepromCommitGuard`.
 - **Accurate Li-Po Battery & Charging Telemetry:**
   - Rate-limited EMA voltage filter with charging overpotential compensation, strict monotonic discharging, persistent battery seeding across brief reconnects, remaining runtime estimation, and **time-to-full** calculation while charging.
   - Configurable native Linux D-Bus desktop notifications (`75%`, `50%`, `25%`, `10%`, `5%`, `100% Full`, and charger plug/unplug events).
@@ -117,7 +120,9 @@ logihub g403 stages 400 800 1600 3200                       # Configure G403 DPI
 logihub g403 rate 1000                                      # Set G403 polling rate (125/250/500/1000 Hz)
 logihub g403 button 5 dpi_cycle_up                          # Remap mouse button
 logihub led g733 --effect fixed --color "#00B8FC"           # Set G733 RGB lighting
-logihub led g403 --effect breathing --color "#FF2A54" --speed 6
+logihub led g403 --effect breathing --color "#FF2A54" --brightness 85 --speed 6
+logihub rgb all --effect cycle --brightness 90 --speed 7 --json  # Sync mouse + headset lighting
+logihub led --sync-devices true --json                           # Persist cross-device LIGHTSYNC sync
 logihub g733 sidetone 35                                    # Set G733 hardware sidetone (0-100)
 logihub g733 timeout 30                                     # Set G733 inactivity auto-off (minutes, 0 = never)
 logihub audio volume 65                                     # PipeWire output volume

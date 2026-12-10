@@ -27,6 +27,7 @@ import {
   importConfigFromFile,
   importConfigToml,
   importProfileFromFile,
+  setSyncLightsyncDevices,
   subscribePushEvents,
   updateAutoProfileSettings,
 } from "./ipc";
@@ -381,12 +382,32 @@ export default function App() {
   }, [send]);
 
   const handleSetRgb = useCallback(
-    (device: "g733" | "g403", config: RgbConfig) =>
-      void send(
-        { type: "set_rgb", device, config },
-        `Updated ${device.toUpperCase()} lighting`
-      ),
-    [send]
+    (device: "g733" | "g403", config: RgbConfig) => {
+      const syncAll = Boolean(status.sync_lightsync_devices);
+      return void send(
+        { type: "set_rgb", device: syncAll ? "all" : device, config },
+        syncAll
+          ? "Synced lighting across all devices"
+          : `Updated ${device.toUpperCase()} lighting`
+      );
+    },
+    [send, status.sync_lightsync_devices]
+  );
+
+  const handleToggleSyncDevices = useCallback(
+    async (enabled: boolean, sourceDevice: "g733" | "g403") => {
+      try {
+        await setSyncLightsyncDevices(enabled, sourceDevice);
+        setToast(
+          enabled
+            ? "Cross-device LIGHTSYNC enabled"
+            : "Cross-device LIGHTSYNC disabled"
+        );
+      } catch (err) {
+        setToast(`Error: ${String(err)}`);
+      }
+    },
+    []
   );
 
   const handleSelectDpi = useCallback(
@@ -573,6 +594,7 @@ export default function App() {
             device={selectedDevice}
             status={status}
             onSetRgb={handleSetRgb}
+            onToggleSyncDevices={handleToggleSyncDevices}
             onSelectDpi={handleSelectDpi}
             onApplyDpiStages={handleApplyDpiStages}
             onSetPollingRate={handleSetPollingRate}

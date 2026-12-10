@@ -36,14 +36,14 @@ pub struct DaemonState {
 impl DaemonState {
     /// Creates initial daemon state from loaded `config` and its `config_path`.
     pub fn new(config: AppConfig, config_path: PathBuf) -> Self {
-        let active_eq_preset = config
-            .profiles
-            .get(&config.active_profile)
-            .and_then(|p| p.easyeffects_preset.clone());
+        let active_prof = config.profiles.get(&config.active_profile);
+        let active_eq_preset = active_prof.and_then(|p| p.easyeffects_preset.clone());
+        let sync_lightsync_devices = active_prof.is_some_and(|p| p.sync_lightsync_devices);
         let mut status = DeviceStatus {
             active_profile: config.active_profile.clone(),
             notifications: config.notifications.clone(),
             auto_profile: config.auto_profile.clone(),
+            sync_lightsync_devices,
             ..DeviceStatus::default()
         };
         status.audio.active_eq_preset = active_eq_preset;

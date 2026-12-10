@@ -47,8 +47,11 @@ use crate::hotplug::{
 };
 use crate::ipc::run_ipc_server;
 use crate::notifications::{NotificationTracker, send_desktop_notification};
-use crate::profiles::{apply_g733_profile, apply_profile};
+use crate::profiles::{
+    apply_g733_profile, apply_g733_profile_opts, apply_profile, apply_synced_rgb,
+};
 use crate::registry::{is_usb_device_present, scan_connected_devices};
+use crate::rgb::sanitize_synced_rgb;
 use crate::sleep::{
     RESUME_STABILIZATION_DELAY, SleepEvent, SleepLifecycleActions, run_sleep_coordinator,
     run_sleep_monitor,
@@ -417,8 +420,20 @@ async fn run_g733_poll_loop(
                 }
 
                 if let Some(prof) = active_profile_to_sync {
-                    info!(profile = %prof.name, "G733 synced; reapplying G733 profile settings only");
-                    let _ = apply_g733_profile(&prof, &state).await;
+                    if prof.sync_lightsync_devices {
+                        info!(profile = %prof.name, "G733 synced; re-aligning cross-device LIGHTSYNC phase");
+                        let _ = apply_g733_profile_opts(&prof, &state, false).await;
+                        let synced_rgb =
+                            sanitize_synced_rgb(prof.headset.rgb.clone(), Some(&prof.mouse.rgb));
+                        if let Err(err) = apply_synced_rgb(&state, synced_rgb, true).await
+                            && !matches!(err, LogiHubError::DeviceNotFound(_))
+                        {
+                            debug!(error = %err, "G733 cross-device LIGHTSYNC resync skipped");
+                        }
+                    } else {
+                        info!(profile = %prof.name, "G733 synced; reapplying G733 profile settings only");
+                        let _ = apply_g733_profile(&prof, &state).await;
+                    }
                     lifecycle.mark_synced();
                     state.read().await.publish_status();
                 }
@@ -556,10 +571,9 @@ async fn run_g403_poll_loop(
             Ok(mut g403_state) => {
                 let reapply_rgb = {
                     let mut guard = state.write().await;
-                    let target_rgb = guard
-                        .config
-                        .profiles
-                        .get(&guard.config.active_profile)
+                    let active_prof = guard.config.profiles.get(&guard.config.active_profile);
+                    let sync_devices = active_prof.is_some_and(|p| p.sync_lightsync_devices);
+                    let target_rgb = active_prof
                         .map(|p| p.mouse.rgb.clone())
                         .unwrap_or_else(|| guard.status.g403.rgb.clone());
                     g403_state.rgb = target_rgb.clone();
@@ -570,15 +584,22 @@ async fn run_g403_poll_loop(
                         guard.publish_status();
                     }
                     if !was_connected {
-                        Some(target_rgb)
+                        Some((target_rgb, sync_devices))
                     } else {
                         None
                     }
                 };
-                if let Some(rgb_cfg) = reapply_rgb
-                    && let Err(err) = backend.set_leds(&rgb_cfg).await
-                {
-                    debug!(error = %err, "G403 reconnect LED resync skipped");
+                if let Some((rgb_cfg, sync_devices)) = reapply_rgb {
+                    if sync_devices {
+                        let synced = sanitize_synced_rgb(rgb_cfg, None);
+                        if let Err(err) = apply_synced_rgb(&state, synced, true).await
+                            && !matches!(err, LogiHubError::DeviceNotFound(_))
+                        {
+                            debug!(error = %err, "G403 reconnect cross-device LIGHTSYNC resync skipped");
+                        }
+                    } else if let Err(err) = backend.set_leds(&rgb_cfg).await {
+                        debug!(error = %err, "G403 reconnect LED resync skipped");
+                    }
                 }
                 if !was_connected {
                     info!("Logitech G403 HERO connected");
@@ -744,6 +765,7 @@ async fn run_app_watcher_loop(
                                 guard.config.active_profile = profile_name.clone();
                                 guard.status.active_profile = profile_name;
                                 guard.status.active_auto_app = auto_app;
+                                guard.status.sync_lightsync_devices = p.sync_lightsync_devices;
                                 should_publish = true;
                                 Some(p)
                             } else {

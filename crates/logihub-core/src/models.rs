@@ -355,6 +355,9 @@ pub struct Profile {
     /// Optional EasyEffects EQ preset to load when this profile activates.
     #[serde(default)]
     pub easyeffects_preset: Option<String>,
+    /// Whether LIGHTSYNC RGB settings are synchronized across all connected devices.
+    #[serde(default)]
+    pub sync_lightsync_devices: bool,
 }
 
 /// Hardware category for an auto-detected Logitech peripheral.
@@ -453,6 +456,9 @@ pub struct DeviceStatus {
     /// Process name that triggered an automatic profile switch, if any.
     #[serde(default)]
     pub active_auto_app: Option<String>,
+    /// Whether cross-device LIGHTSYNC RGB synchronization is enabled for the active profile.
+    #[serde(default)]
+    pub sync_lightsync_devices: bool,
     /// Currently active profile name.
     pub active_profile: String,
 }

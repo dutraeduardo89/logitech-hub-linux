@@ -20,7 +20,7 @@ use crate::hid_actor::{HidActorHandle, HidppTarget};
 use crate::hidpp20::{
     BoxFuture, G403_HIDPP_TARGET, HidppAsyncTransport, HidppClient, encode_onboard_button_binding,
 };
-use crate::rgb::{normalize_rgb_config, parse_hex_color};
+use crate::rgb::{normalize_rgb_config, parse_hex_color, speed_to_period_ms};
 
 const RATBAG_BUS: &str = "org.freedesktop.ratbag1";
 const RATBAG_MANAGER_PATH: &str = "/org/freedesktop/ratbag1";
@@ -564,6 +564,16 @@ impl RatbagG403Backend {
 
     /// Applies an entire [`MouseSettings`] in a single serialized pass with at most one EEPROM commit.
     pub async fn apply_mouse_profile(&self, mouse: &MouseSettings) -> Vec<String> {
+        self.apply_mouse_profile_opts(mouse, true).await
+    }
+
+    /// Applies [`MouseSettings`] with optional RGB skipping (used when cross-device sync
+    /// dispatches LEDs in parallel with other devices via `tokio::join!`).
+    pub async fn apply_mouse_profile_opts(
+        &self,
+        mouse: &MouseSettings,
+        include_rgb: bool,
+    ) -> Vec<String> {
         let mut warnings = Vec::new();
         let _op_guard = g403_op_lock().lock().await;
         let conn = match system_bus().await {
@@ -628,10 +638,12 @@ impl RatbagG403Backend {
             }
         }
 
-        let led_paths = get_object_paths(&profile_props, "Leds");
-        match apply_leds_diff(&conn, &led_paths, &mouse.rgb).await {
-            Ok(changed) => any_changed |= changed,
-            Err(err) => warnings.push(format!("G403 LEDs: {err}")),
+        if include_rgb {
+            let led_paths = get_object_paths(&profile_props, "Leds");
+            match apply_leds_diff(&conn, &led_paths, &mouse.rgb).await {
+                Ok(changed) => any_changed |= changed,
+                Err(err) => warnings.push(format!("G403 LEDs: {err}")),
+            }
         }
 
         if any_changed {
@@ -723,9 +735,10 @@ pub fn rgb_effect_to_ratbag_mode(config: &RgbConfig) -> u32 {
     }
 }
 
-/// Maps UI speed (`1..=10`) to `ratbagd` `EffectDuration` in milliseconds (`10000..=1000`).
+/// Maps UI speed (`1..=10`) to `ratbagd` `EffectDuration` in milliseconds (`10000..=1000`)
+/// using the shared [`speed_to_period_ms`] function for cross-device phase parity.
 pub fn speed_to_duration_ms(speed: u8) -> u32 {
-    11_000 - u32::from(speed.clamp(1, 10)) * 1_000
+    u32::from(speed_to_period_ms(speed))
 }
 
 async fn system_bus() -> Result<Connection, LogiHubError> {
@@ -1282,6 +1295,12 @@ pub trait G403FallbackBackend: Send + Sync {
         action: &'a str,
     ) -> BoxFuture<'a, Result<(), LogiHubError>>;
     fn apply_mouse_profile<'a>(&'a self, mouse: &'a MouseSettings) -> BoxFuture<'a, Vec<String>>;
+    fn apply_mouse_profile_no_rgb<'a>(
+        &'a self,
+        mouse: &'a MouseSettings,
+    ) -> BoxFuture<'a, Vec<String>> {
+        self.apply_mouse_profile(mouse)
+    }
 }
 
 impl G403FallbackBackend for RatbagG403Backend {
@@ -1319,6 +1338,15 @@ impl G403FallbackBackend for RatbagG403Backend {
 
     fn apply_mouse_profile<'a>(&'a self, mouse: &'a MouseSettings) -> BoxFuture<'a, Vec<String>> {
         Box::pin(RatbagG403Backend::apply_mouse_profile(self, mouse))
+    }
+
+    fn apply_mouse_profile_no_rgb<'a>(
+        &'a self,
+        mouse: &'a MouseSettings,
+    ) -> BoxFuture<'a, Vec<String>> {
+        Box::pin(RatbagG403Backend::apply_mouse_profile_opts(
+            self, mouse, false,
+        ))
     }
 }
 
@@ -1574,8 +1602,12 @@ impl<T: HidppAsyncTransport> NativeHidppG403Backend<T> {
         }
     }
 
-    /// Applies DPI, polling rate, and RGB from `mouse` natively with diff checks and `EepromCommitGuard`.
-    async fn apply_mouse_profile_core(&self, mouse: &MouseSettings) -> Result<(), LogiHubError> {
+    /// Applies DPI, polling rate, and optionally RGB from `mouse` natively with diff checks and `EepromCommitGuard`.
+    async fn apply_mouse_profile_core(
+        &self,
+        mouse: &MouseSettings,
+        include_rgb: bool,
+    ) -> Result<(), LogiHubError> {
         validate_dpi_stages(&[mouse.active_dpi])?;
         validate_polling_rate(mouse.polling_rate_hz, &[125, 250, 500, 1000])?;
 
@@ -1596,16 +1628,18 @@ impl<T: HidppAsyncTransport> NativeHidppG403Backend<T> {
             self.record_noop("native_apply_profile:polling").await;
         }
 
-        let normalized = normalize_rgb_config(mouse.rgb.clone());
-        let mut last_rgb = self.last_rgb.lock().await;
-        if last_rgb.as_ref() != Some(&normalized) {
-            run_with_eeprom_guard(self.guard_mutex(), || async {
-                client.set_rgb(&normalized).await
-            })
-            .await?;
-            *last_rgb = Some(normalized);
-        } else {
-            self.record_noop("native_apply_profile:rgb").await;
+        if include_rgb {
+            let normalized = normalize_rgb_config(mouse.rgb.clone());
+            let mut last_rgb = self.last_rgb.lock().await;
+            if last_rgb.as_ref() != Some(&normalized) {
+                run_with_eeprom_guard(self.guard_mutex(), || async {
+                    client.set_rgb(&normalized).await
+                })
+                .await?;
+                *last_rgb = Some(normalized);
+            } else {
+                self.record_noop("native_apply_profile:rgb").await;
+            }
         }
 
         Ok(())
@@ -1614,7 +1648,7 @@ impl<T: HidppAsyncTransport> NativeHidppG403Backend<T> {
     /// Applies DPI, polling rate, RGB, and onboard button mappings from `mouse` natively.
     #[allow(dead_code)]
     pub async fn apply_mouse_profile(&self, mouse: &MouseSettings) -> Result<(), LogiHubError> {
-        self.apply_mouse_profile_core(mouse).await?;
+        self.apply_mouse_profile_core(mouse, true).await?;
         self.set_button_mappings_batch(&mouse.buttons).await
     }
 }
@@ -1783,9 +1817,19 @@ impl<N: HidppAsyncTransport, F: G403FallbackBackend> G403HybridBackend<N, F> {
     /// Applies an entire [`MouseSettings`] natively first (including atomic `0x8100` button batch),
     /// falling back to `ratbagd` for unsupported/offline hardware without bypassing `EepromCommitGuard`.
     pub async fn apply_mouse_profile(&self, mouse: &MouseSettings) -> Vec<String> {
+        self.apply_mouse_profile_opts(mouse, true).await
+    }
+
+    /// Applies [`MouseSettings`] with optional RGB skipping so cross-device LIGHTSYNC sync can
+    /// fire G403 and G733 LEDs simultaneously via `tokio::join!`.
+    pub async fn apply_mouse_profile_opts(
+        &self,
+        mouse: &MouseSettings,
+        include_rgb: bool,
+    ) -> Vec<String> {
         let mut warnings = Vec::new();
         if let Some(ref native) = self.native {
-            match native.apply_mouse_profile_core(mouse).await {
+            match native.apply_mouse_profile_core(mouse, include_rgb).await {
                 Ok(()) => {
                     self.note_native_active();
                     if !mouse.buttons.is_empty() {
@@ -1819,7 +1863,11 @@ impl<N: HidppAsyncTransport, F: G403FallbackBackend> G403HybridBackend<N, F> {
                 Err(err) => self.note_fallback_active(Some(&err)),
             }
         }
-        self.fallback.apply_mouse_profile(mouse).await
+        if include_rgb {
+            self.fallback.apply_mouse_profile(mouse).await
+        } else {
+            self.fallback.apply_mouse_profile_no_rgb(mouse).await
+        }
     }
 }
 
@@ -1895,6 +1943,9 @@ mod tests {
         );
         assert_eq!(speed_to_duration_ms(1), 10000);
         assert_eq!(speed_to_duration_ms(10), 1000);
+        for s in 0..=12 {
+            assert_eq!(speed_to_duration_ms(s), u32::from(speed_to_period_ms(s)));
+        }
     }
 
     #[test]

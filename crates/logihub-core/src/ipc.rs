@@ -91,6 +91,14 @@ pub enum IpcCommand {
         /// Desired RGB settings.
         config: RgbConfig,
     },
+    /// Enable or disable cross-device LIGHTSYNC RGB synchronization on the active profile.
+    SetSyncLightsyncDevices {
+        /// Whether all RGB devices mirror effect, color, brightness, and speed.
+        enabled: bool,
+        /// Optional reference device (`g733` or `g403`) used as the synced theme when enabling.
+        #[serde(default)]
+        source_device: Option<String>,
+    },
     /// List available profile names.
     ListProfiles,
     /// Load and apply a named profile.
@@ -379,5 +387,39 @@ mod tests {
         let json = serde_json::to_string(&resp).expect("serialize err response");
         let decoded: IpcResponse = serde_json::from_str(&json).expect("deserialize err response");
         assert_eq!(decoded, resp);
+    }
+
+    #[test]
+    fn sync_lightsync_devices_command_and_status_round_trip() {
+        let req = IpcRequest::new(IpcCommand::SetSyncLightsyncDevices {
+            enabled: true,
+            source_device: Some("g403".into()),
+        });
+        let json = serde_json::to_string(&req).expect("serialize sync request");
+        let decoded: IpcRequest = serde_json::from_str(&json).expect("deserialize sync request");
+        assert_eq!(decoded, req);
+
+        // Missing optional source_device deserializes cleanly.
+        let minimal =
+            r#"{"version":1,"command":{"type":"set_sync_lightsync_devices","enabled":false}}"#;
+        let decoded_min: IpcRequest = serde_json::from_str(minimal).expect("minimal sync request");
+        assert_eq!(
+            decoded_min.command,
+            IpcCommand::SetSyncLightsyncDevices {
+                enabled: false,
+                source_device: None
+            }
+        );
+
+        let status = DeviceStatus {
+            active_profile: "gaming".into(),
+            sync_lightsync_devices: true,
+            ..DeviceStatus::default()
+        };
+        let status_resp = IpcResponse::ok(IpcPayload::Status(Box::new(status)));
+        let status_json = serde_json::to_string(&status_resp).expect("serialize status");
+        let decoded_status: IpcResponse =
+            serde_json::from_str(&status_json).expect("deserialize status");
+        assert_eq!(decoded_status, status_resp);
     }
 }
