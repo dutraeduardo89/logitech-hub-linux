@@ -1,20 +1,38 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { WifiOff } from "lucide-react";
-import { DeviceDetail } from "./components/DeviceDetail";
 import { HomeGrid } from "./components/HomeGrid";
-import { SettingsModal } from "./components/SettingsModal";
 import { SplashScreen } from "./components/SplashScreen";
 import { TopBar } from "./components/TopBar";
+
+const DeviceDetail = lazy(() =>
+  import("./components/DeviceDetail").then((m) => ({ default: m.DeviceDetail }))
+);
+const SettingsPanel = lazy(() =>
+  import("./components/SettingsPanel").then((m) => ({ default: m.SettingsPanel }))
+);
+
+function PanelLoadingFallback() {
+  return (
+    <div className="flex-1 flex items-center justify-center bg-[#08080A] text-xs text-[#8A8A96]">
+      Loading…
+    </div>
+  );
+}
 import {
   dispatchIpc,
+  exportConfigToml,
   exportProfileToFile,
+  getAppInfo,
   getSnapshot,
+  importConfigFromFile,
+  importConfigToml,
   importProfileFromFile,
   subscribePushEvents,
 } from "./ipc";
 import {
   DEFAULT_DEVICE_STATUS,
   DEFAULT_UI_PREFERENCES,
+  type AppInfoDto,
   type DetectedDevice,
   type DeviceStatus,
   type IpcCommand,
@@ -53,6 +71,7 @@ export default function App() {
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [uiPrefs, setUiPrefs] = useState<UiPreferences>(loadUiPrefs);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [appInfo, setAppInfo] = useState<AppInfoDto | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [initialLoaded, setInitialLoaded] = useState(false);
   const [splashFading, setSplashFading] = useState(false);
@@ -125,6 +144,7 @@ export default function App() {
   }, [toast]);
 
   useEffect(() => {
+    void getAppInfo().then(setAppInfo);
     void refreshSnapshot();
     let cleanup: (() => void) | undefined;
     void subscribePushEvents(
@@ -229,47 +249,260 @@ export default function App() {
     }
   }, [selectedDevice]);
 
-  const handleQuickToggleLed = (dev: DetectedDevice) => {
-    if (dev.id !== "g733" && dev.id !== "g403") return;
-    const current = dev.id === "g733" ? status.g733.rgb : status.g403.rgb;
-    const isOn =
-      current.enabled &&
-      current.effect !== "off" &&
-      (current.brightness ?? 100) > 0;
-    const next: RgbConfig = isOn
-      ? { ...current, enabled: false, effect: "off", battery_reactive: false }
-      : {
-          ...current,
-          enabled: true,
-          effect: current.effect === "off" ? "fixed" : current.effect,
-          brightness:
-            current.brightness && current.brightness > 0
-              ? current.brightness
-              : 100,
-          battery_reactive: false,
-        };
+  const handleQuickToggleLed = useCallback(
+    (dev: DetectedDevice) => {
+      if (dev.id !== "g733" && dev.id !== "g403") return;
+      const current = dev.id === "g733" ? status.g733.rgb : status.g403.rgb;
+      const isOn =
+        current.enabled &&
+        current.effect !== "off" &&
+        (current.brightness ?? 100) > 0;
+      const next: RgbConfig = isOn
+        ? { ...current, enabled: false, effect: "off", battery_reactive: false }
+        : {
+            ...current,
+            enabled: true,
+            effect: current.effect === "off" ? "fixed" : current.effect,
+            brightness:
+              current.brightness && current.brightness > 0
+                ? current.brightness
+                : 100,
+            battery_reactive: false,
+          };
+      void send(
+        { type: "set_rgb", device: dev.id, config: next },
+        `${dev.name} LEDs ${isOn ? "off" : "on"}`
+      );
+    },
+    [send, status.g403.rgb, status.g733.rgb]
+  );
+
+  const selectedDeviceName = useMemo(
+    () =>
+      selectedDevice
+        ? selectedDevice.name.replace(/^Logitech\s+/i, "")
+        : null,
+    [selectedDevice]
+  );
+
+  const handleBack = useCallback(() => {
+    if (settingsOpen) {
+      setSettingsOpen(false);
+    } else {
+      setSelectedDeviceId(null);
+    }
+  }, [settingsOpen]);
+
+  const handleLoadProfile = useCallback(
+    (name: string) =>
+      void send({ type: "load_profile", name }, `Loaded profile: ${name}`),
+    [send]
+  );
+
+  const handleToggleSettings = useCallback(
+    () => setSettingsOpen((open) => !open),
+    []
+  );
+
+  const handleSelectDevice = useCallback(
+    (dev: DetectedDevice) => setSelectedDeviceId(dev.id),
+    []
+  );
+
+  const handleBlockedInactiveClick = useCallback(
+    (dev: DetectedDevice) =>
+      setToast(`Turn on ${dev.name.replace(/^Logitech\s+/i, "")} to configure`),
+    []
+  );
+
+  const handleSaveNotifications = useCallback(
+    (settings: NotificationSettings) => {
+      void send(
+        { type: "update_notification_settings", settings },
+        "Saved notification settings"
+      );
+    },
+    [send]
+  );
+
+  const handleImportConfigToml = useCallback(
+    async (tomlData: string) => {
+      const msg = await importConfigToml(tomlData);
+      await refreshSnapshot();
+      return msg;
+    },
+    [refreshSnapshot]
+  );
+
+  const handleImportConfigPath = useCallback(
+    async (path: string) => {
+      const msg = await importConfigFromFile(path);
+      await refreshSnapshot();
+      return msg;
+    },
+    [refreshSnapshot]
+  );
+
+  const handleExportProfile = useCallback(() => {
+    void exportProfileToFile(status.active_profile)
+      .then((msg) => setToast(msg))
+      .catch((e) => setToast(`Export error: ${String(e)}`));
+  }, [status.active_profile]);
+
+  const handleImportProfile = useCallback(
+    (path: string) => {
+      void importProfileFromFile(path)
+        .then((msg) => {
+          setToast(msg);
+          return refreshSnapshot();
+        })
+        .catch((e) => setToast(`Import error: ${String(e)}`));
+    },
+    [refreshSnapshot]
+  );
+
+  const handleResetDefaults = useCallback(() => {
+    setUiPrefs(DEFAULT_UI_PREFERENCES);
     void send(
-      { type: "set_rgb", device: dev.id, config: next },
-      `${dev.name} LEDs ${isOn ? "off" : "on"}`
+      { type: "reset_defaults" },
+      "Reset all settings & connected hardware to factory defaults"
     );
-  };
+  }, [send]);
+
+  const handleSetRgb = useCallback(
+    (device: "g733" | "g403", config: RgbConfig) =>
+      void send(
+        { type: "set_rgb", device, config },
+        `Updated ${device.toUpperCase()} lighting`
+      ),
+    [send]
+  );
+
+  const handleSelectDpi = useCallback(
+    (dpi: number) =>
+      void send({ type: "set_g403_dpi", dpi }, `DPI set to ${dpi}`),
+    [send]
+  );
+
+  const handleApplyDpiStages = useCallback(
+    (stages: number[]) =>
+      void send(
+        { type: "set_g403_dpi_stages", stages },
+        `Updated DPI stages (${stages.join(", ")})`
+      ),
+    [send]
+  );
+
+  const handleSetPollingRate = useCallback(
+    (rate_hz: number) =>
+      void send(
+        { type: "set_g403_polling_rate", rate_hz },
+        `Polling rate: ${rate_hz} Hz`
+      ),
+    [send]
+  );
+
+  const handleSetOnboardProfile = useCallback(
+    (index: number) => {
+      const available = status.g403.available_profiles;
+      if (available && available.length > 0 && !available.includes(index)) {
+        return;
+      }
+      if (status.g403.active_profile === index) {
+        return;
+      }
+      void send(
+        { type: "set_g403_profile", index },
+        `Onboard Slot ${index + 1} active`
+      );
+    },
+    [send, status.g403.active_profile, status.g403.available_profiles]
+  );
+
+  const handleAssignButton = useCallback(
+    (index: number, action: string) =>
+      void send(
+        { type: "set_g403_button", index, action },
+        `Assigned G${index + 1} -> ${action}`
+      ),
+    [send]
+  );
+
+  const handleSetOutputVolume = useCallback(
+    (volume: number) => void send({ type: "set_output_volume", volume }),
+    [send]
+  );
+
+  const handleToggleOutputMute = useCallback(
+    (muted: boolean) => void send({ type: "set_output_mute", muted }),
+    [send]
+  );
+
+  const handleSetInputVolume = useCallback(
+    (volume: number) => void send({ type: "set_input_volume", volume }),
+    [send]
+  );
+
+  const handleToggleInputMute = useCallback(
+    (muted: boolean) => void send({ type: "set_input_mute", muted }),
+    [send]
+  );
+
+  const handleSetDefaultOutput = useCallback(
+    (id: number) =>
+      void send({ type: "set_default_output", id }, "Switched audio output"),
+    [send]
+  );
+
+  const handleSetDefaultInput = useCallback(
+    (id: number) =>
+      void send({ type: "set_default_input", id }, "Switched microphone"),
+    [send]
+  );
+
+  const handleSetSidetone = useCallback(
+    (level: number) =>
+      void send(
+        { type: "set_g733_sidetone", level },
+        `Sidetone set to ${level}%`
+      ),
+    [send]
+  );
+
+  const handleSetTimeout = useCallback(
+    (minutes: number) =>
+      void send(
+        { type: "set_g733_inactive_timeout", minutes },
+        minutes === 0 ? "Auto-off timer disabled" : `Auto-off set to ${minutes} min`
+      ),
+    [send]
+  );
+
+  const handleSetEqPreset = useCallback(
+    (preset: string | null) =>
+      void send(
+        { type: "set_eq_preset", preset },
+        preset ? `EQ preset set to ${preset}` : "EQ preset cleared"
+      ),
+    [send]
+  );
+
+  const handleRetrySnapshot = useCallback(
+    () => void refreshSnapshot(),
+    [refreshSnapshot]
+  );
 
   return (
     <div className="h-screen w-screen flex flex-col bg-[#08080A] text-white overflow-hidden">
       <TopBar
-        selectedDeviceName={
-          selectedDevice
-            ? selectedDevice.name.replace(/^Logitech\s+/i, "")
-            : null
-        }
+        selectedDeviceName={selectedDeviceName}
+        settingsOpen={settingsOpen}
         activeProfile={status.active_profile}
         activeAutoApp={status.active_auto_app}
         profiles={profiles}
-        onBack={() => setSelectedDeviceId(null)}
-        onLoadProfile={(name) =>
-          void send({ type: "load_profile", name }, `Loaded profile: ${name}`)
-        }
-        onOpenSettings={() => setSettingsOpen(true)}
+        onBack={handleBack}
+        onLoadProfile={handleLoadProfile}
+        onToggleSettings={handleToggleSettings}
       />
 
       {/* Only show a subtle disconnect banner when the daemon is actually offline */}
@@ -290,7 +523,7 @@ export default function App() {
           </div>
           <button
             type="button"
-            onClick={() => void refreshSnapshot()}
+            onClick={handleRetrySnapshot}
             className="px-2.5 py-1 rounded bg-[#FF4D6D]/20 hover:bg-[#FF4D6D]/30 text-white text-[11px] font-semibold cursor-pointer active:scale-[0.97] transition-transform"
           >
             Retry
@@ -298,93 +531,55 @@ export default function App() {
         </div>
       )}
 
-      {selectedDevice ? (
-        <DeviceDetail
-          device={selectedDevice}
-          status={status}
-          onSetRgb={(device, config) =>
-            void send(
-              { type: "set_rgb", device, config },
-              `Updated ${device.toUpperCase()} lighting`
-            )
-          }
-          onSelectDpi={(dpi) =>
-            void send({ type: "set_g403_dpi", dpi }, `DPI set to ${dpi}`)
-          }
-          onApplyDpiStages={(stages) =>
-            void send(
-              { type: "set_g403_dpi_stages", stages },
-              `Updated DPI stages (${stages.join(", ")})`
-            )
-          }
-          onSetPollingRate={(rate_hz) =>
-            void send(
-              { type: "set_g403_polling_rate", rate_hz },
-              `Polling rate: ${rate_hz} Hz`
-            )
-          }
-          onSetOnboardProfile={(index) => {
-            const available = status.g403.available_profiles;
-            if (available && available.length > 0 && !available.includes(index)) {
-              return;
-            }
-            if (status.g403.active_profile === index) {
-              return;
-            }
-            void send(
-              { type: "set_g403_profile", index },
-              `Onboard Slot ${index + 1} active`
-            );
-          }}
-          onAssignButton={(index, action) =>
-            void send(
-              { type: "set_g403_button", index, action },
-              `Assigned G${index + 1} -> ${action}`
-            )
-          }
-          onSetOutputVolume={(volume) =>
-            void send({ type: "set_output_volume", volume })
-          }
-          onToggleOutputMute={(muted) =>
-            void send({ type: "set_output_mute", muted })
-          }
-          onSetInputVolume={(volume) =>
-            void send({ type: "set_input_volume", volume })
-          }
-          onToggleInputMute={(muted) =>
-            void send({ type: "set_input_mute", muted })
-          }
-          onSetDefaultOutput={(id) =>
-            void send({ type: "set_default_output", id }, "Switched audio output")
-          }
-          onSetDefaultInput={(id) =>
-            void send({ type: "set_default_input", id }, "Switched microphone")
-          }
-          onSetSidetone={(level) =>
-            void send(
-              { type: "set_g733_sidetone", level },
-              `Sidetone set to ${level}%`
-            )
-          }
-          onSetTimeout={(minutes) =>
-            void send(
-              { type: "set_g733_inactive_timeout", minutes },
-              minutes === 0
-                ? "Auto-off timer disabled"
-                : `Auto-off set to ${minutes} min`
-            )
-          }
-        />
+      {settingsOpen ? (
+        <Suspense fallback={<PanelLoadingFallback />}>
+          <SettingsPanel
+            daemonOnline={daemonOnline}
+            activeProfile={status.active_profile}
+            profilesCount={profiles.length}
+            devicesCount={status.devices.length}
+            notifications={status.notifications}
+            uiPrefs={uiPrefs}
+            appInfo={appInfo}
+            onChangeUiPrefs={setUiPrefs}
+            onSaveNotifications={handleSaveNotifications}
+            onExportConfig={exportConfigToml}
+            onImportConfigToml={handleImportConfigToml}
+            onImportConfigPath={handleImportConfigPath}
+            onExportProfile={handleExportProfile}
+            onImportProfile={handleImportProfile}
+            onResetDefaults={handleResetDefaults}
+            onNotifyToast={setToast}
+          />
+        </Suspense>
+      ) : selectedDevice ? (
+        <Suspense fallback={<PanelLoadingFallback />}>
+          <DeviceDetail
+            device={selectedDevice}
+            status={status}
+            onSetRgb={handleSetRgb}
+            onSelectDpi={handleSelectDpi}
+            onApplyDpiStages={handleApplyDpiStages}
+            onSetPollingRate={handleSetPollingRate}
+            onSetOnboardProfile={handleSetOnboardProfile}
+            onAssignButton={handleAssignButton}
+            onSetOutputVolume={handleSetOutputVolume}
+            onToggleOutputMute={handleToggleOutputMute}
+            onSetInputVolume={handleSetInputVolume}
+            onToggleInputMute={handleToggleInputMute}
+            onSetDefaultOutput={handleSetDefaultOutput}
+            onSetDefaultInput={handleSetDefaultInput}
+            onSetSidetone={handleSetSidetone}
+            onSetTimeout={handleSetTimeout}
+            onSetEqPreset={handleSetEqPreset}
+          />
+        </Suspense>
       ) : (
         <HomeGrid
           status={status}
           density={uiPrefs.density}
-          onSelectDevice={(dev) => setSelectedDeviceId(dev.id)}
-          onBlockedInactiveClick={(dev) =>
-            setToast(
-              `Turn on ${dev.name.replace(/^Logitech\s+/i, "")} to configure`
-            )
-          }
+          onSelectDevice={handleSelectDevice}
+          onBlockedInactiveClick={handleBlockedInactiveClick}
           onQuickToggleLed={handleQuickToggleLed}
         />
       )}
@@ -398,44 +593,6 @@ export default function App() {
       {splashVisible && (
         <SplashScreen fadingOut={splashFading} ready={initialLoaded} />
       )}
-
-      <SettingsModal
-        open={settingsOpen}
-        activeProfile={status.active_profile}
-        notifications={status.notifications}
-        uiPrefs={uiPrefs}
-        onClose={() => setSettingsOpen(false)}
-        onChangeUiPrefs={setUiPrefs}
-        onSaveNotifications={(settings: NotificationSettings) => {
-          void send(
-            { type: "update_notification_settings", settings },
-            "Saved notification settings"
-          );
-          setSettingsOpen(false);
-        }}
-        onExportProfile={() => {
-          void exportProfileToFile(status.active_profile)
-            .then((msg) => setToast(msg))
-            .catch((e) => setToast(`Export error: ${String(e)}`));
-        }}
-        onImportProfile={(path) => {
-          void importProfileFromFile(path)
-            .then((msg) => {
-              setToast(msg);
-              return refreshSnapshot();
-            })
-            .catch((e) => setToast(`Import error: ${String(e)}`));
-        }}
-        onResetDefaults={() => {
-          setUiPrefs(DEFAULT_UI_PREFERENCES);
-          void send(
-            { type: "reset_defaults" },
-            "Reset all settings & connected hardware to factory defaults"
-          );
-          setSettingsOpen(false);
-        }}
-        onNotifyToast={setToast}
-      />
     </div>
   );
 }

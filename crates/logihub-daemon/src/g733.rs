@@ -275,7 +275,7 @@ impl HidapiG733Backend {
             SIDETONE_GET_FN,
             &[],
         )?;
-        Ok(resp[4])
+        Ok(resp[4].min(100))
     }
 
     /// Sets the G733 sidetone level (`0..=100`).

@@ -1,3 +1,4 @@
+import { memo } from "react";
 import logoSplashUrl from "../assets/logo-splash.webp";
 
 interface SplashScreenProps {
@@ -5,7 +6,10 @@ interface SplashScreenProps {
   ready: boolean;
 }
 
-export function SplashScreen({ fadingOut, ready }: SplashScreenProps) {
+export const SplashScreen = memo(function SplashScreen({
+  fadingOut,
+  ready,
+}: SplashScreenProps) {
   return (
     <div
       className={`fixed inset-0 z-50 bg-[#08080A] flex flex-col items-center justify-center transition-opacity duration-300 ${
@@ -16,6 +20,7 @@ export function SplashScreen({ fadingOut, ready }: SplashScreenProps) {
         <img
           src={logoSplashUrl}
           alt="Logitech Hub Linux"
+          decoding="async"
           draggable={false}
           className="h-24 w-auto object-contain select-none"
         />
@@ -36,4 +41,4 @@ export function SplashScreen({ fadingOut, ready }: SplashScreenProps) {
       </div>
     </div>
   );
-}
+});

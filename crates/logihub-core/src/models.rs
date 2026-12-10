@@ -164,21 +164,66 @@ pub struct AudioNode {
     pub is_default: bool,
 }
 
-/// Live audio output and microphone state from PipeWire (`wpctl`).
+/// Live audio output and microphone state from PipeWire (`wpctl` / `pactl`) and EasyEffects.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct AudioState {
-    /// Default output sink volume (0-100), if available.
+    /// Default/headset output sink volume (0-100), if available.
     pub output_volume: Option<u8>,
-    /// Whether default output sink is muted.
+    /// Whether default/headset output sink is muted.
     pub output_muted: bool,
-    /// Default input source volume (0-100), if available.
+    /// Default/headset input source volume (0-100), if available.
     pub input_volume: Option<u8>,
-    /// Whether default input source is muted.
+    /// Whether default/headset input source is muted.
     pub input_muted: bool,
     /// Available output sinks.
     pub outputs: Vec<AudioNode>,
     /// Available input sources.
     pub inputs: Vec<AudioNode>,
+    /// Whether PipeWire CLI tools (`wpctl` or `pactl`) are available.
+    #[serde(default)]
+    pub pipewire_available: bool,
+    /// Whether EasyEffects CLI (`easyeffects`) is available.
+    #[serde(default)]
+    pub easyeffects_available: bool,
+    /// Active EasyEffects EQ preset name, if configured/applied.
+    #[serde(default)]
+    pub active_eq_preset: Option<String>,
+    /// Discovered local EasyEffects output presets.
+    #[serde(default)]
+    pub eq_presets: Vec<String>,
+    /// Non-fatal audio/PipeWire/EasyEffects availability warning.
+    #[serde(default)]
+    pub warning: Option<String>,
+}
+
+/// Validates and sanitizes an EasyEffects EQ preset name against flag injection and path traversal.
+pub fn validate_eq_preset_name(raw: &str) -> Result<String, crate::error::LogiHubError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err(crate::error::LogiHubError::Config(
+            "EQ preset name must be between 1 and 64 characters".to_string(),
+        ));
+    }
+    if trimmed.starts_with('-') {
+        return Err(crate::error::LogiHubError::Config(
+            "EQ preset name must not start with '-'".to_string(),
+        ));
+    }
+    if trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') {
+        return Err(crate::error::LogiHubError::Config(
+            "EQ preset name must not contain path separators or '..'".to_string(),
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))
+    {
+        return Err(crate::error::LogiHubError::Config(
+            "EQ preset name may only contain ASCII letters, digits, spaces, '-', '_', and '.'"
+                .to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Configurable desktop battery notification preferences.
@@ -214,6 +259,18 @@ pub struct HeadsetSettings {
     pub inactive_timeout_min: u8,
     /// Headset RGB lighting preferences.
     pub rgb: RgbConfig,
+    /// Optional persisted output volume (0-100) for PipeWire sink when profile activates.
+    #[serde(default)]
+    pub output_volume: Option<u8>,
+    /// Optional persisted output mute state when profile activates.
+    #[serde(default)]
+    pub output_muted: Option<bool>,
+    /// Optional persisted microphone volume (0-100) when profile activates.
+    #[serde(default)]
+    pub mic_volume: Option<u8>,
+    /// Optional persisted microphone mute state when profile activates.
+    #[serde(default)]
+    pub mic_muted: Option<bool>,
 }
 
 impl Default for HeadsetSettings {
@@ -222,6 +279,10 @@ impl Default for HeadsetSettings {
             sidetone: 20,
             inactive_timeout_min: 15,
             rgb: RgbConfig::default(),
+            output_volume: None,
+            output_muted: None,
+            mic_volume: None,
+            mic_muted: None,
         }
     }
 }

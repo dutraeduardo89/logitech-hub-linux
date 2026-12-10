@@ -90,6 +90,11 @@ export interface AudioState {
   input_muted: boolean;
   outputs: AudioNode[];
   inputs: AudioNode[];
+  pipewire_available?: boolean;
+  easyeffects_available?: boolean;
+  active_eq_preset?: string | null;
+  eq_presets?: string[];
+  warning?: string | null;
 }
 
 export interface NotificationSettings {
@@ -128,6 +133,17 @@ export interface SnapshotDto {
   error: string | null;
 }
 
+export interface AppInfoDto {
+  version: string;
+  socket_path: string;
+  config_path: string;
+}
+
+export interface ExportConfigResult {
+  path: string;
+  toml: string;
+}
+
 export type IpcCommand =
   | { type: "ping" }
   | { type: "get_status" }
@@ -142,11 +158,16 @@ export type IpcCommand =
   | { type: "load_profile"; name: string }
   | { type: "set_output_volume"; volume: number }
   | { type: "set_output_mute"; muted: boolean }
+  | { type: "toggle_output_mute" }
   | { type: "set_input_volume"; volume: number }
   | { type: "set_input_mute"; muted: boolean }
+  | { type: "toggle_input_mute" }
+  | { type: "set_eq_preset"; preset: string | null }
   | { type: "set_default_output"; id: number }
   | { type: "set_default_input"; id: number }
   | { type: "update_notification_settings"; settings: NotificationSettings }
+  | { type: "export_config" }
+  | { type: "import_config"; toml_data: string }
   | { type: "reset_defaults" };
 
 export function deviceImageUrl(imageKey: string): string {

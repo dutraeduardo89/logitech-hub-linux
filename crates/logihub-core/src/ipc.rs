@@ -101,20 +101,29 @@ pub enum IpcCommand {
         /// Target volume percentage.
         volume: u8,
     },
-    /// Mute or unmute default audio output sink.
+    /// Mute or unmute default/G733 audio output sink.
     SetOutputMute {
         /// Whether to mute output.
         muted: bool,
     },
-    /// Set default microphone input source volume (0-100).
+    /// Toggle mute on default/G733 audio output sink.
+    ToggleOutputMute,
+    /// Set default/G733 microphone input source volume (0-100).
     SetInputVolume {
         /// Target volume percentage.
         volume: u8,
     },
-    /// Mute or unmute default microphone input source.
+    /// Mute or unmute default/G733 microphone input source.
     SetInputMute {
         /// Whether to mute microphone.
         muted: bool,
+    },
+    /// Toggle mute on default/G733 microphone input source.
+    ToggleInputMute,
+    /// Select or clear the EasyEffects EQ preset for the active profile.
+    SetEqPreset {
+        /// Preset name (or `None` to clear).
+        preset: Option<String>,
     },
     /// Switch default audio output sink by PipeWire node ID.
     SetDefaultOutput {
@@ -150,6 +159,13 @@ pub enum IpcCommand {
     /// Import and save a TOML profile definition.
     ImportProfile {
         /// TOML-serialized `Profile` text.
+        toml_data: String,
+    },
+    /// Export the full `config.toml` configuration as TOML.
+    ExportConfig,
+    /// Validate, persist, and apply a full `config.toml` configuration from TOML.
+    ImportConfig {
+        /// TOML-serialized `AppConfig` text.
         toml_data: String,
     },
     /// Reset all profiles, device settings, and notifications to factory defaults and reapply.
@@ -200,6 +216,8 @@ pub enum IpcPayload {
     Profiles(Vec<String>),
     /// Exported TOML profile payload.
     ProfileToml(String),
+    /// Exported TOML full configuration payload (`config.toml`).
+    ConfigToml(String),
     /// Generic command acknowledgement.
     Ack,
 }

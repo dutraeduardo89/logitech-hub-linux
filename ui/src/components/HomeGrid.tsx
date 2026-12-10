@@ -1,3 +1,4 @@
+import { memo, useMemo } from "react";
 import {
   Battery,
   BatteryCharging,
@@ -53,15 +54,18 @@ function getFallbackDevices(status: DeviceStatus): DetectedDevice[] {
   ];
 }
 
-export function HomeGrid({
+export const HomeGrid = memo(function HomeGrid({
   status,
   density,
   onSelectDevice,
   onBlockedInactiveClick,
   onQuickToggleLed,
 }: HomeGridProps) {
-  const visible =
-    status.devices.length > 0 ? status.devices : getFallbackDevices(status);
+  const visible = useMemo(
+    () =>
+      status.devices.length > 0 ? status.devices : getFallbackDevices(status),
+    [status]
+  );
 
   if (visible.length === 0) {
     return (
@@ -259,6 +263,7 @@ export function HomeGrid({
                 <img
                   src={deviceImageUrl(dev.image_key)}
                   alt={dev.name}
+                  decoding="async"
                   draggable={false}
                   className={`${
                     compact ? "w-[185px] h-[200px]" : "w-[220px] h-[240px]"
@@ -359,4 +364,4 @@ export function HomeGrid({
       </div>
     </main>
   );
-}
+});

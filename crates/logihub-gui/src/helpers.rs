@@ -26,6 +26,25 @@ pub fn parse_dpi_stages_csv(input: &str) -> Result<Vec<u16>, String> {
     Ok(stages)
 }
 
+/// Safe WebKitGTK/glibc memory and rendering defaults applied only when unset.
+pub const WEBKIT_ENV_DEFAULTS: [(&str, &str); 3] = [
+    ("WEBKIT_DISABLE_DMABUF_RENDERER", "1"),
+    ("WEBKIT_DISABLE_COMPOSITING_MODE", "1"),
+    ("MALLOC_ARENA_MAX", "2"),
+];
+
+/// Returns only those [`WEBKIT_ENV_DEFAULTS`] whose keys are not yet set.
+pub fn missing_webkit_env_defaults<F>(is_set: F) -> Vec<(&'static str, &'static str)>
+where
+    F: Fn(&str) -> bool,
+{
+    WEBKIT_ENV_DEFAULTS
+        .iter()
+        .filter(|(key, _)| !is_set(key))
+        .copied()
+        .collect()
+}
+
 /// Formats an optional remaining battery duration in minutes.
 #[allow(dead_code)]
 pub fn format_remaining_time(estimated_minutes: Option<u32>) -> String {
@@ -64,5 +83,30 @@ mod tests {
         assert_eq!(format_remaining_time(None), "Charging / N/A");
         assert_eq!(format_remaining_time(Some(45)), "~45m left");
         assert_eq!(format_remaining_time(Some(135)), "~2h 15m left");
+    }
+
+    #[test]
+    fn returns_all_webkit_defaults_when_unset() {
+        let result = missing_webkit_env_defaults(|_| false);
+        assert_eq!(
+            result,
+            vec![
+                ("WEBKIT_DISABLE_DMABUF_RENDERER", "1"),
+                ("WEBKIT_DISABLE_COMPOSITING_MODE", "1"),
+                ("MALLOC_ARENA_MAX", "2"),
+            ]
+        );
+    }
+
+    #[test]
+    fn respects_user_defined_webkit_env_vars() {
+        let result = missing_webkit_env_defaults(|key| key == "WEBKIT_DISABLE_DMABUF_RENDERER");
+        assert_eq!(
+            result,
+            vec![
+                ("WEBKIT_DISABLE_COMPOSITING_MODE", "1"),
+                ("MALLOC_ARENA_MAX", "2"),
+            ]
+        );
     }
 }
