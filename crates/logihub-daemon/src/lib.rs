@@ -8,6 +8,7 @@ mod devices;
 mod g403;
 mod g733;
 mod hid_actor;
+mod hidpp20;
 mod hotplug;
 mod ipc;
 mod notifications;
@@ -35,7 +36,7 @@ use crate::app_watcher::{AppAutoSwitcher, AutoSwitchAction, list_running_comms};
 use crate::audio::WpctlAudioBackend;
 use crate::battery::{BatteryEngine, DeviceLifecycle};
 use crate::calibration::{BatteryCalibrationStore, default_calibration_path};
-use crate::g403::RatbagG403Backend;
+use crate::g403::G403HybridBackend;
 use crate::g733::G733RawBattery;
 use crate::hid_actor::HidActorHandle;
 use crate::hotplug::{
@@ -108,6 +109,7 @@ pub async fn run_daemon() {
                 HotplugEvent::UsbChanged => {
                     router_actor.invalidate_all().await;
                     let _ = router_usb_tx.try_send(());
+                    let _ = router_mouse_tx.try_send(());
                 }
                 HotplugEvent::MouseChanged => {
                     let _ = router_mouse_tx.try_send(());
@@ -523,7 +525,8 @@ async fn run_g403_poll_loop(
     mut hotplug_rx: mpsc::Receiver<()>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let backend = RatbagG403Backend::new();
+    let hid_actor = state.read().await.hid_actor.clone();
+    let backend = G403HybridBackend::new(hid_actor);
     let mut ticker = tokio::time::interval(poll_interval);
     let mut was_connected = false;
 
@@ -575,7 +578,7 @@ async fn run_g403_poll_loop(
                     debug!(error = %err, "G403 reconnect LED resync skipped");
                 }
                 if !was_connected {
-                    info!("Logitech G403 HERO connected via ratbagd");
+                    info!("Logitech G403 HERO connected");
                     was_connected = true;
                 }
             }

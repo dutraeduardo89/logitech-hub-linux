@@ -1,17 +1,22 @@
-//! Logitech G403 HERO control over `ratbagd` D-Bus (`org.freedesktop.ratbag1`).
+//! Logitech G403 HERO control over native HID++ 2.0 (`/dev/hidraw` actor) with
+//! automatic fallback to `ratbagd` D-Bus (`org.freedesktop.ratbag1`).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::OnceLock;
+use std::future::Future;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use logihub_core::error::LogiHubError;
 use logihub_core::models::{ButtonMapping, G403State, MouseSettings, RgbConfig, RgbEffect};
 use tokio::sync::Mutex;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use zbus::Connection;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
-use crate::rgb::parse_hex_color;
+use crate::hid_actor::{HidActorHandle, HidppTarget};
+use crate::hidpp20::{BoxFuture, G403_HIDPP_TARGET, HidppAsyncTransport, HidppClient};
+use crate::rgb::{normalize_rgb_config, parse_hex_color};
 
 const RATBAG_BUS: &str = "org.freedesktop.ratbag1";
 const RATBAG_MANAGER_PATH: &str = "/org/freedesktop/ratbag1";
@@ -1092,13 +1097,17 @@ async fn find_active_profile(
     Ok(profiles[0].clone())
 }
 
-async fn commit_device_guarded(
-    conn: &Connection,
-    device_path: &OwnedObjectPath,
-) -> Result<(), LogiHubError> {
+async fn run_with_eeprom_guard<F, Fut, V>(
+    guard_mutex: &Mutex<EepromCommitGuard>,
+    op: F,
+) -> Result<V, LogiHubError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<V, LogiHubError>>,
+{
     loop {
         let decision = {
-            let mut guard = eeprom_guard().lock().await;
+            let mut guard = guard_mutex.lock().await;
             guard.evaluate_commit(Instant::now())
         };
         match decision {
@@ -1121,10 +1130,21 @@ async fn commit_device_guarded(
         }
     }
 
-    commit_device(conn, device_path).await?;
-    let mut guard = eeprom_guard().lock().await;
+    let result = op().await?;
+    let mut guard = guard_mutex.lock().await;
     guard.record_commit(Instant::now());
-    Ok(())
+    Ok(result)
+}
+
+fn is_eeprom_rate_limited_error(err: &LogiHubError) -> bool {
+    matches!(err, LogiHubError::Unsupported(msg) if msg.contains("G403 EEPROM write protection active"))
+}
+
+async fn commit_device_guarded(
+    conn: &Connection,
+    device_path: &OwnedObjectPath,
+) -> Result<(), LogiHubError> {
+    run_with_eeprom_guard(eeprom_guard(), || commit_device(conn, device_path)).await
 }
 
 async fn commit_device(
@@ -1241,6 +1261,463 @@ fn get_object_paths(props: &HashMap<String, OwnedValue>, key: &str) -> Vec<Owned
         .get(key)
         .and_then(|v| Vec::<OwnedObjectPath>::try_from(v.clone()).ok())
         .unwrap_or_default()
+}
+
+/// Async fallback backend trait implemented by [`RatbagG403Backend`] and test mocks.
+pub trait G403FallbackBackend: Send + Sync {
+    fn read_state(&self) -> BoxFuture<'_, Result<G403State, LogiHubError>>;
+    fn set_active_dpi(&self, dpi: u16) -> BoxFuture<'_, Result<(), LogiHubError>>;
+    fn set_dpi_stages<'a>(&'a self, stages: &'a [u16]) -> BoxFuture<'a, Result<(), LogiHubError>>;
+    fn set_polling_rate(&self, rate_hz: u16) -> BoxFuture<'_, Result<(), LogiHubError>>;
+    fn set_onboard_profile(&self, index: u8) -> BoxFuture<'_, Result<(), LogiHubError>>;
+    fn set_leds<'a>(&'a self, config: &'a RgbConfig) -> BoxFuture<'a, Result<(), LogiHubError>>;
+    fn set_button_mapping<'a>(
+        &'a self,
+        index: u8,
+        action: &'a str,
+    ) -> BoxFuture<'a, Result<(), LogiHubError>>;
+    fn apply_mouse_profile<'a>(&'a self, mouse: &'a MouseSettings) -> BoxFuture<'a, Vec<String>>;
+}
+
+impl G403FallbackBackend for RatbagG403Backend {
+    fn read_state(&self) -> BoxFuture<'_, Result<G403State, LogiHubError>> {
+        Box::pin(RatbagG403Backend::read_state(self))
+    }
+
+    fn set_active_dpi(&self, dpi: u16) -> BoxFuture<'_, Result<(), LogiHubError>> {
+        Box::pin(RatbagG403Backend::set_active_dpi(self, dpi))
+    }
+
+    fn set_dpi_stages<'a>(&'a self, stages: &'a [u16]) -> BoxFuture<'a, Result<(), LogiHubError>> {
+        Box::pin(RatbagG403Backend::set_dpi_stages(self, stages))
+    }
+
+    fn set_polling_rate(&self, rate_hz: u16) -> BoxFuture<'_, Result<(), LogiHubError>> {
+        Box::pin(RatbagG403Backend::set_polling_rate(self, rate_hz))
+    }
+
+    fn set_onboard_profile(&self, index: u8) -> BoxFuture<'_, Result<(), LogiHubError>> {
+        Box::pin(RatbagG403Backend::set_onboard_profile(self, index))
+    }
+
+    fn set_leds<'a>(&'a self, config: &'a RgbConfig) -> BoxFuture<'a, Result<(), LogiHubError>> {
+        Box::pin(RatbagG403Backend::set_leds(self, config))
+    }
+
+    fn set_button_mapping<'a>(
+        &'a self,
+        index: u8,
+        action: &'a str,
+    ) -> BoxFuture<'a, Result<(), LogiHubError>> {
+        Box::pin(RatbagG403Backend::set_button_mapping(self, index, action))
+    }
+
+    fn apply_mouse_profile<'a>(&'a self, mouse: &'a MouseSettings) -> BoxFuture<'a, Vec<String>> {
+        Box::pin(RatbagG403Backend::apply_mouse_profile(self, mouse))
+    }
+}
+
+/// Native HID++ 2.0 G403 HERO backend running over [`HidppAsyncTransport`] (`HidActorHandle`).
+pub struct NativeHidppG403Backend<T: HidppAsyncTransport> {
+    transport: T,
+    target: HidppTarget,
+    eeprom: Option<Arc<Mutex<EepromCommitGuard>>>,
+    last_rgb: Mutex<Option<RgbConfig>>,
+}
+
+impl<T: HidppAsyncTransport> NativeHidppG403Backend<T> {
+    /// Creates a native HID++ 2.0 G403 backend backed by the global `EepromCommitGuard`.
+    pub fn new(transport: T) -> Self {
+        Self {
+            transport,
+            target: G403_HIDPP_TARGET,
+            eeprom: None,
+            last_rgb: Mutex::new(None),
+        }
+    }
+
+    /// Creates a native HID++ 2.0 backend with an isolated [`EepromCommitGuard`] for testing.
+    #[cfg(test)]
+    pub fn with_eeprom_guard(transport: T, guard: Arc<Mutex<EepromCommitGuard>>) -> Self {
+        Self {
+            transport,
+            target: G403_HIDPP_TARGET,
+            eeprom: Some(guard),
+            last_rgb: Mutex::new(None),
+        }
+    }
+
+    fn guard_mutex(&self) -> &Mutex<EepromCommitGuard> {
+        self.eeprom.as_deref().unwrap_or_else(|| eeprom_guard())
+    }
+
+    async fn record_noop(&self, op: &str) {
+        if let Some(ref custom) = self.eeprom {
+            let mut guard = custom.lock().await;
+            guard.record_noop();
+            debug!(
+                operation = op,
+                "G403 native HID++ state unchanged; skipped EEPROM commit"
+            );
+        } else {
+            record_noop_skip(op).await;
+        }
+    }
+
+    /// Reads live G403 state (`DPI`, `polling rate`, `onboard slots`) via HID++ 2.0.
+    pub async fn read_state(&self) -> Result<G403State, LogiHubError> {
+        let mut client = HidppClient::new(&self.transport, self.target);
+        let (dpi, default_dpi) = client.get_dpi(0).await?;
+        let polling_rate_hz = client.get_report_rate().await.ok();
+        let (active_profile, available_profiles) = match client.list_onboard_slots().await {
+            Ok(slots) => {
+                let mapped: Vec<RatbagProfileSlot> = slots
+                    .iter()
+                    .map(|s| RatbagProfileSlot {
+                        index: s.index,
+                        is_active: s.active,
+                        is_disabled: !s.enabled,
+                    })
+                    .collect();
+                let active = mapped.iter().find(|s| s.is_active).map(|s| s.index);
+                let avail = extract_available_profiles(&mapped);
+                (active, avail)
+            }
+            Err(_) => (None, Vec::new()),
+        };
+
+        let mut dpi_stages = Vec::new();
+        if let Some(def) = default_dpi
+            && def != dpi
+        {
+            dpi_stages.push(def);
+        }
+        dpi_stages.push(dpi);
+
+        Ok(G403State {
+            connected: true,
+            dpi_stages,
+            active_dpi: Some(dpi),
+            polling_rate_hz,
+            active_profile,
+            available_profiles,
+            rgb: RgbConfig::default(),
+            buttons: Vec::new(),
+        })
+    }
+
+    /// Sets active G403 DPI via `0x2201` after diff checking against live hardware DPI.
+    pub async fn set_active_dpi(&self, dpi: u16) -> Result<(), LogiHubError> {
+        validate_dpi_stages(&[dpi])?;
+        let _op_guard = g403_op_lock().lock().await;
+        let mut client = HidppClient::new(&self.transport, self.target);
+        let (current, _) = client.get_dpi(0).await?;
+        if current == dpi {
+            self.record_noop("native_set_active_dpi").await;
+            return Ok(());
+        }
+        client.set_dpi(0, dpi).await
+    }
+
+    /// Validates `stages` and updates the active sensor DPI via `0x2201` if changed.
+    pub async fn set_dpi_stages(&self, stages: &[u16]) -> Result<(), LogiHubError> {
+        validate_dpi_stages(stages)?;
+        let _op_guard = g403_op_lock().lock().await;
+        let mut client = HidppClient::new(&self.transport, self.target);
+        let (current, _) = client.get_dpi(0).await?;
+        if stages.contains(&current) {
+            self.record_noop("native_set_dpi_stages").await;
+            return Ok(());
+        }
+        client.set_dpi(0, stages[0]).await
+    }
+
+    /// Sets USB polling rate via `0x8060` after diff checking against live report rate.
+    pub async fn set_polling_rate(&self, rate_hz: u16) -> Result<(), LogiHubError> {
+        validate_polling_rate(rate_hz, &[125, 250, 500, 1000])?;
+        let _op_guard = g403_op_lock().lock().await;
+        let mut client = HidppClient::new(&self.transport, self.target);
+        let current = client.get_report_rate().await?;
+        if current == rate_hz {
+            self.record_noop("native_set_polling_rate").await;
+            return Ok(());
+        }
+        client.set_report_rate(rate_hz).await
+    }
+
+    /// Switches active onboard profile slot via `0x8100`, protected by diff check + `EepromCommitGuard`.
+    pub async fn set_onboard_profile(&self, index: u8) -> Result<(), LogiHubError> {
+        let _op_guard = g403_op_lock().lock().await;
+        let mut client = HidppClient::new(&self.transport, self.target);
+        let slots = client.list_onboard_slots().await?;
+        let ratbag_slots: Vec<RatbagProfileSlot> = slots
+            .iter()
+            .map(|s| RatbagProfileSlot {
+                index: s.index,
+                is_active: s.active,
+                is_disabled: !s.enabled,
+            })
+            .collect();
+
+        match resolve_onboard_profile_action(index, &ratbag_slots)? {
+            ProfileSwitchAction::NoOpAlreadyActive => {
+                self.record_noop("native_set_onboard_profile").await;
+                Ok(())
+            }
+            ProfileSwitchAction::SwitchTo(target_idx) => {
+                let sector_id = slots
+                    .iter()
+                    .find(|s| s.index == target_idx)
+                    .map(|s| s.sector_id)
+                    .ok_or_else(|| {
+                        LogiHubError::Unsupported(format!(
+                            "onboard profile Slot {} (index {target_idx}) not available on G403",
+                            u16::from(target_idx) + 1
+                        ))
+                    })?;
+                run_with_eeprom_guard(self.guard_mutex(), || async {
+                    client.set_active_profile_sector(sector_id).await
+                })
+                .await
+            }
+        }
+    }
+
+    /// Configures G403 LIGHTSYNC RGB via `0x8071`/`0x8070`, guarded by diff check + `EepromCommitGuard`.
+    pub async fn set_leds(&self, config: &RgbConfig) -> Result<(), LogiHubError> {
+        let normalized = normalize_rgb_config(config.clone());
+        let _op_guard = g403_op_lock().lock().await;
+        let mut last = self.last_rgb.lock().await;
+        if last.as_ref() == Some(&normalized) {
+            self.record_noop("native_set_leds").await;
+            return Ok(());
+        }
+
+        let mut client = HidppClient::new(&self.transport, self.target);
+        run_with_eeprom_guard(self.guard_mutex(), || async {
+            client.set_rgb(&normalized).await
+        })
+        .await?;
+        *last = Some(normalized);
+        Ok(())
+    }
+
+    /// Applies DPI, polling rate, and RGB from `mouse` natively with diff checks and `EepromCommitGuard`.
+    pub async fn apply_mouse_profile(&self, mouse: &MouseSettings) -> Result<(), LogiHubError> {
+        validate_dpi_stages(&[mouse.active_dpi])?;
+        validate_polling_rate(mouse.polling_rate_hz, &[125, 250, 500, 1000])?;
+
+        let _op_guard = g403_op_lock().lock().await;
+        let mut client = HidppClient::new(&self.transport, self.target);
+
+        let (current_dpi, _) = client.get_dpi(0).await?;
+        if current_dpi != mouse.active_dpi {
+            client.set_dpi(0, mouse.active_dpi).await?;
+        } else {
+            self.record_noop("native_apply_profile:dpi").await;
+        }
+
+        let current_rate = client.get_report_rate().await?;
+        if current_rate != mouse.polling_rate_hz {
+            client.set_report_rate(mouse.polling_rate_hz).await?;
+        } else {
+            self.record_noop("native_apply_profile:polling").await;
+        }
+
+        let normalized = normalize_rgb_config(mouse.rgb.clone());
+        let mut last_rgb = self.last_rgb.lock().await;
+        if last_rgb.as_ref() != Some(&normalized) {
+            run_with_eeprom_guard(self.guard_mutex(), || async {
+                client.set_rgb(&normalized).await
+            })
+            .await?;
+            *last_rgb = Some(normalized);
+        } else {
+            self.record_noop("native_apply_profile:rgb").await;
+        }
+
+        Ok(())
+    }
+}
+
+const BACKEND_UNKNOWN: u8 = 0;
+const BACKEND_NATIVE: u8 = 1;
+const BACKEND_RATBAGD: u8 = 2;
+
+/// Unified G403 HERO controller: prefers native HID++ 2.0 over [`HidActorHandle`]
+/// and automatically falls back to `ratbagd` when `hidraw` or a feature is unavailable.
+pub struct G403HybridBackend<N: HidppAsyncTransport = HidActorHandle, F = RatbagG403Backend> {
+    native: Option<NativeHidppG403Backend<N>>,
+    fallback: F,
+    active_mode: AtomicU8,
+}
+
+impl G403HybridBackend<HidActorHandle, RatbagG403Backend> {
+    /// Creates a hybrid controller using `hid_actor` for native HID++ 2.0 and `ratbagd` fallback.
+    pub fn new(hid_actor: Option<HidActorHandle>) -> Self {
+        Self::with_backends(
+            hid_actor.map(NativeHidppG403Backend::new),
+            RatbagG403Backend::new(),
+        )
+    }
+}
+
+impl<N: HidppAsyncTransport, F: G403FallbackBackend> G403HybridBackend<N, F> {
+    /// Creates a hybrid controller with explicit native and fallback backends (useful for tests).
+    pub fn with_backends(native: Option<NativeHidppG403Backend<N>>, fallback: F) -> Self {
+        Self {
+            native,
+            fallback,
+            active_mode: AtomicU8::new(BACKEND_UNKNOWN),
+        }
+    }
+
+    fn note_native_active(&self) {
+        if self.active_mode.swap(BACKEND_NATIVE, Ordering::Relaxed) != BACKEND_NATIVE {
+            info!("Logitech G403 HERO using native HID++ 2.0 backend over /dev/hidraw");
+        }
+    }
+
+    fn note_fallback_active(&self, reason: Option<&LogiHubError>) {
+        if self.active_mode.swap(BACKEND_RATBAGD, Ordering::Relaxed) != BACKEND_RATBAGD {
+            match reason {
+                Some(err) => {
+                    info!(error = %err, "G403 HERO native HID++ unavailable; using ratbagd fallback")
+                }
+                None => info!("G403 HERO using ratbagd fallback backend"),
+            }
+        } else if let Some(err) = reason {
+            debug!(error = %err, "G403 HERO falling back to ratbagd");
+        }
+    }
+
+    /// Reads G403 state via native HID++ 2.0 first, falling back to `ratbagd`.
+    pub async fn read_state(&self) -> Result<G403State, LogiHubError> {
+        if let Some(ref native) = self.native {
+            match native.read_state().await {
+                Ok(state) => {
+                    self.note_native_active();
+                    return Ok(state);
+                }
+                Err(err) => self.note_fallback_active(Some(&err)),
+            }
+        } else {
+            self.note_fallback_active(None);
+        }
+        self.fallback.read_state().await
+    }
+
+    /// Sets active DPI via native HID++ 2.0 first, falling back to `ratbagd`.
+    pub async fn set_active_dpi(&self, dpi: u16) -> Result<(), LogiHubError> {
+        if let Some(ref native) = self.native {
+            match native.set_active_dpi(dpi).await {
+                Ok(()) => {
+                    self.note_native_active();
+                    return Ok(());
+                }
+                Err(err) if is_eeprom_rate_limited_error(&err) => return Err(err),
+                Err(err) => self.note_fallback_active(Some(&err)),
+            }
+        }
+        self.fallback.set_active_dpi(dpi).await
+    }
+
+    /// Sets DPI stages via native HID++ 2.0 first, falling back to `ratbagd`.
+    pub async fn set_dpi_stages(&self, stages: &[u16]) -> Result<(), LogiHubError> {
+        if let Some(ref native) = self.native {
+            match native.set_dpi_stages(stages).await {
+                Ok(()) => {
+                    self.note_native_active();
+                    return Ok(());
+                }
+                Err(err) if is_eeprom_rate_limited_error(&err) => return Err(err),
+                Err(err) => self.note_fallback_active(Some(&err)),
+            }
+        }
+        self.fallback.set_dpi_stages(stages).await
+    }
+
+    /// Sets USB polling rate via native HID++ 2.0 first, falling back to `ratbagd`.
+    pub async fn set_polling_rate(&self, rate_hz: u16) -> Result<(), LogiHubError> {
+        if let Some(ref native) = self.native {
+            match native.set_polling_rate(rate_hz).await {
+                Ok(()) => {
+                    self.note_native_active();
+                    return Ok(());
+                }
+                Err(err) if is_eeprom_rate_limited_error(&err) => return Err(err),
+                Err(err) => self.note_fallback_active(Some(&err)),
+            }
+        }
+        self.fallback.set_polling_rate(rate_hz).await
+    }
+
+    /// Switches active onboard profile via native HID++ 2.0 (`0x8100`) first, falling back to `ratbagd`.
+    pub async fn set_onboard_profile(&self, index: u8) -> Result<(), LogiHubError> {
+        if let Some(ref native) = self.native {
+            match native.set_onboard_profile(index).await {
+                Ok(()) => {
+                    self.note_native_active();
+                    return Ok(());
+                }
+                Err(err) if is_eeprom_rate_limited_error(&err) => return Err(err),
+                Err(err) => self.note_fallback_active(Some(&err)),
+            }
+        }
+        self.fallback.set_onboard_profile(index).await
+    }
+
+    /// Configures LIGHTSYNC RGB via native HID++ 2.0 first, falling back to `ratbagd`.
+    pub async fn set_leds(&self, config: &RgbConfig) -> Result<(), LogiHubError> {
+        if let Some(ref native) = self.native {
+            match native.set_leds(config).await {
+                Ok(()) => {
+                    self.note_native_active();
+                    return Ok(());
+                }
+                Err(err) if is_eeprom_rate_limited_error(&err) => return Err(err),
+                Err(err) => self.note_fallback_active(Some(&err)),
+            }
+        }
+        self.fallback.set_leds(config).await
+    }
+
+    /// Remaps a mouse button (delegates to `ratbagd` until Block 3 native onboard remapping).
+    pub async fn set_button_mapping(&self, index: u8, action: &str) -> Result<(), LogiHubError> {
+        debug!(
+            index,
+            "G403 button remapping using ratbagd fallback (Block 3 target)"
+        );
+        self.fallback.set_button_mapping(index, action).await
+    }
+
+    /// Applies an entire [`MouseSettings`] natively first, falling back to `ratbagd`.
+    pub async fn apply_mouse_profile(&self, mouse: &MouseSettings) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if let Some(ref native) = self.native {
+            match native.apply_mouse_profile(mouse).await {
+                Ok(()) => {
+                    self.note_native_active();
+                    for btn in &mouse.buttons {
+                        if let Err(err) = self
+                            .fallback
+                            .set_button_mapping(btn.index, &btn.action)
+                            .await
+                        {
+                            warnings.push(format!("G403 button {}: {err}", btn.index));
+                        }
+                    }
+                    return warnings;
+                }
+                Err(err) if is_eeprom_rate_limited_error(&err) => {
+                    warnings.push(format!("G403 commit: {err}"));
+                    return warnings;
+                }
+                Err(err) => self.note_fallback_active(Some(&err)),
+            }
+        }
+        self.fallback.apply_mouse_profile(mouse).await
+    }
 }
 
 #[cfg(test)]
@@ -1515,6 +1992,227 @@ mod tests {
                 write_resolution: true,
                 activate: false,
             }
+        );
+    }
+
+    type MockResponseQueue = Arc<std::sync::Mutex<VecDeque<Result<[u8; 20], LogiHubError>>>>;
+    type MockCallLog = Arc<std::sync::Mutex<Vec<(u8, u8, Vec<u8>)>>>;
+
+    #[derive(Clone)]
+    struct MockHidppMouseTransport {
+        responses: MockResponseQueue,
+        calls: MockCallLog,
+    }
+
+    impl MockHidppMouseTransport {
+        fn new() -> Self {
+            Self {
+                responses: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+                calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }
+        }
+
+        fn push_ok(&self, feat_idx: u8, fn_sw: u8, payload: &[u8]) {
+            let mut f = [0u8; 20];
+            f[0] = 0x11;
+            f[1] = 0xff;
+            f[2] = feat_idx;
+            f[3] = fn_sw;
+            let len = payload.len().min(16);
+            f[4..4 + len].copy_from_slice(&payload[..len]);
+            self.responses.lock().unwrap().push_back(Ok(f));
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.lock().unwrap().len()
+        }
+    }
+
+    impl HidppAsyncTransport for MockHidppMouseTransport {
+        fn exchange<'a>(
+            &'a self,
+            _target: HidppTarget,
+            feature_idx: u8,
+            fn_sw: u8,
+            params: &'a [u8],
+        ) -> BoxFuture<'a, Result<[u8; 20], LogiHubError>> {
+            Box::pin(async move {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((feature_idx, fn_sw, params.to_vec()));
+                self.responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| Err(LogiHubError::DeviceNotFound("mock offline".into())))
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct MockFallback {
+        read_calls: std::sync::atomic::AtomicUsize,
+        dpi_calls: std::sync::Mutex<Vec<u16>>,
+        button_calls: std::sync::Mutex<Vec<(u8, String)>>,
+    }
+
+    impl G403FallbackBackend for MockFallback {
+        fn read_state(&self) -> BoxFuture<'_, Result<G403State, LogiHubError>> {
+            Box::pin(async move {
+                self.read_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(G403State {
+                    connected: true,
+                    dpi_stages: vec![800],
+                    active_dpi: Some(800),
+                    polling_rate_hz: Some(1000),
+                    active_profile: Some(0),
+                    available_profiles: vec![0],
+                    ..G403State::default()
+                })
+            })
+        }
+
+        fn set_active_dpi(&self, dpi: u16) -> BoxFuture<'_, Result<(), LogiHubError>> {
+            Box::pin(async move {
+                self.dpi_calls.lock().unwrap().push(dpi);
+                Ok(())
+            })
+        }
+
+        fn set_dpi_stages<'a>(
+            &'a self,
+            _stages: &'a [u16],
+        ) -> BoxFuture<'a, Result<(), LogiHubError>> {
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn set_polling_rate(&self, _rate_hz: u16) -> BoxFuture<'_, Result<(), LogiHubError>> {
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn set_onboard_profile(&self, _index: u8) -> BoxFuture<'_, Result<(), LogiHubError>> {
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn set_leds<'a>(
+            &'a self,
+            _config: &'a RgbConfig,
+        ) -> BoxFuture<'a, Result<(), LogiHubError>> {
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn set_button_mapping<'a>(
+            &'a self,
+            index: u8,
+            action: &'a str,
+        ) -> BoxFuture<'a, Result<(), LogiHubError>> {
+            Box::pin(async move {
+                self.button_calls
+                    .lock()
+                    .unwrap()
+                    .push((index, action.to_string()));
+                Ok(())
+            })
+        }
+
+        fn apply_mouse_profile<'a>(
+            &'a self,
+            _mouse: &'a MouseSettings,
+        ) -> BoxFuture<'a, Vec<String>> {
+            Box::pin(async move { Vec::new() })
+        }
+    }
+
+    #[tokio::test]
+    async fn native_hidpp_g403_reads_state_and_skips_noop_dpi() {
+        let transport = MockHidppMouseTransport::new();
+        // read_state: resolve 0x2201 -> 0x03, get_dpi -> 1600
+        transport.push_ok(0x00, 0x0a, &[0x03, 0, 1]);
+        transport.push_ok(0x03, 0x2a, &[0x00, 0x06, 0x40, 0x03, 0x20]);
+        // resolve 0x8060 -> 0x05, get_report_rate -> 1ms (1000Hz)
+        transport.push_ok(0x00, 0x0a, &[0x05, 0, 0]);
+        transport.push_ok(0x05, 0x1a, &[0x01]);
+        // resolve 0x8100 -> 0x08, desc(2 profiles), active(0x0002), dir
+        transport.push_ok(0x00, 0x0a, &[0x08, 0, 0]);
+        transport.push_ok(0x08, 0x0a, &[1, 1, 1, 0, 0x01, 0x00, 4, 2, 6, 2]);
+        transport.push_ok(0x08, 0x4a, &[0x00, 0x02]);
+        transport.push_ok(
+            0x08,
+            0x5a,
+            &[0x00, 0x01, 0x01, 0, 0x00, 0x02, 0x01, 0, 0xFF, 0xFF, 0, 0],
+        );
+
+        let fallback = MockFallback::default();
+        let guard = Arc::new(Mutex::new(EepromCommitGuard::default()));
+        let native = NativeHidppG403Backend::with_eeprom_guard(transport.clone(), guard.clone());
+        let hybrid = G403HybridBackend::with_backends(Some(native), fallback);
+
+        let state = hybrid.read_state().await.unwrap();
+        assert!(state.connected);
+        assert_eq!(state.active_dpi, Some(1600));
+        assert_eq!(state.dpi_stages, vec![800, 1600]);
+        assert_eq!(state.polling_rate_hz, Some(1000));
+        assert_eq!(state.active_profile, Some(1));
+        assert_eq!(state.available_profiles, vec![0, 1]);
+
+        // set_active_dpi(1600) is a hardware no-op -> reads DPI, skips write, records noop
+        let calls_before = transport.call_count();
+        transport.push_ok(0x00, 0x0a, &[0x03, 0, 1]);
+        transport.push_ok(0x03, 0x2a, &[0x00, 0x06, 0x40, 0x03, 0x20]);
+        hybrid.set_active_dpi(1600).await.unwrap();
+        assert_eq!(transport.call_count(), calls_before + 2);
+        assert_eq!(guard.lock().await.stats(), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn hybrid_backend_respects_eeprom_guard_and_falls_back_on_hidraw_failure() {
+        // Part 1: EepromCommitGuard rate-limit must NOT trigger ratbagd fallback
+        let transport = MockHidppMouseTransport::new();
+        let guard = Arc::new(Mutex::new(EepromCommitGuard::new(
+            Duration::from_millis(0),
+            Duration::from_secs(10),
+            1,
+        )));
+        // 1st LED write succeeds (resolves 0x8071 -> 0x09, getInfo, setControl, setCluster)
+        transport.push_ok(0x00, 0x0a, &[0x09, 0, 0]);
+        transport.push_ok(0x09, 0x0a, &[0xFF, 0x00, 0x01]);
+        transport.push_ok(0x09, 0x5a, &[]);
+        transport.push_ok(0x09, 0x1a, &[]);
+
+        let fallback = MockFallback::default();
+        let native = NativeHidppG403Backend::with_eeprom_guard(transport.clone(), guard.clone());
+        let hybrid = G403HybridBackend::with_backends(Some(native), fallback);
+
+        hybrid.set_leds(&RgbConfig::default()).await.unwrap();
+        assert_eq!(guard.lock().await.stats(), (1, 0));
+
+        // 2nd distinct LED write hits burst limit (1/10s) and returns Unsupported directly
+        let second_cfg = RgbConfig {
+            color_hex: "#FF0000".into(),
+            ..RgbConfig::default()
+        };
+        let err = hybrid.set_leds(&second_cfg).await.unwrap_err();
+        assert!(is_eeprom_rate_limited_error(&err));
+
+        // Part 2: When native HID++ fails with DeviceNotFound, hybrid falls back to ratbagd
+        let offline_transport = MockHidppMouseTransport::new();
+        let fallback2 = MockFallback::default();
+        let native2 = NativeHidppG403Backend::with_eeprom_guard(
+            offline_transport,
+            Arc::new(Mutex::new(EepromCommitGuard::default())),
+        );
+        let hybrid2 = G403HybridBackend::with_backends(Some(native2), fallback2);
+
+        let fallback_state = hybrid2.read_state().await.unwrap();
+        assert_eq!(fallback_state.active_dpi, Some(800));
+        hybrid2.set_active_dpi(2400).await.unwrap();
+        hybrid2.set_button_mapping(4, "dpi_cycle_up").await.unwrap();
+        assert_eq!(hybrid2.fallback.read_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(*hybrid2.fallback.dpi_calls.lock().unwrap(), vec![2400]);
+        assert_eq!(
+            *hybrid2.fallback.button_calls.lock().unwrap(),
+            vec![(4, "dpi_cycle_up".to_string())]
         );
     }
 }

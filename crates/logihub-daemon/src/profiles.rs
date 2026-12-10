@@ -7,20 +7,22 @@ use logihub_core::models::{HeadsetSettings, Profile};
 use tokio::sync::RwLock;
 
 use crate::audio::WpctlAudioBackend;
-use crate::g403::RatbagG403Backend;
+use crate::g403::G403HybridBackend;
 use crate::g733::HidapiG733Backend;
 use crate::state::DaemonState;
 
-/// Applies ONLY the G403 HERO settings from `profile` via `ratbagd` in a single batched pass.
+/// Applies ONLY the G403 HERO settings from `profile` via native HID++ 2.0 (fallback `ratbagd`).
 pub async fn apply_g403_profile(
     profile: &Profile,
     state: &Arc<RwLock<DaemonState>>,
 ) -> Vec<String> {
-    let g403 = RatbagG403Backend::new();
+    let hid_actor = state.read().await.hid_actor.clone();
+    let g403 = G403HybridBackend::new(hid_actor);
     let warnings = g403.apply_mouse_profile(&profile.mouse).await;
 
+    let refreshed_opt = g403.read_state().await.ok();
     let mut guard = state.write().await;
-    if let Ok(mut refreshed) = g403.read_state().await {
+    if let Some(mut refreshed) = refreshed_opt {
         refreshed.rgb = profile.mouse.rgb.clone();
         guard.status.g403 = refreshed;
     } else {

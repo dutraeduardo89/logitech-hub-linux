@@ -11,6 +11,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info};
 
 use crate::g733::{G733Backend, G733RawBattery, HidapiG733Backend};
+use crate::hidpp20::HidapiRawTransport;
 
 /// Target descriptor for generic HID++ 2.0 devices (prepared for Block 2 mouse drivers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -75,8 +76,9 @@ pub trait HidppRawTransport: Send + 'static {
     fn invalidate(&mut self, target: Option<HidppTarget>);
 }
 
-/// Placeholder raw HID++ transport until Block 2 mouse drivers are wired.
+/// Placeholder raw HID++ transport kept for unit tests and diagnostics.
 #[derive(Debug, Default, Clone, Copy)]
+#[allow(dead_code)]
 pub struct UnimplementedHidppTransport;
 
 impl HidppRawTransport for UnimplementedHidppTransport {
@@ -140,7 +142,7 @@ impl std::fmt::Debug for HidActorHandle {
 impl HidActorHandle {
     /// Spawns the persistent `/dev/hidraw` actor backed by `hidapi`.
     pub fn spawn() -> Self {
-        Self::spawn_with_transport(HidapiG733Backend::new(), UnimplementedHidppTransport)
+        Self::spawn_with_transport(HidapiG733Backend::new(), HidapiRawTransport::new())
     }
 
     /// Spawns the actor with injectable transports for deterministic unit testing.
@@ -253,8 +255,7 @@ impl HidActorHandle {
             .unwrap_or_else(|_| vec!["HID actor reply dropped".into()])
     }
 
-    /// Sends a raw HID++ 2.0 frame for a generic device target (Block 2 interface).
-    #[allow(dead_code)]
+    /// Sends a raw HID++ 2.0 frame for a generic device target.
     pub async fn exchange_hidpp(
         &self,
         target: HidppTarget,

@@ -18,7 +18,7 @@ use tokio::time::timeout;
 use tracing::{debug, warn};
 
 use crate::audio::WpctlAudioBackend;
-use crate::g403::RatbagG403Backend;
+use crate::g403::G403HybridBackend;
 use crate::g733::HidapiG733Backend;
 use crate::profiles::apply_profile;
 use crate::rgb::normalize_rgb_config;
@@ -396,9 +396,10 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
             IpcResponse::ok(IpcPayload::Ack)
         }
         IpcCommand::SetG403Dpi { dpi } => {
+            let hid_actor = state.read().await.hid_actor.clone();
             handle_g403_op(
                 state,
-                async move { RatbagG403Backend::new().set_active_dpi(dpi).await },
+                async move { G403HybridBackend::new(hid_actor).set_active_dpi(dpi).await },
                 move |guard| {
                     persist_g403_active_dpi(guard, dpi);
                 },
@@ -407,9 +408,14 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
         }
         IpcCommand::SetG403DpiStages { stages } => {
             let stages_for_persist = stages.clone();
+            let hid_actor = state.read().await.hid_actor.clone();
             handle_g403_op(
                 state,
-                async move { RatbagG403Backend::new().set_dpi_stages(&stages).await },
+                async move {
+                    G403HybridBackend::new(hid_actor)
+                        .set_dpi_stages(&stages)
+                        .await
+                },
                 move |guard| {
                     persist_g403_dpi_stages(guard, stages_for_persist);
                 },
@@ -417,9 +423,14 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
             .await
         }
         IpcCommand::SetG403PollingRate { rate_hz } => {
+            let hid_actor = state.read().await.hid_actor.clone();
             handle_g403_op(
                 state,
-                async move { RatbagG403Backend::new().set_polling_rate(rate_hz).await },
+                async move {
+                    G403HybridBackend::new(hid_actor)
+                        .set_polling_rate(rate_hz)
+                        .await
+                },
                 move |guard| {
                     persist_g403_polling_rate(guard, rate_hz);
                 },
@@ -427,19 +438,25 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
             .await
         }
         IpcCommand::SetG403Profile { index } => {
+            let hid_actor = state.read().await.hid_actor.clone();
             handle_g403_op(
                 state,
-                async move { RatbagG403Backend::new().set_onboard_profile(index).await },
+                async move {
+                    G403HybridBackend::new(hid_actor)
+                        .set_onboard_profile(index)
+                        .await
+                },
                 |_| {},
             )
             .await
         }
         IpcCommand::SetG403Button { index, action } => {
             let action_for_persist = action.clone();
+            let hid_actor = state.read().await.hid_actor.clone();
             handle_g403_op(
                 state,
                 async move {
-                    RatbagG403Backend::new()
+                    G403HybridBackend::new(hid_actor)
                         .set_button_mapping(index, &action)
                         .await
                 },
@@ -550,7 +567,7 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
                     }
                     Err(err) => error_to_ipc(err),
                 },
-                "g403" => match apply_g403_rgb(&normalized).await {
+                "g403" => match apply_g403_rgb(state, &normalized).await {
                     Ok(()) => {
                         let mut guard = state.write().await;
                         persist_rgb_in_state(&mut guard, "g403", normalized);
@@ -563,7 +580,7 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
                         state,
                         normalized.clone(),
                         apply_g733_rgb(state, normalized.clone()),
-                        apply_g403_rgb(&normalized),
+                        apply_g403_rgb(state, &normalized),
                     )
                     .await
                 }
@@ -694,8 +711,12 @@ async fn apply_g733_rgb(
     Ok(())
 }
 
-async fn apply_g403_rgb(config: &RgbConfig) -> Result<(), LogiHubError> {
-    RatbagG403Backend::new().set_leds(config).await
+async fn apply_g403_rgb(
+    state: &Arc<RwLock<DaemonState>>,
+    config: &RgbConfig,
+) -> Result<(), LogiHubError> {
+    let hid_actor = state.read().await.hid_actor.clone();
+    G403HybridBackend::new(hid_actor).set_leds(config).await
 }
 
 async fn sync_rgb_parallel<F733, F403>(
@@ -928,7 +949,8 @@ where
 {
     match op.await {
         Ok(()) => {
-            let refreshed_opt = RatbagG403Backend::new().read_state().await.ok();
+            let hid_actor = state.read().await.hid_actor.clone();
+            let refreshed_opt = G403HybridBackend::new(hid_actor).read_state().await.ok();
             let mut guard = state.write().await;
             if let Some(mut refreshed) = refreshed_opt {
                 refreshed.rgb = guard.status.g403.rgb.clone();
