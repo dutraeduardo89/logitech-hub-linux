@@ -2,10 +2,11 @@
 
 mod client;
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use logihub_core::ipc::{IpcCommand, IpcPayload, IpcRequest, default_socket_path};
 use logihub_core::models::{BatteryState, ChargingState, RgbConfig, RgbEffect};
 
@@ -22,7 +23,7 @@ struct Cli {
     #[arg(long, global = true)]
     socket: Option<PathBuf>,
 
-    /// Output raw JSON responses from the daemon.
+    /// Output structured JSON responses on stdout (and JSON errors on stderr).
     #[arg(long, global = true)]
     json: bool,
 
@@ -447,8 +448,106 @@ fn print_payload(payload: &IpcPayload) {
     }
 }
 
+fn parse_cli_from<I, T>(args: I) -> Result<Cli, (clap::Error, bool)>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let args_vec: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let has_json = args_vec.iter().any(|a| a == "--json");
+
+    let mut cmd = Cli::command();
+    if has_json {
+        cmd = cmd.color(clap::ColorChoice::Never);
+    }
+
+    let matches = match cmd.try_get_matches_from(&args_vec) {
+        Ok(m) => m,
+        Err(e) => return Err((e, has_json)),
+    };
+
+    Cli::from_arg_matches(&matches).map_err(|e| (e, has_json))
+}
+
+fn format_json_error(code: Option<&str>, message: &str) -> String {
+    let mut map = serde_json::Map::new();
+    map.insert("ok".to_string(), serde_json::Value::Bool(false));
+    if let Some(code) = code {
+        map.insert(
+            "code".to_string(),
+            serde_json::Value::String(code.to_string()),
+        );
+    }
+    map.insert(
+        "error".to_string(),
+        serde_json::Value::String(message.to_string()),
+    );
+    serde_json::Value::Object(map).to_string()
+}
+
+fn format_json_payload(
+    payload: &IpcPayload,
+    list_mode: Option<bool>,
+    export_path: Option<&Path>,
+) -> Result<String, String> {
+    let value = match (list_mode, export_path, payload) {
+        (Some(true), _, IpcPayload::Status(status)) => serde_json::json!({
+            "ok": true,
+            "type": "audio_outputs",
+            "data": status.audio.outputs,
+        }),
+        (Some(false), _, IpcPayload::Status(status)) => serde_json::json!({
+            "ok": true,
+            "type": "audio_inputs",
+            "data": status.audio.inputs,
+        }),
+        (_, Some(path), _) => serde_json::json!({
+            "ok": true,
+            "type": "profile_exported",
+            "data": { "path": path.display().to_string() },
+        }),
+        _ => {
+            let mut val = serde_json::to_value(payload).map_err(|err| err.to_string())?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("ok".to_string(), serde_json::Value::Bool(true));
+            }
+            val
+        }
+    };
+    serde_json::to_string(&value).map_err(|err| err.to_string())
+}
+
+fn emit_error(
+    json: bool,
+    code: Option<&str>,
+    message: &str,
+    hint: Option<&str>,
+    exit_code: i32,
+) -> ! {
+    if json {
+        eprintln!("{}", format_json_error(code, message));
+    } else {
+        match code {
+            Some(c) if c != "daemon_unavailable" => eprintln!("error [{c}]: {message}"),
+            _ => eprintln!("error: {message}"),
+        }
+        if let Some(h) = hint {
+            eprintln!("hint: {h}");
+        }
+    }
+    process::exit(exit_code);
+}
+
 fn main() {
-    let cli = Cli::parse();
+    let cli = match parse_cli_from(std::env::args_os()) {
+        Ok(cli) => cli,
+        Err((err, has_json)) => {
+            if has_json && err.use_stderr() {
+                emit_error(true, Some("invalid_args"), err.to_string().trim(), None, 2);
+            }
+            err.exit();
+        }
+    };
     match cli.command {
         Command::Daemon => {
             logihub_daemon::run_daemon();
@@ -463,10 +562,7 @@ fn main() {
     let socket_path = cli.socket.unwrap_or_else(default_socket_path);
     let resolved = match resolve_command(cli.command) {
         Ok(cmd) => cmd,
-        Err(err) => {
-            eprintln!("error: {err}");
-            process::exit(2);
-        }
+        Err(err) => emit_error(cli.json, None, &err, None, 2),
     };
 
     let (ipc_command, list_mode, export_path) = match resolved {
@@ -478,51 +574,249 @@ fn main() {
 
     let response = match client::send_request(&socket_path, &IpcRequest::new(ipc_command)) {
         Ok(resp) => resp,
-        Err(err) => {
-            eprintln!("error: {err}");
-            eprintln!(
-                "hint: start the daemon with `systemctl --user start logitech-hub-linux.service` or `logihub-daemon`"
-            );
-            process::exit(1);
-        }
+        Err(err) => emit_error(
+            cli.json,
+            Some("daemon_unavailable"),
+            &err,
+            Some(
+                "start the daemon with `systemctl --user start logitech-hub-linux.service` or `logihub-daemon`",
+            ),
+            1,
+        ),
     };
 
-    if cli.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&response)
-                .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
+    let payload = match response.result {
+        Ok(payload) => payload,
+        Err(err) => emit_error(cli.json, Some(&err.code), &err.message, None, 1),
+    };
+
+    if let (IpcPayload::ProfileToml(toml_text), Some(path)) = (&payload, export_path.as_ref())
+        && let Err(err) = std::fs::write(path, toml_text)
+    {
+        emit_error(
+            cli.json,
+            None,
+            &format!("failed to write {}: {err}", path.display()),
+            None,
+            1,
         );
-        if response.result.is_err() {
-            process::exit(1);
+    }
+
+    if cli.json {
+        match format_json_payload(&payload, list_mode, export_path.as_deref()) {
+            Ok(json_out) => println!("{json_out}"),
+            Err(err) => emit_error(true, None, &err, None, 1),
         }
         return;
     }
 
-    match (response.result, list_mode, export_path) {
-        (Ok(IpcPayload::ProfileToml(toml_text)), _, Some(path)) => {
-            if let Err(err) = std::fs::write(&path, toml_text) {
-                eprintln!("error: failed to write {}: {err}", path.display());
-                process::exit(1);
-            }
+    match (payload, list_mode, export_path) {
+        (IpcPayload::ProfileToml(_), _, Some(path)) => {
             println!("exported profile to {}", path.display());
         }
-        (Ok(IpcPayload::Status(status)), Some(true), _) => {
+        (IpcPayload::Status(status), Some(true), _) => {
             for node in status.audio.outputs {
                 let mark = if node.is_default { "*" } else { " " };
                 println!("{mark} {:>3}  {}", node.id, node.name);
             }
         }
-        (Ok(IpcPayload::Status(status)), Some(false), _) => {
+        (IpcPayload::Status(status), Some(false), _) => {
             for node in status.audio.inputs {
                 let mark = if node.is_default { "*" } else { " " };
                 println!("{mark} {:>3}  {}", node.id, node.name);
             }
         }
-        (Ok(payload), _, _) => print_payload(&payload),
-        (Err(err), _, _) => {
-            eprintln!("error [{}]: {}", err.code, err.message);
-            process::exit(1);
-        }
+        (payload, _, _) => print_payload(&payload),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use logihub_core::models::{AudioNode, DeviceStatus};
+    use serde_json::Value;
+
+    fn assert_no_ansi(s: &str) {
+        assert!(
+            !s.contains('\x1b'),
+            "string contains ANSI escape codes: {s}"
+        );
+    }
+
+    fn parse_json(s: &str) -> Value {
+        serde_json::from_str(s).expect("valid JSON")
+    }
+
+    #[test]
+    fn parse_json_flag_before_and_after_subcommands() {
+        let before = parse_cli_from(["logihub", "--json", "status"]).unwrap();
+        assert!(before.json);
+        assert!(matches!(before.command, Command::Status));
+
+        let after = parse_cli_from(["logihub", "status", "--json"]).unwrap();
+        assert!(after.json);
+        assert!(matches!(after.command, Command::Status));
+
+        let outputs = parse_cli_from(["logihub", "audio", "outputs", "--json"]).unwrap();
+        assert!(outputs.json);
+        assert!(matches!(
+            outputs.command,
+            Command::Audio {
+                action: AudioAction::Outputs
+            }
+        ));
+
+        let g733 = parse_cli_from(["logihub", "--json", "g733", "battery"]).unwrap();
+        assert!(g733.json);
+        assert!(matches!(
+            g733.command,
+            Command::G733 {
+                action: G733Action::Battery
+            }
+        ));
+
+        let g403 = parse_cli_from(["logihub", "g403", "dpi", "1600", "--json"]).unwrap();
+        assert!(g403.json);
+        assert!(matches!(
+            g403.command,
+            Command::G403 {
+                action: G403Action::Dpi { dpi: 1600 }
+            }
+        ));
+
+        let export = parse_cli_from([
+            "logihub",
+            "profile",
+            "export",
+            "gaming",
+            "/tmp/p.toml",
+            "--json",
+        ])
+        .unwrap();
+        assert!(export.json);
+        assert!(matches!(
+            export.command,
+            Command::Profile {
+                action: ProfileAction::Export { name, file }
+            } if name == "gaming" && file == Path::new("/tmp/p.toml")
+        ));
+    }
+
+    #[test]
+    fn parse_invalid_arg_with_json_has_no_ansi() {
+        let (err, has_json) = parse_cli_from(["logihub", "--json", "dpi", "abc"]).unwrap_err();
+        assert!(has_json);
+        assert!(err.use_stderr());
+        assert_no_ansi(&err.to_string());
+    }
+
+    #[test]
+    fn format_json_payload_covers_success_variants() {
+        let pong = format_json_payload(&IpcPayload::Pong, None, None).unwrap();
+        assert_no_ansi(&pong);
+        let v = parse_json(&pong);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["type"], "pong");
+
+        let ack = format_json_payload(&IpcPayload::Ack, None, None).unwrap();
+        assert_no_ansi(&ack);
+        let v = parse_json(&ack);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["type"], "ack");
+
+        let battery = format_json_payload(
+            &IpcPayload::Battery(BatteryState {
+                percentage: Some(85),
+                voltage_mv: Some(4100),
+                charging: ChargingState::Discharging,
+                estimated_minutes: Some(420),
+            }),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_no_ansi(&battery);
+        let v = parse_json(&battery);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["type"], "battery");
+        assert_eq!(v["data"]["percentage"], 85);
+
+        let profiles = format_json_payload(
+            &IpcPayload::Profiles(vec!["gaming".into(), "default".into()]),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_no_ansi(&profiles);
+        let v = parse_json(&profiles);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["type"], "profiles");
+        assert_eq!(v["data"][0], "gaming");
+
+        let mut status = DeviceStatus {
+            active_profile: "gaming".into(),
+            ..Default::default()
+        };
+        status.audio.outputs = vec![AudioNode {
+            id: 42,
+            name: "G733".into(),
+            is_default: true,
+        }];
+        status.audio.inputs = vec![AudioNode {
+            id: 43,
+            name: "G733 Mic".into(),
+            is_default: true,
+        }];
+        let status_payload = IpcPayload::Status(Box::new(status));
+
+        let full_status = format_json_payload(&status_payload, None, None).unwrap();
+        assert_no_ansi(&full_status);
+        let v = parse_json(&full_status);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["type"], "status");
+        assert_eq!(v["data"]["active_profile"], "gaming");
+
+        let outputs = format_json_payload(&status_payload, Some(true), None).unwrap();
+        assert_no_ansi(&outputs);
+        let v = parse_json(&outputs);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["type"], "audio_outputs");
+        assert_eq!(v["data"][0]["id"], 42);
+
+        let inputs = format_json_payload(&status_payload, Some(false), None).unwrap();
+        assert_no_ansi(&inputs);
+        let v = parse_json(&inputs);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["type"], "audio_inputs");
+        assert_eq!(v["data"][0]["id"], 43);
+
+        let exported = format_json_payload(
+            &IpcPayload::ProfileToml("name = \"gaming\"".into()),
+            None,
+            Some(Path::new("/tmp/gaming.toml")),
+        )
+        .unwrap();
+        assert_no_ansi(&exported);
+        let v = parse_json(&exported);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["type"], "profile_exported");
+        assert_eq!(v["data"]["path"], "/tmp/gaming.toml");
+    }
+
+    #[test]
+    fn format_json_error_is_valid_json_without_ansi() {
+        let plain = format_json_error(None, "invalid RGB effect");
+        assert_no_ansi(&plain);
+        let v = parse_json(&plain);
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"], "invalid RGB effect");
+        assert!(v.get("code").is_none());
+
+        let coded = format_json_error(Some("daemon_unavailable"), "socket not found");
+        assert_no_ansi(&coded);
+        let v = parse_json(&coded);
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["code"], "daemon_unavailable");
+        assert_eq!(v["error"], "socket not found");
     }
 }
