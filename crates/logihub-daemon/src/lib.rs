@@ -41,12 +41,12 @@ use crate::battery::{BatteryEngine, DeviceLifecycle};
 use crate::calibration::{BatteryCalibrationStore, default_calibration_path};
 use crate::g403::G403HybridBackend;
 use crate::g733::{G733AsyncEvent, G733RawBattery};
-use crate::hid_actor::HidActorHandle;
+use crate::hid_actor::{G403AsyncEvent, HidActorHandle};
 use crate::hotplug::{
     HOTPLUG_DEBOUNCE, HotplugEvent, run_hotplug_debouncer, run_ratbag_monitor, spawn_udev_monitor,
 };
 use crate::ipc::run_ipc_server;
-use crate::notifications::{NotificationTracker, send_desktop_notification};
+use crate::notifications::{NotificationTracker, send_desktop_notification, send_dpi_notification};
 use crate::profiles::{
     apply_g733_profile, apply_g733_profile_opts, apply_profile, apply_synced_rgb,
 };
@@ -82,7 +82,7 @@ pub async fn run_daemon() {
         "starting logihub-daemon"
     );
 
-    let (hid_actor, g733_events_rx) = HidActorHandle::spawn_with_events();
+    let (hid_actor, g733_events_rx, g403_events_rx) = HidActorHandle::spawn_with_all_events();
     let state = Arc::new(RwLock::new(DaemonState::new(config, config_path)));
     {
         let mut guard = state.write().await;
@@ -155,6 +155,7 @@ pub async fn run_daemon() {
         Arc::clone(&state),
         poll_interval,
         mouse_rx,
+        g403_events_rx,
         shutdown_rx.clone(),
     ));
     let audio_task = tokio::spawn(run_audio_poll_loop(
@@ -421,9 +422,6 @@ async fn apply_g733_offline_state(ctx: &mut G733LoopContext<'_>, usb_0ab6_presen
         }
     } else {
         *ctx.wired_charging_active = false;
-        if let Some(seed) = ctx.cal_store.recent_battery_seed(unix_epoch_secs(), 300) {
-            ctx.engine.seed_persisted_percentage(seed);
-        }
         ctx.notifier.on_disconnect();
         ctx.engine.on_disconnect()
     };
@@ -467,11 +465,6 @@ async fn run_g733_poll_loop(
     let mut engine = BatteryEngine::new();
     let cal_path = default_calibration_path();
     let mut cal_store = BatteryCalibrationStore::load_from_path(&cal_path);
-    if !is_usb_device_present("046d", "0ab6")
-        && let Some(seed) = cal_store.recent_battery_seed(unix_epoch_secs(), 300)
-    {
-        engine.seed_persisted_percentage(seed);
-    }
     let mut lifecycle = DeviceLifecycle::default();
     let mut notifier = NotificationTracker::new();
     let mut was_connected = false;
@@ -588,7 +581,7 @@ async fn run_g733_poll_loop(
                     .await;
             }
             Err(err) => {
-                let usb_0ab6_present = is_usb_device_present("046d", "0ab6");
+                let mut usb_0ab6_present = is_usb_device_present("046d", "0ab6");
                 let usb_0ab5_present = is_usb_device_present("046d", "0ab5");
                 let (still_connected, _) = if !usb_0ab5_present
                     || !was_connected
@@ -599,6 +592,21 @@ async fn run_g733_poll_loop(
                     engine.record_probe_failure()
                 };
                 if !still_connected {
+                    if !usb_0ab6_present {
+                        let was_charging_recently = {
+                            let guard = state.read().await;
+                            guard.status.g733.usb_charging_connected
+                                || matches!(
+                                    guard.status.g733.battery.charging,
+                                    ChargingState::Charging | ChargingState::Full
+                                )
+                        };
+                        if was_charging_recently {
+                            // G733 briefly re-enumerates 046d:0ab6 on power-off while plugged in.
+                            tokio::time::sleep(Duration::from_millis(1200)).await;
+                            usb_0ab6_present = is_usb_device_present("046d", "0ab6");
+                        }
+                    }
                     let mut ctx = G733LoopContext {
                         state: &state,
                         hid_actor: &hid_actor,
@@ -626,6 +634,7 @@ async fn run_g403_poll_loop(
     state: Arc<RwLock<DaemonState>>,
     poll_interval: Duration,
     mut hotplug_rx: mpsc::Receiver<()>,
+    mut g403_events_rx: mpsc::Receiver<G403AsyncEvent>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let hid_actor = state.read().await.hid_actor.clone();
@@ -638,6 +647,54 @@ async fn run_g403_poll_loop(
             _ = ticker.tick() => {}
             Some(()) = hotplug_rx.recv() => {
                 debug!("G403 loop woken by ratbagd hotplug");
+            }
+            Some(G403AsyncEvent::DpiStageChanged(stage_idx)) = g403_events_rx.recv() => {
+                if state.read().await.is_suspended() {
+                    continue;
+                }
+                let mut latest_stage = stage_idx;
+                while let Ok(G403AsyncEvent::DpiStageChanged(next)) = g403_events_rx.try_recv() {
+                    latest_stage = next;
+                }
+                let resolved = {
+                    let guard = state.read().await;
+                    let stages = &guard.status.g403.dpi_stages;
+                    stages
+                        .get(usize::from(latest_stage))
+                        .copied()
+                        .map(|dpi| (dpi, usize::from(latest_stage) + 1, stages.len()))
+                };
+                let dpi_info = match resolved {
+                    Some(info) => Some(info),
+                    None => backend.read_state().await.ok().and_then(|st| {
+                        let dpi = st.active_dpi?;
+                        let pos = st.dpi_stages.iter().position(|&d| d == dpi).map(|i| i + 1);
+                        let total = st.dpi_stages.len().max(1);
+                        Some((dpi, pos.unwrap_or(usize::from(latest_stage) + 1), total))
+                    }),
+                };
+                if let Some((dpi, stage_num, total_stages)) = dpi_info {
+                    let notify_enabled = {
+                        let mut guard = state.write().await;
+                        guard.status.g403.active_dpi = Some(dpi);
+                        let active_name = guard.config.active_profile.clone();
+                        if let Some(profile) = guard.config.profiles.get_mut(&active_name) {
+                            profile.mouse.active_dpi = dpi;
+                        }
+                        guard.publish_status();
+                        guard.config.notifications.enabled
+                    };
+                    if notify_enabled {
+                        tokio::spawn(async move {
+                            if let Err(err) =
+                                send_dpi_notification(dpi, Some((stage_num, total_stages))).await
+                            {
+                                debug!(error = %err, "failed to send hardware DPI notification");
+                            }
+                        });
+                    }
+                }
+                continue;
             }
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
@@ -654,14 +711,45 @@ async fn run_g403_poll_loop(
 
         match backend.read_state().await {
             Ok(mut g403_state) => {
+                let mut dpi_changed_notify: Option<(u16, Option<(usize, usize)>)> = None;
                 let reapply_rgb = {
                     let mut guard = state.write().await;
-                    let active_prof = guard.config.profiles.get(&guard.config.active_profile);
-                    let sync_devices = active_prof.is_some_and(|p| p.sync_lightsync_devices);
-                    let target_rgb = active_prof
-                        .map(|p| p.mouse.rgb.clone())
-                        .unwrap_or_else(|| guard.status.g403.rgb.clone());
+                    let prev_dpi = guard.status.g403.active_dpi;
+                    let active_name = guard.config.active_profile.clone();
+                    let sync_devices = guard
+                        .config
+                        .profiles
+                        .get(&active_name)
+                        .is_some_and(|p| p.sync_lightsync_devices);
+                    let hw_rgb_present =
+                        g403_state.rgb != logihub_core::models::RgbConfig::default();
+                    let target_rgb = if !was_connected && hw_rgb_present {
+                        if let Some(prof) = guard.config.profiles.get_mut(&active_name) {
+                            prof.mouse.rgb = g403_state.rgb.clone();
+                        }
+                        g403_state.rgb.clone()
+                    } else {
+                        guard
+                            .config
+                            .profiles
+                            .get(&active_name)
+                            .map(|p| p.mouse.rgb.clone())
+                            .unwrap_or_else(|| guard.status.g403.rgb.clone())
+                    };
                     g403_state.rgb = target_rgb.clone();
+                    if was_connected
+                        && let Some(new_dpi) = g403_state.active_dpi
+                        && prev_dpi.is_some()
+                        && prev_dpi != Some(new_dpi)
+                        && guard.config.notifications.enabled
+                    {
+                        let stage_info = g403_state
+                            .dpi_stages
+                            .iter()
+                            .position(|&d| d == new_dpi)
+                            .map(|i| (i + 1, g403_state.dpi_stages.len()));
+                        dpi_changed_notify = Some((new_dpi, stage_info));
+                    }
                     if guard.status.g403 != g403_state {
                         guard.status.g403 = g403_state;
                         guard.status.devices =
@@ -674,6 +762,13 @@ async fn run_g403_poll_loop(
                         None
                     }
                 };
+                if let Some((new_dpi, stage_info)) = dpi_changed_notify {
+                    tokio::spawn(async move {
+                        if let Err(err) = send_dpi_notification(new_dpi, stage_info).await {
+                            debug!(error = %err, "failed to send polled DPI notification");
+                        }
+                    });
+                }
                 if let Some((rgb_cfg, sync_devices)) = reapply_rgb {
                     if sync_devices {
                         let synced = sanitize_synced_rgb(rgb_cfg, None);
@@ -959,7 +1054,7 @@ fn compute_g733_poll_delay(
         Duration::from_secs(15)
     } else if dongle_present {
         if gui_connected {
-            Duration::from_secs(15)
+            Duration::from_secs(3)
         } else {
             Duration::from_secs(30)
         }
@@ -1176,7 +1271,7 @@ mod tests {
                 true,
                 true
             ),
-            Duration::from_secs(15)
+            Duration::from_secs(3)
         );
         assert_eq!(
             compute_g733_poll_delay(

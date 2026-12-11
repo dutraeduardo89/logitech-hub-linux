@@ -71,6 +71,13 @@ pub trait G733ActorTransport: G733Backend + Send + 'static {
     fn is_connected(&self) -> bool;
 }
 
+/// Spontaneous asynchronous HID++ 2.0 event emitted by a Logitech mouse (e.g. G403 HERO).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum G403AsyncEvent {
+    /// Physical DPI button switched the onboard DPI stage index (`0..=4`).
+    DpiStageChanged(u8),
+}
+
 /// Generic HID++ 2.0 frame transport owned exclusively by the dedicated actor OS thread.
 ///
 /// Implementations keep `/dev/hidraw` file descriptors open across requests and drop/reopen them
@@ -84,6 +91,10 @@ pub trait HidppRawTransport: Send + 'static {
         fn_sw: u8,
         params: &[u8],
     ) -> Result<[u8; 20], LogiHubError>;
+    /// Drains pending spontaneous mouse HID++ events without blocking.
+    fn drain_async_events(&mut self) -> Vec<G403AsyncEvent> {
+        Vec::new()
+    }
     /// Invalidates cached handle(s) for `target` (or all targets when `None`).
     fn invalidate(&mut self, target: Option<HidppTarget>);
 }
@@ -159,8 +170,22 @@ impl HidActorHandle {
     }
 
     /// Spawns the persistent `/dev/hidraw` actor and returns a receiver for spontaneous G733 HID++ events.
+    #[allow(dead_code)]
     pub fn spawn_with_events() -> (Self, mpsc::Receiver<G733AsyncEvent>) {
-        Self::spawn_with_transport_and_events(HidapiG733Backend::new(), HidapiRawTransport::new())
+        let (handle, g733_rx, _) = Self::spawn_with_all_events();
+        (handle, g733_rx)
+    }
+
+    /// Spawns the persistent `/dev/hidraw` actor with spontaneous event receivers for both G733 and G403.
+    pub fn spawn_with_all_events() -> (
+        Self,
+        mpsc::Receiver<G733AsyncEvent>,
+        mpsc::Receiver<G403AsyncEvent>,
+    ) {
+        Self::spawn_with_transport_and_all_events(
+            HidapiG733Backend::new(),
+            HidapiRawTransport::new(),
+        )
     }
 
     /// Spawns the actor with injectable transports for deterministic unit testing.
@@ -169,23 +194,38 @@ impl HidActorHandle {
         g733: T,
         raw: R,
     ) -> Self {
-        Self::spawn_with_transport_and_events(g733, raw).0
+        Self::spawn_with_transport_and_all_events(g733, raw).0
     }
 
     /// Spawns the actor with injectable transports and a spontaneous G733 event receiver.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn spawn_with_transport_and_events<T: G733ActorTransport, R: HidppRawTransport>(
         g733: T,
         raw: R,
     ) -> (Self, mpsc::Receiver<G733AsyncEvent>) {
+        let (handle, g733_rx, _) = Self::spawn_with_transport_and_all_events(g733, raw);
+        (handle, g733_rx)
+    }
+
+    /// Spawns the actor with injectable transports and spontaneous G733 + G403 event receivers.
+    pub fn spawn_with_transport_and_all_events<T: G733ActorTransport, R: HidppRawTransport>(
+        g733: T,
+        raw: R,
+    ) -> (
+        Self,
+        mpsc::Receiver<G733AsyncEvent>,
+        mpsc::Receiver<G403AsyncEvent>,
+    ) {
         let (tx, rx) = std_mpsc::channel();
-        let (event_tx, event_rx) = mpsc::channel(32);
+        let (g733_tx, g733_rx) = mpsc::channel(32);
+        let (g403_tx, g403_rx) = mpsc::channel(32);
 
         thread::Builder::new()
             .name("logihub-hid-actor".into())
-            .spawn(move || actor_thread(g733, raw, rx, event_tx))
+            .spawn(move || actor_thread(g733, raw, rx, g733_tx, g403_tx))
             .expect("failed to spawn hid actor thread");
 
-        (Self { tx }, event_rx)
+        (Self { tx }, g733_rx, g403_rx)
     }
 
     /// Polls G733 battery, sidetone, and inactivity timeout on the persistent handle.
@@ -324,7 +364,7 @@ impl HidActorHandle {
     }
 }
 
-const ASYNC_DRAIN_INTERVAL: Duration = Duration::from_millis(250);
+const ASYNC_DRAIN_INTERVAL: Duration = Duration::from_millis(80);
 
 /// Dedicated OS-thread event loop that serializes all synchronous `/dev/hidraw` I/O.
 ///
@@ -336,6 +376,7 @@ fn actor_thread<T: G733ActorTransport, R: HidppRawTransport>(
     mut raw: R,
     rx: std_mpsc::Receiver<ActorCmd>,
     event_tx: mpsc::Sender<G733AsyncEvent>,
+    g403_event_tx: mpsc::Sender<G403AsyncEvent>,
 ) {
     let mut suspended = false;
 
@@ -464,6 +505,9 @@ fn actor_thread<T: G733ActorTransport, R: HidppRawTransport>(
         if !suspended {
             for ev in g733.drain_async_events() {
                 let _ = event_tx.try_send(ev);
+            }
+            for ev in raw.drain_async_events() {
+                let _ = g403_event_tx.try_send(ev);
             }
         }
     }

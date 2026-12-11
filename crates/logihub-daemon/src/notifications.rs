@@ -1,6 +1,8 @@
 //! Native Linux desktop notifications over D-Bus (`org.freedesktop.Notifications`).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use logihub_core::error::LogiHubError;
 use logihub_core::models::{BatteryState, ChargingState, NotificationSettings};
@@ -11,6 +13,45 @@ const NOTIFY_BUS: &str = "org.freedesktop.Notifications";
 const NOTIFY_PATH: &str = "/org/freedesktop/Notifications";
 const NOTIFY_IFACE: &str = "org.freedesktop.Notifications";
 const HYSTERESIS_PCT: u8 = 5;
+static DPI_NOTIFICATION_ID: AtomicU32 = AtomicU32::new(0);
+static DPI_NOTIFICATION_TS_MS: AtomicU64 = AtomicU64::new(0);
+static POLLING_RATE_NOTIFICATION_ID: AtomicU32 = AtomicU32::new(0);
+static POLLING_RATE_NOTIFICATION_TS_MS: AtomicU64 = AtomicU64::new(0);
+
+const REPLACE_WINDOW_MS: u64 = 1800;
+
+fn fallback_notify_send(summary: &str, body: &str, icon: &str) {
+    let _ = std::process::Command::new("notify-send")
+        .args([
+            "-a",
+            "Logitech Hub Linux",
+            "-u",
+            "normal",
+            "-t",
+            "2200",
+            "-i",
+            icon,
+            summary,
+            body,
+        ])
+        .spawn();
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn active_replaces_id(id_slot: &AtomicU32, ts_slot: &AtomicU64) -> u32 {
+    let last_ts = ts_slot.load(Ordering::Relaxed);
+    if now_epoch_ms().saturating_sub(last_ts) < REPLACE_WINDOW_MS {
+        id_slot.load(Ordering::Relaxed)
+    } else {
+        0
+    }
+}
 
 /// Battery threshold or power-state alert to present to the desktop user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +133,9 @@ impl NotificationTracker {
         self.last_charging = Some(battery.charging);
 
         let Some(pct) = battery.percentage else {
+            if battery.charging == ChargingState::Charging {
+                self.sent_full = false;
+            }
             return alerts;
         };
 
@@ -272,6 +316,126 @@ pub async fn send_desktop_notification(alert: &BatteryAlert) -> Result<(), LogiH
     )
     .await
     .map_err(|err| LogiHubError::Hardware(format!("D-Bus Notify failed: {err}")))?;
+
+    Ok(())
+}
+
+/// Sends a transient desktop notification announcing an active DPI change,
+/// replacing the previous DPI toast so rapid button presses never stack.
+pub async fn send_dpi_notification(
+    dpi: u16,
+    stage_info: Option<(usize, usize)>,
+) -> Result<(), LogiHubError> {
+    let summary = format!("G403 HERO · {dpi} DPI");
+    let body = match stage_info {
+        Some((idx, total)) if total > 0 => format!("Sensitivity stage {idx} of {total}"),
+        _ => format!("Mouse sensitivity set to {dpi} DPI"),
+    };
+
+    let Ok(conn) = Connection::session().await else {
+        fallback_notify_send(&summary, &body, "input-mouse");
+        return Ok(());
+    };
+
+    let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
+    hints.insert("urgency", Value::from(1u8));
+    let actions: Vec<&str> = Vec::new();
+    let replaces_id = active_replaces_id(&DPI_NOTIFICATION_ID, &DPI_NOTIFICATION_TS_MS);
+    let timeout_ms: i32 = 2200;
+
+    let reply = match conn
+        .call_method(
+            Some(NOTIFY_BUS),
+            NOTIFY_PATH,
+            Some(NOTIFY_IFACE),
+            "Notify",
+            &(
+                "Logitech Hub Linux",
+                replaces_id,
+                "input-mouse",
+                summary.as_str(),
+                body.as_str(),
+                actions,
+                hints,
+                timeout_ms,
+            ),
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => {
+            fallback_notify_send(&summary, &body, "input-mouse");
+            return Ok(());
+        }
+    };
+
+    if let Ok(id) = reply.body().deserialize::<u32>() {
+        DPI_NOTIFICATION_ID.store(id, Ordering::Relaxed);
+        DPI_NOTIFICATION_TS_MS.store(now_epoch_ms(), Ordering::Relaxed);
+    }
+
+    Ok(())
+}
+
+/// Sends a desktop notification announcing a G403 report rate change,
+/// replacing the previous report-rate toast so rapid clicks never stack.
+pub async fn send_polling_rate_notification(rate_hz: u16) -> Result<(), LogiHubError> {
+    let summary = format!("G403 HERO · {rate_hz} Hz");
+    let interval_ms = if rate_hz > 0 {
+        format!("{:.0} ms", 1000.0 / f64::from(rate_hz))
+    } else {
+        String::new()
+    };
+    let body = if interval_ms.is_empty() {
+        format!("Report rate set to {rate_hz} Hz")
+    } else {
+        format!("Report rate set to {rate_hz} Hz ({interval_ms})")
+    };
+
+    let Ok(conn) = Connection::session().await else {
+        fallback_notify_send(&summary, &body, "input-mouse");
+        return Ok(());
+    };
+
+    let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
+    hints.insert("urgency", Value::from(1u8));
+    let actions: Vec<&str> = Vec::new();
+    let replaces_id = active_replaces_id(
+        &POLLING_RATE_NOTIFICATION_ID,
+        &POLLING_RATE_NOTIFICATION_TS_MS,
+    );
+    let timeout_ms: i32 = 2200;
+
+    let reply = match conn
+        .call_method(
+            Some(NOTIFY_BUS),
+            NOTIFY_PATH,
+            Some(NOTIFY_IFACE),
+            "Notify",
+            &(
+                "Logitech Hub Linux",
+                replaces_id,
+                "input-mouse",
+                summary.as_str(),
+                body.as_str(),
+                actions,
+                hints,
+                timeout_ms,
+            ),
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => {
+            fallback_notify_send(&summary, &body, "input-mouse");
+            return Ok(());
+        }
+    };
+
+    if let Ok(id) = reply.body().deserialize::<u32>() {
+        POLLING_RATE_NOTIFICATION_ID.store(id, Ordering::Relaxed);
+        POLLING_RATE_NOTIFICATION_TS_MS.store(now_epoch_ms(), Ordering::Relaxed);
+    }
 
     Ok(())
 }

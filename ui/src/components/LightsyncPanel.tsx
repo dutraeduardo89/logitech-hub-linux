@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from "react";
 import { Layers, Link2, Unlink2 } from "lucide-react";
 import type { RgbConfig, RgbEffect } from "../types";
 
-/** Props for the per-device and cross-device LIGHTSYNC lighting panel. */
 interface LightsyncPanelProps {
   deviceId: "g733" | "g403";
   config: RgbConfig;
@@ -82,10 +81,6 @@ function hsvToHex(h: number, s: number, v: number): string {
   return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
 }
 
-/**
- * LIGHTSYNC RGB control panel supporting per-zone lighting, animation speed (`1..=10`),
- * brightness (`0..=100`), and cross-device `SYNC ALL DEVICES` synchronization.
- */
 export function LightsyncPanel({
   deviceId,
   config,
@@ -101,7 +96,7 @@ export function LightsyncPanel({
   const draggingRef = useRef(false);
 
   const zoneLabels: [string, string] =
-    deviceId === "g403" ? ["PRIMARY", "LOGO"] : ["FRONT", "UPPER"];
+    deviceId === "g403" ? ["SCROLL WHEEL", "LOGO"] : ["FRONT", "UPPER"];
 
   const syncZones = draft.sync_zones ?? true;
   const brightness = draft.brightness ?? 100;
@@ -181,148 +176,22 @@ export function LightsyncPanel({
   const showBrightness = draft.effect !== "off";
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-7">
       <div>
-        <h2 className="text-lg font-semibold text-white tracking-tight">
+        <h2 className="text-xl font-bold text-white tracking-tight uppercase">
           LIGHTSYNC
         </h2>
-        <p className="text-xs text-[#949BA6] mt-1">
+        <p className="text-[13px] text-[#8E96A4] mt-1">
           {deviceId === "g403"
-            ? "Customize primary wheel and logo illumination."
-            : "Configure dual-zone headset lighting effects."}
+            ? "Wheel and logo lighting effects."
+            : "Dual-zone headset illumination."}
         </p>
       </div>
 
-      {/* Cross-Device LIGHTSYNC Sync Toggle */}
-      <div className="p-4 rounded-md bg-[#181B20] border border-[#262A32] space-y-2.5">
-        <div className="flex items-center justify-between gap-3">
-          <div className="space-y-0.5">
-            <span className="text-xs font-bold uppercase tracking-wider text-white flex items-center gap-1.5">
-              <Layers
-                className={`w-3.5 h-3.5 ${
-                  syncDevices ? "text-[#00B8FC]" : "text-[#949BA6]"
-                }`}
-              />
-              <span>SYNC ALL DEVICES</span>
-            </span>
-            <p className="text-xs text-[#949BA6] leading-snug">
-              Mirror effect, color, brightness &amp; speed across mouse and headset
-            </p>
-          </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={syncDevices}
-            aria-label="Sync All Devices"
-            onClick={() => onToggleSyncDevices(!syncDevices, deviceId)}
-            style={
-              syncDevices ? { backgroundColor: "var(--ghub-accent)" } : undefined
-            }
-            className={`w-11 h-6 shrink-0 rounded-full transition-colors p-0.5 cursor-pointer ${
-              syncDevices ? "" : "bg-[#262A32]"
-            }`}
-          >
-            <span
-              className={`block w-5 h-5 rounded-full bg-white transition-transform ${
-                syncDevices ? "translate-x-5" : "translate-x-0"
-              }`}
-            />
-          </button>
-        </div>
-        {syncDevices && (
-          <div className="pt-0.5">
-            <span
-              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-sm text-[11px] font-semibold uppercase tracking-wider border ${
-                bothRgbConnected
-                  ? "bg-[#00B8FC]/15 border-[#00B8FC]/40 text-[#00B8FC]"
-                  : "bg-[#131519] border-[#262A32] text-[#B8C0CC]"
-              }`}
-            >
-              <span
-                className={`w-1.5 h-1.5 rounded-full ${
-                  bothRgbConnected ? "bg-[#00B8FC]" : "bg-[#949BA6]"
-                }`}
-              />
-              {bothRgbConnected
-                ? "Mouse + Headset Synced"
-                : "Cross-Device Sync Active"}
-            </span>
-          </div>
-        )}
-      </div>
-
-      {/* Zone Controls + Sync Lighting Zones Toggle */}
-      <div className="p-4 rounded-md bg-[#181B20] border border-[#262A32] space-y-3">
-        <div className="flex items-center justify-between">
-          <span className="text-xs font-semibold uppercase tracking-wider text-[#D5DAE2] flex items-center gap-1.5">
-            {syncZones ? (
-              <Link2 className="w-3.5 h-3.5 text-[#00B8FC]" />
-            ) : (
-              <Unlink2 className="w-3.5 h-3.5 text-[#949BA6]" />
-            )}
-            <span>Sync Lighting Zones</span>
-          </span>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={syncZones}
-            aria-label="Sync Lighting Zones"
-            onClick={toggleSyncZones}
-            style={
-              syncZones ? { backgroundColor: "var(--ghub-accent)" } : undefined
-            }
-            className={`w-11 h-6 rounded-full transition-colors p-0.5 cursor-pointer ${
-              syncZones ? "" : "bg-[#262A32]"
-            }`}
-          >
-            <span
-              className={`block w-5 h-5 rounded-full bg-white transition-transform ${
-                syncZones ? "translate-x-5" : "translate-x-0"
-              }`}
-            />
-          </button>
-        </div>
-
-        <div className="grid grid-cols-2 gap-2">
-          {([0, 1] as const).map((zoneIdx) => {
-            const selected = syncZones || activeZone === zoneIdx;
-            const zoneColor = zoneIdx === 0 ? primaryHex : secondaryHex;
-            return (
-              <button
-                key={zoneLabels[zoneIdx]}
-                type="button"
-                disabled={syncZones}
-                onClick={() => {
-                  setActiveZone(zoneIdx);
-                  setHsv(hexToHsv(zoneColor));
-                }}
-                className={`h-10 px-3 rounded-md border text-xs font-bold tracking-wider uppercase flex items-center justify-between transition-colors ${
-                  syncZones
-                    ? "bg-[#131519] border-[#262A32] text-[#949BA6] cursor-default"
-                    : selected
-                      ? "bg-[#00B8FC]/15 border-[#00B8FC] text-white cursor-pointer"
-                      : "bg-[#131519] border-[#262A32] text-[#949BA6] hover:text-white cursor-pointer"
-                }`}
-              >
-                <span>{zoneLabels[zoneIdx]}</span>
-                <span
-                  className="w-3 h-3 rounded-full border border-white/25 shrink-0"
-                  style={{
-                    backgroundColor:
-                      draft.effect === "off" ? "#2A2A34" : zoneColor,
-                  }}
-                />
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Effect Selector */}
-      <div className="space-y-2">
+      <div className="space-y-2.5">
         <label
           htmlFor="lightsync-effect"
-          className="text-xs font-semibold uppercase tracking-wider text-[#949BA6] block"
+          className="text-xs font-bold uppercase tracking-[0.1em] text-[#9AA2AF] block"
         >
           Effect
         </label>
@@ -333,7 +202,7 @@ export function LightsyncPanel({
             const effect = e.target.value as RgbEffect;
             emit({ ...draft, effect });
           }}
-          className="w-full h-10 px-3 rounded-md bg-[#181B20] border border-[#262A32] text-xs font-medium text-white outline-none focus:border-[#00B8FC] cursor-pointer"
+          className="w-full h-11 px-3.5 rounded-sm bg-[#1B1F27] border border-[#2A303C] text-[13px] font-medium text-white outline-none focus:border-[var(--ghub-accent)] cursor-pointer"
         >
           {EFFECTS.map((ef) => {
             const disabled = syncDevices && ef.value === "battery_reactive";
@@ -342,30 +211,27 @@ export function LightsyncPanel({
                 key={ef.value}
                 value={ef.value}
                 disabled={disabled}
-                className="bg-[#131519]"
+                className="bg-[#14161B]"
               >
-                {disabled
-                  ? `${ef.label} (disable Sync All first)`
-                  : ef.label}
+                {disabled ? `${ef.label} (disable Sync All)` : ef.label}
               </option>
             );
           })}
         </select>
       </div>
 
-      {/* Visual Color Picker */}
       {showColorPicker && (
-        <div className="space-y-3">
+        <div className="space-y-4 pt-5 border-t border-[#22262E]">
           <div className="flex items-center justify-between">
             <label
               htmlFor="lightsync-hex"
-              className="text-[11px] font-semibold uppercase tracking-wider text-[#9A9AA6]"
+              className="text-xs font-bold uppercase tracking-[0.1em] text-[#9AA2AF]"
             >
-              Color {!syncZones ? `(${zoneLabels[activeZone]})` : ""}
+              Color {!syncZones ? `· ${zoneLabels[activeZone]}` : ""}
             </label>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2.5">
               <span
-                className="w-4 h-4 rounded-sm border border-white/20"
+                className="w-5 h-5 rounded-sm border border-white/25"
                 style={{ backgroundColor: editingHex }}
               />
               <input
@@ -387,12 +253,11 @@ export function LightsyncPanel({
                     emit(draft);
                   }
                 }}
-                className="w-20 h-7 px-2 rounded bg-[#1A1A21] border border-[#2C2C36] text-xs font-mono text-white text-center outline-none focus:border-[#00B8FC]"
+                className="w-24 h-8 px-2.5 rounded-sm bg-[#1B1F27] border border-[#2A303C] text-[13px] font-mono text-white text-center outline-none focus:border-[var(--ghub-accent)]"
               />
             </div>
           </div>
 
-          {/* 2D Saturation / Value Canvas */}
           <div
             ref={svBoxRef}
             onPointerDown={(e) => {
@@ -425,13 +290,13 @@ export function LightsyncPanel({
                 }
               }
             }}
-            className="relative w-full h-32 rounded-lg overflow-hidden cursor-crosshair border border-[#2C2C36]"
+            className="relative w-full h-40 rounded-sm overflow-hidden cursor-crosshair border border-[#2A303C]"
             style={{ backgroundColor: `hsl(${hsv.h}, 100%, 50%)` }}
           >
             <div className="absolute inset-0 bg-gradient-to-r from-white to-transparent" />
             <div className="absolute inset-0 bg-gradient-to-t from-black to-transparent" />
             <div
-              className="pointer-events-none absolute w-3.5 h-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white"
+              className="pointer-events-none absolute w-4 h-4 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white shadow"
               style={{
                 left: `${hsv.s * 100}%`,
                 top: `${(1 - hsv.v) * 100}%`,
@@ -440,7 +305,6 @@ export function LightsyncPanel({
             />
           </div>
 
-          {/* Hue Spectrum Bar */}
           <input
             type="range"
             aria-label="Hue"
@@ -456,15 +320,14 @@ export function LightsyncPanel({
             }}
             onMouseUp={() => emit(draft)}
             onTouchEnd={() => emit(draft)}
-            className="w-full h-3 rounded-full appearance-none cursor-pointer"
+            className="w-full h-3.5 rounded-sm appearance-none cursor-pointer"
             style={{
               background:
                 "linear-gradient(to right, #FF0000 0%, #FFFF00 17%, #00FF00 33%, #00FFFF 50%, #0000FF 67%, #FF00FF 83%, #FF0000 100%)",
             }}
           />
 
-          {/* Quick Swatches */}
-          <div className="flex items-center justify-between pt-0.5">
+          <div className="flex items-center justify-between pt-1">
             {PRESETS.map((p) => {
               const selected = editingHex.toUpperCase() === p.hex.toUpperCase();
               return (
@@ -477,10 +340,10 @@ export function LightsyncPanel({
                     setHsv(hexToHsv(p.hex));
                     emit(withZoneColor(draft, p.hex));
                   }}
-                  className={`w-7 h-7 rounded-md border transition-transform hover:scale-110 cursor-pointer ${
+                  className={`w-8 h-8 rounded-sm border transition-transform hover:scale-105 cursor-pointer ${
                     selected
-                      ? "border-white ring-2 ring-[#00B8FC]/60"
-                      : "border-white/15"
+                      ? "border-white ring-2 ring-[#00B8FC]/70"
+                      : "border-white/20"
                   }`}
                   style={{ backgroundColor: p.hex }}
                 />
@@ -490,18 +353,17 @@ export function LightsyncPanel({
         </div>
       )}
 
-      {/* Speed Slider (1-10 + ms period readout matching hardware cadence) */}
       {showRate && (
-        <div className="space-y-2 pt-1">
-          <div className="flex items-center justify-between text-xs">
+        <div className="space-y-3 pt-5 border-t border-[#22262E]">
+          <div className="flex items-center justify-between">
             <label
               htmlFor="lightsync-speed"
-              className="text-[11px] font-semibold uppercase tracking-wider text-[#9A9AA6]"
+              className="text-xs font-bold uppercase tracking-[0.1em] text-[#9AA2AF]"
             >
-              Speed
+              Rate
             </label>
-            <span className="font-mono text-[#00B8FC] font-semibold tabular-nums">
-              {draft.speed}/10 · {speedToRateMs(draft.speed)} ms
+            <span className="text-[13px] font-mono text-[var(--ghub-accent)] font-semibold tabular-nums">
+              {speedToRateMs(draft.speed)} ms
             </span>
           </div>
           <input
@@ -519,24 +381,23 @@ export function LightsyncPanel({
             onKeyUp={() => emit(draft)}
             className="w-full ghub-range"
           />
-          <div className="flex justify-between text-[10px] text-[#6E6E7A] font-mono">
-            <span>1 · Slow (10000 ms)</span>
-            <span>10 · Fast (1000 ms)</span>
+          <div className="flex justify-between text-[11px] text-[#7A828F]">
+            <span>Slow</span>
+            <span>Fast</span>
           </div>
         </div>
       )}
 
-      {/* Brightness Slider (0-100%) */}
       {showBrightness && (
-        <div className="space-y-2 pt-1">
-          <div className="flex items-center justify-between text-xs">
+        <div className="space-y-3 pt-5 border-t border-[#22262E]">
+          <div className="flex items-center justify-between">
             <label
               htmlFor="lightsync-brightness"
-              className="text-[11px] font-semibold uppercase tracking-wider text-[#9A9AA6]"
+              className="text-xs font-bold uppercase tracking-[0.1em] text-[#9AA2AF]"
             >
               Brightness
             </label>
-            <span className="font-mono text-[#00B8FC] font-semibold tabular-nums">
+            <span className="text-[13px] font-mono text-[var(--ghub-accent)] font-semibold tabular-nums">
               {brightness}%
             </span>
           </div>
@@ -559,13 +420,118 @@ export function LightsyncPanel({
         </div>
       )}
 
+      <div className="space-y-3.5 pt-5 border-t border-[#22262E]">
+        <div className="flex items-center justify-between">
+          <span className="text-xs font-bold uppercase tracking-[0.1em] text-[#D5DAE2] flex items-center gap-2">
+            {syncZones ? (
+              <Link2 className="w-4 h-4 text-[var(--ghub-accent)]" />
+            ) : (
+              <Unlink2 className="w-4 h-4 text-[#8E96A4]" />
+            )}
+            <span>Sync Lighting Zones</span>
+          </span>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={syncZones}
+            aria-label="Sync Lighting Zones"
+            onClick={toggleSyncZones}
+            style={
+              syncZones ? { backgroundColor: "var(--ghub-accent)" } : undefined
+            }
+            className={`w-11 h-6 rounded-full transition-colors p-0.5 cursor-pointer ${
+              syncZones ? "" : "bg-[#2A303C]"
+            }`}
+          >
+            <span
+              className={`block w-5 h-5 rounded-full bg-white transition-transform ${
+                syncZones ? "translate-x-5" : "translate-x-0"
+              }`}
+            />
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2.5">
+          {([0, 1] as const).map((zoneIdx) => {
+            const selected = syncZones || activeZone === zoneIdx;
+            const zoneColor = zoneIdx === 0 ? primaryHex : secondaryHex;
+            return (
+              <button
+                key={zoneLabels[zoneIdx]}
+                type="button"
+                disabled={syncZones}
+                onClick={() => {
+                  setActiveZone(zoneIdx);
+                  setHsv(hexToHsv(zoneColor));
+                }}
+                className={`h-11 px-3.5 rounded-sm border text-xs font-bold tracking-wider uppercase flex items-center justify-between transition-colors ${
+                  syncZones
+                    ? "bg-[#181B21] border-[#242933] text-[#7F8794] cursor-default"
+                    : selected
+                      ? "bg-[#00B8FC]/14 border-[#00B8FC] text-white cursor-pointer"
+                      : "bg-[#181B21] border-[#282D37] text-[#9AA2AF] hover:text-white cursor-pointer"
+                }`}
+              >
+                <span>{zoneLabels[zoneIdx]}</span>
+                <span
+                  className="w-3.5 h-3.5 rounded-full border border-white/25 shrink-0"
+                  style={{
+                    backgroundColor:
+                      draft.effect === "off" ? "#2A2F3A" : zoneColor,
+                  }}
+                />
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="space-y-2.5 pt-5 border-t border-[#22262E]">
+        <div className="flex items-center justify-between gap-4">
+          <div>
+            <div className="text-xs font-bold uppercase tracking-[0.1em] text-white flex items-center gap-2">
+              <Layers
+                className={`w-4 h-4 ${
+                  syncDevices ? "text-[var(--ghub-accent)]" : "text-[#8E96A4]"
+                }`}
+              />
+              <span>Sync All Devices</span>
+            </div>
+            <p className="text-xs text-[#8E96A4] mt-1">
+              {syncDevices && bothRgbConnected
+                ? "Mouse and headset lighting synchronized."
+                : "Mirror effect, color, rate, and brightness across gear."}
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={syncDevices}
+            aria-label="Sync All Devices"
+            onClick={() => onToggleSyncDevices(!syncDevices, deviceId)}
+            style={
+              syncDevices ? { backgroundColor: "var(--ghub-accent)" } : undefined
+            }
+            className={`w-11 h-6 shrink-0 rounded-full transition-colors p-0.5 cursor-pointer ${
+              syncDevices ? "" : "bg-[#2A303C]"
+            }`}
+          >
+            <span
+              className={`block w-5 h-5 rounded-full bg-white transition-transform ${
+                syncDevices ? "translate-x-5" : "translate-x-0"
+              }`}
+            />
+          </button>
+        </div>
+      </div>
+
       <button
         type="button"
         onClick={() => emit(draft)}
         style={{ backgroundColor: "var(--ghub-accent)" }}
-        className="w-full h-10 rounded-md text-[#0B0C0E] text-xs font-bold tracking-wide uppercase transition-opacity hover:opacity-90 cursor-pointer"
+        className="w-full h-11 rounded-sm text-[#0B0C0E] text-[13px] font-bold tracking-[0.08em] uppercase transition-opacity hover:opacity-90 cursor-pointer"
       >
-        {syncDevices ? "Apply Synced Lighting" : "Apply Lighting"}
+        {syncDevices ? "Apply to All Devices" : "Apply Lighting"}
       </button>
     </div>
   );

@@ -18,8 +18,7 @@ use logihub_core::error::LogiHubError;
 use logihub_core::models::{ButtonMapping, RgbConfig, RgbEffect, validate_button_action};
 use tracing::{debug, trace, warn};
 
-use crate::g733::build_g733_led_params_with_brightness;
-use crate::hid_actor::{HidActorHandle, HidppRawTransport, HidppTarget};
+use crate::hid_actor::{G403AsyncEvent, HidActorHandle, HidppRawTransport, HidppTarget};
 use crate::rgb::{normalize_rgb_config, parse_hex_color, scale_rgb_brightness, speed_to_period_ms};
 
 /// Logitech USB vendor ID.
@@ -286,9 +285,27 @@ pub fn decode_response_frame(
     Ok(Some(frame))
 }
 
+/// Parses a spontaneous G403 HERO HID++ 2.0 notification frame.
+///
+/// Physical DPI button presses emit `OnboardProfiles` (`0x8100`) `currentDPIIndexChanged`
+/// (`fn = 1`, `sw_id = 0` -> `0x10`) carrying the new 0-based DPI stage index in byte 4.
+pub fn parse_g403_async_frame(buf: &[u8], onboard_feat_idx: u8) -> Option<G403AsyncEvent> {
+    if buf.len() >= 5
+        && buf[0] == HIDPP_LONG_REPORT_ID
+        && buf[2] == onboard_feat_idx
+        && buf[3] == 0x10
+        && buf[4] < 5
+    {
+        return Some(G403AsyncEvent::DpiStageChanged(buf[4]));
+    }
+    None
+}
+
 /// Persistent `/dev/hidraw` (`hidapi`) raw HID++ 2.0 transport owned by the actor thread.
 pub struct HidapiRawTransport {
     devices: HashMap<HidppTarget, HidDevice>,
+    onboard_feature_idx: HashMap<HidppTarget, u8>,
+    pending_events: Vec<G403AsyncEvent>,
 }
 
 impl HidapiRawTransport {
@@ -296,6 +313,8 @@ impl HidapiRawTransport {
     pub fn new() -> Self {
         Self {
             devices: HashMap::new(),
+            onboard_feature_idx: HashMap::new(),
+            pending_events: Vec::new(),
         }
     }
 
@@ -368,6 +387,12 @@ impl HidppRawTransport for HidapiRawTransport {
         params: &[u8],
     ) -> Result<[u8; HIDPP_LONG_LEN], LogiHubError> {
         let frame = encode_frame(target.device_index, feature_idx, fn_sw, params)?;
+        let g403_onboard_idx = self
+            .onboard_feature_idx
+            .get(&target)
+            .copied()
+            .unwrap_or(0x0f);
+        let mut buffered_events = Vec::new();
         let dev = self.get_or_open(&target)?;
 
         if let Err(short_err) = dev.write(frame.as_bytes()) {
@@ -392,6 +417,7 @@ impl HidppRawTransport for HidapiRawTransport {
             let n = match dev.read_timeout(&mut buf, READ_TIMEOUT_MS) {
                 Ok(n) => n,
                 Err(err) => {
+                    self.pending_events.extend(buffered_events);
                     self.devices.remove(&target);
                     return Err(LogiHubError::Hardware(format!("HID++ read failed: {err}")));
                 }
@@ -401,31 +427,82 @@ impl HidppRawTransport for HidapiRawTransport {
                 continue;
             }
             match decode_response_frame(&buf[..n], target.device_index, feature_idx, fn_sw) {
-                Ok(Some(resp)) => return Ok(resp),
-                Ok(None) => continue,
+                Ok(Some(resp)) => {
+                    self.pending_events.extend(buffered_events);
+                    if feature_idx == FEATURE_ROOT_INDEX
+                        && (fn_sw >> 4) == 0
+                        && params.len() >= 2
+                        && u16::from_be_bytes([params[0], params[1]]) == FEATURE_ONBOARD_PROFILES
+                        && resp[4] != 0
+                    {
+                        self.onboard_feature_idx.insert(target, resp[4]);
+                    }
+                    return Ok(resp);
+                }
+                Ok(None) => {
+                    if target.vendor_id == 0x046d
+                        && target.product_id == 0xc08f
+                        && let Some(ev) = parse_g403_async_frame(&buf[..n], g403_onboard_idx)
+                    {
+                        buffered_events.push(ev);
+                    }
+                    continue;
+                }
                 Err(err) => {
+                    self.pending_events.extend(buffered_events);
                     if is_hidpp_invalid_feature_error(&err) {
                         warn!("HID++ 0x05 error received; invalidating raw handle");
                         self.devices.remove(&target);
+                        self.onboard_feature_idx.remove(&target);
                     }
                     return Err(err);
                 }
             }
         }
 
+        self.pending_events.extend(buffered_events);
         self.devices.remove(&target);
+        self.onboard_feature_idx.remove(&target);
         Err(LogiHubError::Hardware(
             "timed out waiting for HID++ 2.0 response".into(),
         ))
+    }
+
+    fn drain_async_events(&mut self) -> Vec<G403AsyncEvent> {
+        let mut events = std::mem::take(&mut self.pending_events);
+        for (target, dev) in &self.devices {
+            if target.vendor_id != 0x046d || target.product_id != 0xc08f {
+                continue;
+            }
+            let idx = self
+                .onboard_feature_idx
+                .get(target)
+                .copied()
+                .unwrap_or(0x0f);
+            for _ in 0..16 {
+                let mut buf = [0u8; HIDPP_LONG_LEN];
+                match dev.read_timeout(&mut buf, 0) {
+                    Ok(n) if n > 0 => {
+                        if let Some(ev) = parse_g403_async_frame(&buf[..n], idx) {
+                            events.push(ev);
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+        events
     }
 
     fn invalidate(&mut self, target: Option<HidppTarget>) {
         match target {
             Some(t) => {
                 self.devices.remove(&t);
+                self.onboard_feature_idx.remove(&t);
             }
             None => {
                 self.devices.clear();
+                self.onboard_feature_idx.clear();
             }
         }
     }
@@ -839,6 +916,7 @@ pub struct HidppClient<T: HidppAsyncTransport> {
     transport: T,
     software_id: u8,
     feature_cache: HashMap<u16, Option<FeatureDescriptor>>,
+    color_led_effects_cache: HashMap<u8, Vec<(u8, u16)>>,
 }
 
 impl<T: HidppAsyncTransport> HidppClient<T> {
@@ -849,12 +927,14 @@ impl<T: HidppAsyncTransport> HidppClient<T> {
             transport,
             software_id: DEFAULT_SOFTWARE_ID,
             feature_cache: HashMap::new(),
+            color_led_effects_cache: HashMap::new(),
         }
     }
 
     /// Clears all cached `IRoot` feature indices.
     pub fn invalidate_cache(&mut self) {
         self.feature_cache.clear();
+        self.color_led_effects_cache.clear();
     }
 
     /// Resolves and caches a HID++ 2.0 feature index via `IRoot` (`0x0000`, fn `0`).
@@ -1120,6 +1200,37 @@ impl<T: HidppAsyncTransport> HidppClient<T> {
         Ok(())
     }
 
+    async fn resolve_8070_effect_index(&mut self, zone: u8, effect: RgbEffect) -> u8 {
+        if effect == RgbEffect::Off {
+            return 0x00;
+        }
+        if !self.color_led_effects_cache.contains_key(&zone)
+            && let Ok(zinfo) = self
+                .call_feature(FEATURE_COLOR_LED_EFFECTS, 1, &[zone])
+                .await
+        {
+            let count = zinfo[7].min(16);
+            let mut table = Vec::with_capacity(usize::from(count));
+            for idx in 0..count {
+                if let Ok(einfo) = self
+                    .call_feature(FEATURE_COLOR_LED_EFFECTS, 2, &[zone, idx])
+                    .await
+                {
+                    let effect_id = u16::from_be_bytes([einfo[6], einfo[7]]);
+                    table.push((idx, effect_id));
+                }
+            }
+            if !table.is_empty() {
+                self.color_led_effects_cache.insert(zone, table);
+            }
+        }
+
+        if let Some(table) = self.color_led_effects_cache.get(&zone) {
+            return resolve_8070_effect_index_from_table(table, effect);
+        }
+        default_8070_effect_index(effect)
+    }
+
     async fn set_rgb_8070(
         &mut self,
         config: &RgbConfig,
@@ -1141,8 +1252,10 @@ impl<T: HidppAsyncTransport> HidppClient<T> {
 
         for zone in 0..zones {
             let zone_rgb = if zone == 1 { secondary } else { primary };
-            let mut params = build_g733_led_params_with_brightness(
+            let eff_idx = self.resolve_8070_effect_index(zone, effect).await;
+            let mut params = build_8070_effect_params(
                 zone,
+                eff_idx,
                 effect,
                 zone_rgb,
                 config.speed,
@@ -1543,6 +1656,83 @@ pub fn build_8071_cluster_effect_params(
         }
     }
 
+    params[12] = 0x01;
+    params
+}
+
+/// Default `0x8070` effect index when a device does not expose an effect table.
+pub fn default_8070_effect_index(effect: RgbEffect) -> u8 {
+    match effect {
+        RgbEffect::Off => 0x00,
+        RgbEffect::Fixed | RgbEffect::BatteryReactive => 0x01,
+        RgbEffect::Breathing => 0x02,
+        RgbEffect::Cycle => 0x03,
+    }
+}
+
+/// Resolves the firmware `eff_idx` for `effect` from a `0x8070 fn 2` `(index, effect_id)` table.
+///
+/// On Logitech G403 HERO (`046d:c08f`), `0x8070` v4 maps `0x0003` (Color Cycle) to index `2`
+/// and `0x000A` (Breathing) to index `3` — inverted relative to G733.
+pub fn resolve_8070_effect_index_from_table(table: &[(u8, u16)], effect: RgbEffect) -> u8 {
+    let matched = table.iter().find_map(|&(idx, effect_id)| match effect {
+        RgbEffect::Off if effect_id == 0x0000 => Some(idx),
+        RgbEffect::Fixed | RgbEffect::BatteryReactive if effect_id == 0x0001 => Some(idx),
+        RgbEffect::Cycle if effect_id == 0x0003 => Some(idx),
+        RgbEffect::Breathing if effect_id == 0x000A || effect_id == 0x0002 => Some(idx),
+        _ => None,
+    });
+    matched.unwrap_or_else(|| default_8070_effect_index(effect))
+}
+
+/// Builds the 16-byte `0x8070` `setZoneEffect` (`fn 3`) payload using a resolved `effect_idx`.
+pub fn build_8070_effect_params(
+    zone: u8,
+    effect_idx: u8,
+    effect: RgbEffect,
+    rgb: (u8, u8, u8),
+    speed: u8,
+    brightness: u8,
+) -> [u8; 16] {
+    let mut params = [0u8; 16];
+    params[0] = zone;
+    let clamped_bright = brightness.min(100);
+    if clamped_bright == 0 || effect == RgbEffect::Off {
+        params[1] = 0x00;
+        params[12] = 0x01;
+        return params;
+    }
+
+    let [p_hi, p_lo] = speed_to_period_ms(speed).to_be_bytes();
+    let scaled = scale_rgb_brightness(rgb, clamped_bright);
+
+    match effect {
+        RgbEffect::Off => {
+            params[1] = 0x00;
+        }
+        RgbEffect::Fixed | RgbEffect::BatteryReactive => {
+            params[1] = effect_idx;
+            params[2] = scaled.0;
+            params[3] = scaled.1;
+            params[4] = scaled.2;
+        }
+        RgbEffect::Breathing => {
+            params[1] = effect_idx;
+            params[2] = rgb.0;
+            params[3] = rgb.1;
+            params[4] = rgb.2;
+            params[5] = p_hi;
+            params[6] = p_lo;
+            params[7] = 0x00;
+            params[8] = clamped_bright.clamp(1, 100);
+        }
+        RgbEffect::Cycle => {
+            params[1] = effect_idx;
+            params[7] = p_hi;
+            params[8] = p_lo;
+            params[9] = clamped_bright.clamp(1, 100);
+        }
+    }
     params[12] = 0x01;
     params
 }
@@ -2185,5 +2375,75 @@ mod tests {
         let reqs = t.requests();
         assert_eq!(reqs[2].3, vec![0x01, 0x01]);
         assert_eq!(reqs[3].3, vec![0x01]);
+    }
+
+    #[test]
+    fn g403_8070_table_resolves_cycle_idx_2_and_breathing_idx_3() {
+        let g403_table = [(0u8, 0x0000u16), (1, 0x0001), (2, 0x0003), (3, 0x000A)];
+        assert_eq!(
+            resolve_8070_effect_index_from_table(&g403_table, RgbEffect::Off),
+            0
+        );
+        assert_eq!(
+            resolve_8070_effect_index_from_table(&g403_table, RgbEffect::Fixed),
+            1
+        );
+        assert_eq!(
+            resolve_8070_effect_index_from_table(&g403_table, RgbEffect::Cycle),
+            2
+        );
+        assert_eq!(
+            resolve_8070_effect_index_from_table(&g403_table, RgbEffect::Breathing),
+            3
+        );
+
+        let cycle = build_8070_effect_params(0, 2, RgbEffect::Cycle, (0, 0, 0), 8, 100);
+        assert_eq!(cycle[0], 0x00);
+        assert_eq!(cycle[1], 0x02);
+        assert_eq!(&cycle[2..7], &[0, 0, 0, 0, 0]);
+        assert_eq!(
+            u16::from_be_bytes([cycle[7], cycle[8]]),
+            speed_to_period_ms(8)
+        );
+        assert_eq!(cycle[9], 100);
+        assert_eq!(cycle[12], 0x01);
+
+        let breathing =
+            build_8070_effect_params(1, 3, RgbEffect::Breathing, (0xFF, 0x00, 0x00), 8, 80);
+        assert_eq!(breathing[0], 0x01);
+        assert_eq!(breathing[1], 0x03);
+        assert_eq!(&breathing[2..5], &[0xFF, 0x00, 0x00]);
+        assert_eq!(
+            u16::from_be_bytes([breathing[5], breathing[6]]),
+            speed_to_period_ms(8)
+        );
+        assert_eq!(breathing[7], 0x00);
+        assert_eq!(breathing[8], 80);
+        assert_eq!(breathing[12], 0x01);
+    }
+
+    #[test]
+    fn parse_g403_async_frame_decodes_physical_dpi_cycle_events() {
+        for stage in 0u8..5 {
+            let mut frame = [0u8; 20];
+            frame[0] = 0x11;
+            frame[1] = 0xff;
+            frame[2] = 0x0f;
+            frame[3] = 0x10;
+            frame[4] = stage;
+            assert_eq!(
+                parse_g403_async_frame(&frame, 0x0f),
+                Some(G403AsyncEvent::DpiStageChanged(stage))
+            );
+        }
+        // Reject out-of-range stage or non-event sw_id
+        let bad = [
+            0x11, 0xff, 0x0f, 0x1a, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        assert_eq!(parse_g403_async_frame(&bad, 0x0f), None);
+        let oob = [
+            0x11, 0xff, 0x0f, 0x10, 0x09, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        assert_eq!(parse_g403_async_frame(&oob, 0x0f), None);
     }
 }

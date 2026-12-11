@@ -55,7 +55,7 @@ export function AudioPanel({
   const easyeffectsAvailable = audio.easyeffects_available ?? true;
   const showWarning = !pipewireAvailable || Boolean(audio.warning);
   const warningMessage =
-    audio.warning ?? "System audio mixer controls are currently unavailable";
+    audio.warning ?? "Audio mixer controls are currently unavailable.";
 
   const eqOptions = useMemo(() => {
     const set = new Set(audio.eq_presets ?? []);
@@ -75,31 +75,30 @@ export function AudioPanel({
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-7">
       <div>
-        <h2 className="text-lg font-semibold text-white tracking-tight">
+        <h2 className="text-xl font-bold text-white tracking-tight uppercase">
           Acoustics
         </h2>
-        <p className="text-xs text-[#949BA6] mt-1">
-          Audio levels, microphone sidetone, and equalizer presets.
+        <p className="text-[13px] text-[#8E96A4] mt-1">
+          Output volume, microphone gain, sidetone, and equalizer.
         </p>
       </div>
 
       {showWarning && (
-        <div className="flex items-start gap-2 px-3 py-2 rounded-md bg-[#1B1814] border border-[#3A3020] text-[#E0B561]">
-          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-          <span className="text-[11px] leading-snug">{warningMessage}</span>
+        <div className="flex items-start gap-2.5 px-3.5 py-3 rounded-sm bg-[#1B1814] border border-[#3A3020] text-[#E0B561]">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+          <span className="text-xs leading-relaxed">{warningMessage}</span>
         </div>
       )}
 
-      {/* Output Volume */}
-      <div className="space-y-2.5">
+      <div className="space-y-3">
         <div className="flex items-center justify-between">
-          <span className="text-[11px] font-semibold uppercase tracking-wider text-[#9A9AA6]">
+          <span className="text-xs font-bold uppercase tracking-[0.1em] text-[#9AA2AF]">
             Output Volume
           </span>
-          <div className="flex items-center gap-2">
-            <span className="text-xs font-mono text-[#00B8FC] font-semibold">
+          <div className="flex items-center gap-2.5">
+            <span className="text-[13px] font-mono text-[var(--ghub-accent)] font-semibold tabular-nums">
               {outVol}%
             </span>
             <button
@@ -107,18 +106,18 @@ export function AudioPanel({
               disabled={!pipewireAvailable}
               onClick={() => onToggleOutputMute(!audio.output_muted)}
               title={audio.output_muted ? "Unmute Output" : "Mute Output"}
-              className={`p-1.5 rounded border transition-colors ${
+              className={`w-8 h-8 rounded-sm border flex items-center justify-center transition-colors ${
                 !pipewireAvailable
-                  ? "opacity-45 cursor-not-allowed bg-[#18181F] border-[#26262E] text-[#6B6B76]"
+                  ? "opacity-45 cursor-not-allowed bg-[#1A1E26] border-[#282D37] text-[#6E7684]"
                   : audio.output_muted
-                    ? "cursor-pointer bg-[#FF4D6D]/15 border-[#FF4D6D]/40 text-[#FF4D6D]"
-                    : "cursor-pointer bg-[#18181F] border-[#26262E] text-[#D1D1DA] hover:text-white"
+                    ? "cursor-pointer bg-[#FF4D6D]/15 border-[#FF4D6D]/45 text-[#FF4D6D]"
+                    : "cursor-pointer bg-[#1A1E26] border-[#282D37] text-[#D5DAE2] hover:text-white"
               }`}
             >
               {audio.output_muted ? (
-                <VolumeX className="w-3.5 h-3.5" />
+                <VolumeX className="w-4 h-4" />
               ) : (
-                <Volume2 className="w-3.5 h-3.5" />
+                <Volume2 className="w-4 h-4" />
               )}
             </button>
           </div>
@@ -139,10 +138,10 @@ export function AudioPanel({
             value={defaultOutId}
             disabled={!pipewireAvailable}
             onChange={(e) => onSetDefaultOutput(Number(e.target.value))}
-            className="w-full h-10 px-3 rounded-md bg-[#181B20] border border-[#262A32] text-xs text-white outline-none focus:border-[#00B8FC] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+            className="w-full h-11 px-3.5 rounded-sm bg-[#1A1E26] border border-[#282D37] text-[13px] text-white outline-none focus:border-[var(--ghub-accent)] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
           >
             {audio.outputs.map((node) => (
-              <option key={node.id} value={node.id} className="bg-[#141418]">
+              <option key={node.id} value={node.id} className="bg-[#14161B]">
                 {node.name}
               </option>
             ))}
@@ -150,14 +149,13 @@ export function AudioPanel({
         )}
       </div>
 
-      {/* Microphone Gain */}
-      <div className="space-y-2.5">
+      <div className="space-y-3 pt-5 border-t border-[#22262E]">
         <div className="flex items-center justify-between">
-          <span className="text-[11px] font-semibold uppercase tracking-wider text-[#9A9AA6]">
-            Microphone Gain
+          <span className="text-xs font-bold uppercase tracking-[0.1em] text-[#9AA2AF]">
+            Microphone
           </span>
-          <div className="flex items-center gap-2">
-            <span className="text-xs font-mono text-[#00B8FC] font-semibold">
+          <div className="flex items-center gap-2.5">
+            <span className="text-[13px] font-mono text-[var(--ghub-accent)] font-semibold tabular-nums">
               {inVol}%
             </span>
             <button
@@ -165,18 +163,18 @@ export function AudioPanel({
               disabled={!pipewireAvailable}
               onClick={() => onToggleInputMute(!audio.input_muted)}
               title={audio.input_muted ? "Unmute Mic" : "Mute Mic"}
-              className={`p-1.5 rounded border transition-colors ${
+              className={`w-8 h-8 rounded-sm border flex items-center justify-center transition-colors ${
                 !pipewireAvailable
-                  ? "opacity-45 cursor-not-allowed bg-[#18181F] border-[#26262E] text-[#6B6B76]"
+                  ? "opacity-45 cursor-not-allowed bg-[#1A1E26] border-[#282D37] text-[#6E7684]"
                   : audio.input_muted
-                    ? "cursor-pointer bg-[#FF4D6D]/15 border-[#FF4D6D]/40 text-[#FF4D6D]"
-                    : "cursor-pointer bg-[#18181F] border-[#26262E] text-[#D1D1DA] hover:text-white"
+                    ? "cursor-pointer bg-[#FF4D6D]/15 border-[#FF4D6D]/45 text-[#FF4D6D]"
+                    : "cursor-pointer bg-[#1A1E26] border-[#282D37] text-[#D5DAE2] hover:text-white"
               }`}
             >
               {audio.input_muted ? (
-                <MicOff className="w-3.5 h-3.5" />
+                <MicOff className="w-4 h-4" />
               ) : (
-                <Mic className="w-3.5 h-3.5" />
+                <Mic className="w-4 h-4" />
               )}
             </button>
           </div>
@@ -197,10 +195,10 @@ export function AudioPanel({
             value={defaultInId}
             disabled={!pipewireAvailable}
             onChange={(e) => onSetDefaultInput(Number(e.target.value))}
-            className="w-full h-10 px-3 rounded-md bg-[#181B20] border border-[#262A32] text-xs text-white outline-none focus:border-[#00B8FC] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+            className="w-full h-11 px-3.5 rounded-sm bg-[#1A1E26] border border-[#282D37] text-[13px] text-white outline-none focus:border-[var(--ghub-accent)] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
           >
             {audio.inputs.map((node) => (
-              <option key={node.id} value={node.id} className="bg-[#141418]">
+              <option key={node.id} value={node.id} className="bg-[#14161B]">
                 {node.name}
               </option>
             ))}
@@ -208,20 +206,17 @@ export function AudioPanel({
         )}
       </div>
 
-      {/* Hardware Sidetone */}
-      <div className="space-y-2.5 pt-2 border-t border-[#22222B]">
+      <div className="space-y-3 pt-5 border-t border-[#22262E]">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-[#9A9AA6]">
-              Hardware Sidetone
+            <span className="text-xs font-bold uppercase tracking-[0.1em] text-[#9AA2AF]">
+              Sidetone
             </span>
             {!g733.connected && (
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#18181F] border border-[#26262E] text-[#9A9AA6]">
-                Headset offline
-              </span>
+              <span className="text-[11px] text-[#7A828F]">Offline</span>
             )}
           </div>
-          <span className="text-xs font-mono text-[#00B8FC] font-semibold">
+          <span className="text-[13px] font-mono text-[var(--ghub-accent)] font-semibold tabular-nums">
             {sidetone}%
           </span>
         </div>
@@ -237,63 +232,54 @@ export function AudioPanel({
         />
       </div>
 
-      {/* Equalizer (EasyEffects) */}
-      <div className="space-y-2.5 pt-2 border-t border-[#22222B]">
+      <div className="space-y-3 pt-5 border-t border-[#22262E]">
         <div className="flex items-center justify-between">
-          <div className="flex items-center gap-1.5">
-            <Sliders className="w-3.5 h-3.5 text-[#9A9AA6]" />
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-[#9A9AA6]">
-              Equalizer (EasyEffects)
+          <div className="flex items-center gap-2">
+            <Sliders className="w-4 h-4 text-[#9AA2AF]" />
+            <span className="text-xs font-bold uppercase tracking-[0.1em] text-[#9AA2AF]">
+              Equalizer
             </span>
           </div>
           {!easyeffectsAvailable && (
-            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#18181F] border border-[#26262E] text-[#9A9AA6]">
-              Unavailable
-            </span>
+            <span className="text-[11px] text-[#7A828F]">Not installed</span>
           )}
         </div>
 
         <select
           value={audio.active_eq_preset ?? ""}
           onChange={(e) => onSetEqPreset(e.target.value || null)}
-          className="w-full h-10 px-3 rounded-md bg-[#181B20] border border-[#262A32] text-xs text-white outline-none focus:border-[#00B8FC] cursor-pointer"
+          className="w-full h-11 px-3.5 rounded-sm bg-[#1A1E26] border border-[#282D37] text-[13px] text-white outline-none focus:border-[var(--ghub-accent)] cursor-pointer"
         >
-          <option value="" className="bg-[#131519]">
-            Bypass / None
+          <option value="" className="bg-[#14161B]">
+            Flat / Bypass
           </option>
           {eqOptions.map((preset) => (
-            <option key={preset} value={preset} className="bg-[#131519]">
+            <option key={preset} value={preset} className="bg-[#14161B]">
               {preset}
             </option>
           ))}
         </select>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2.5">
           <input
             type="text"
             value={customPreset}
             maxLength={64}
-            placeholder="Custom EQ preset..."
+            placeholder="Custom preset name"
             onChange={(e) => setCustomPreset(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter") handleApplyCustomPreset();
             }}
-            className="flex-1 h-10 px-3 rounded-md bg-[#181B20] border border-[#262A32] text-xs text-white placeholder:text-[#6E7682] outline-none focus:border-[#00B8FC]"
+            className="flex-1 h-11 px-3.5 rounded-sm bg-[#1A1E26] border border-[#282D37] text-[13px] text-white placeholder:text-[#6E7684] outline-none focus:border-[var(--ghub-accent)]"
           />
           <button
             type="button"
             onClick={handleApplyCustomPreset}
-            className="h-10 px-4 rounded-md bg-[#181B20] border border-[#262A32] text-xs font-semibold text-[#D5DAE2] hover:text-white hover:border-[#00B8FC] transition-colors cursor-pointer"
+            className="h-11 px-4 rounded-sm bg-[#1A1E26] border border-[#282D37] text-xs font-bold uppercase tracking-wider text-[#D5DAE2] hover:text-white hover:border-[var(--ghub-accent)] transition-colors cursor-pointer"
           >
             Apply
           </button>
         </div>
-
-        {!easyeffectsAvailable && (
-          <p className="text-xs text-[#949BA6]">
-            Equalizer integration not detected — your selection is saved to the active profile.
-          </p>
-        )}
       </div>
     </div>
   );

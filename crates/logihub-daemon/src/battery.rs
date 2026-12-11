@@ -9,7 +9,7 @@ use crate::g733::G733RawBattery;
 
 /// Exponential moving average smoothing factor for Li-Po voltage telemetry.
 /// Absorbs +/-20 mV transient ADC spikes without introducing permanent percentage offset.
-const EMA_ALPHA: f32 = 0.15;
+const EMA_ALPHA: f32 = 0.40;
 /// Maximum deviation (%) for adopting a persisted battery seed on brief reconnects.
 const SEED_MAX_DIFF_PCT: u8 = 12;
 /// Consecutive failed HID++ probes or invalid frames required before marking the headset offline.
@@ -197,7 +197,8 @@ impl BatteryEngine {
         }
     }
 
-    /// Seeds the last persisted stable battery `%` so brief reconnects do not jump wildly.
+    /// Seeds a baseline battery `%` (retained for deterministic tests; live daemon reads hardware directly).
+    #[allow(dead_code)]
     pub fn seed_persisted_percentage(&mut self, pct: u8) {
         self.seed_pct = Some(pct.min(100));
     }
@@ -308,7 +309,8 @@ impl BatteryEngine {
                 raw.voltage_mv
             };
 
-            // Adopt persisted seed on first reading after brief reconnect if within sane range.
+            // Adopt explicit seed once without double-applying EMA.
+            let mut seeded_now = false;
             if self.ema_mv.is_none()
                 && !is_charging_or_full
                 && let Some(seed) = self.seed_pct.take()
@@ -319,12 +321,17 @@ impl BatteryEngine {
                     self.ema_mv =
                         Some(seed_mv * (1.0 - EMA_ALPHA) + f32::from(effective_mv) * EMA_ALPHA);
                     self.last_valid.percentage = Some(seed);
+                    seeded_now = true;
                 }
             }
 
-            let ema = match self.ema_mv {
-                Some(prev) => prev * (1.0 - EMA_ALPHA) + f32::from(effective_mv) * EMA_ALPHA,
-                None => f32::from(effective_mv),
+            let ema = if seeded_now {
+                self.ema_mv.unwrap_or_else(|| f32::from(effective_mv))
+            } else {
+                match self.ema_mv {
+                    Some(prev) => prev * (1.0 - EMA_ALPHA) + f32::from(effective_mv) * EMA_ALPHA,
+                    None => f32::from(effective_mv),
+                }
             };
             self.ema_mv = Some(ema);
 

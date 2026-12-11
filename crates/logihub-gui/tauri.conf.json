@@ -11,14 +11,14 @@
       {
         "label": "main",
         "title": "Logitech Hub Linux",
-        "width": 1180,
-        "height": 760,
-        "minWidth": 1024,
-        "minHeight": 680,
+        "width": 1280,
+        "height": 800,
+        "minWidth": 1080,
+        "minHeight": 700,
         "resizable": true,
         "dragDropEnabled": false,
         "devtools": false,
-        "backgroundColor": "#0B0C0E"
+        "backgroundColor": "#0E0F12"
       }
     ],
     "security": {

@@ -69,14 +69,14 @@ export const HomeGrid = memo(function HomeGrid({
 
   if (visible.length === 0) {
     return (
-      <main className="flex-1 flex flex-col items-center justify-center px-8 text-center">
+      <main className="flex-1 flex flex-col items-center justify-center px-8 text-center bg-[#0E0F12]">
         <div className="max-w-md space-y-3">
-          <h2 className="text-xl font-semibold text-white">
+          <h2 className="text-2xl font-bold tracking-tight text-white">
             Connect Your Logitech G Gear
           </h2>
-          <p className="text-sm text-[#9A9AA6]">
-            Plug in a Logitech USB device or LIGHTSPEED receiver to manage it
-            here automatically.
+          <p className="text-sm text-[#8E96A4] leading-relaxed">
+            Plug in a supported mouse or LIGHTSPEED receiver to configure DPI,
+            lighting, button assignments, and audio.
           </p>
         </div>
       </main>
@@ -86,8 +86,8 @@ export const HomeGrid = memo(function HomeGrid({
   const compact = density === "compact";
 
   return (
-    <main className="flex-1 overflow-y-auto flex items-center justify-center p-6 sm:p-8 animate-ghub-view">
-      <div className="flex flex-wrap items-center justify-center gap-5 sm:gap-6 max-w-6xl w-full">
+    <main className="flex-1 overflow-y-auto flex items-center justify-center p-8 bg-[#0E0F12] animate-ghub-view">
+      <div className="flex flex-wrap items-center justify-center gap-7 max-w-6xl w-full">
         {visible.map((dev) => {
           const isG733 = dev.id === "g733";
           const isG403 = dev.id === "g403";
@@ -114,15 +114,16 @@ export const HomeGrid = memo(function HomeGrid({
           const isG733Full = isG733 && g733Bat.charging === "full";
           const canConfigure = dev.online;
 
+          const hasLiveG733Pct = pct !== null;
           const inactiveChargingSummary = isG733Full
-            ? pct !== null
-              ? `Fully Charged • ${pct}%`
+            ? hasLiveG733Pct
+              ? `Fully Charged · ${pct}%`
               : "Fully Charged"
-            : pct !== null
-              ? `Charging • ${pct}% • ${formatTimeToFull(
+            : hasLiveG733Pct
+              ? `Charging · ${pct}% · ${formatTimeToFull(
                   g733Bat.estimated_charge_minutes ?? g733Bat.estimated_minutes
                 )}`
-              : "Charging via USB-C";
+              : "USB-C plugged · Power on for live %";
 
           return (
             <div
@@ -133,7 +134,7 @@ export const HomeGrid = memo(function HomeGrid({
               title={
                 canConfigure
                   ? `Configure ${dev.name}`
-                  : "Turn on device to configure"
+                  : "Power on device to configure"
               }
               onClick={() => {
                 if (canConfigure) {
@@ -152,50 +153,51 @@ export const HomeGrid = memo(function HomeGrid({
                   }
                 }
               }}
-              className={`group relative rounded-md border transition-colors duration-150 flex flex-col justify-between ${
+              className={`group relative rounded-sm border transition-colors duration-150 flex flex-col justify-between ${
                 compact
-                  ? "w-[280px] h-[356px] p-5"
-                  : "w-[324px] h-[412px] p-6"
+                  ? "w-[330px] h-[396px] p-6"
+                  : "w-[392px] h-[468px] p-7"
               } ${
                 canConfigure
-                  ? "bg-[#131519] hover:bg-[#181B20] border-[#262A32] hover:border-[#00B8FC]/60 cursor-pointer"
-                  : "bg-[#101216] border-[#1F232B] cursor-not-allowed"
+                  ? "bg-[#14161B] hover:bg-[#191C23] border-[#22262E] hover:border-[#00B8FC]/60 cursor-pointer"
+                  : "bg-[#111318] border-[#1D2028] cursor-not-allowed"
               }`}
             >
-              {/* Top Meta: Name + Telemetry Icons */}
-              <div className="space-y-2 z-10">
-                <div className="flex items-center justify-between gap-2">
+              <div className="space-y-2.5 z-10">
+                <div className="flex items-center justify-between gap-3">
                   <h3
-                    className={`text-[15px] font-bold tracking-wide uppercase truncate ${
-                      canConfigure ? "text-white" : "text-[#9A9AA6]"
+                    className={`text-base font-bold tracking-[0.06em] uppercase truncate ${
+                      canConfigure ? "text-white" : "text-[#8E96A4]"
                     }`}
                   >
                     {dev.name.replace(/^Logitech\s+/i, "")}
                   </h3>
-                  {isG733Full ? (
-                    <span className="px-2 py-0.5 rounded-sm bg-[#00E676]/15 border border-[#00E676]/40 text-[10px] font-bold tracking-wider uppercase text-[#00E676] shrink-0">
-                      Fully Charged
-                    </span>
-                  ) : isG733Charging ? (
-                    <span className="px-2 py-0.5 rounded-sm bg-[#00E676]/15 border border-[#00E676]/40 text-[10px] font-bold tracking-wider uppercase text-[#00E676] shrink-0">
-                      Charging
-                    </span>
-                  ) : canConfigure ? (
-                    <span
-                      className="w-2 h-2 rounded-full shrink-0 bg-[#00E676]"
-                      title="Connected"
-                    />
-                  ) : (
-                    <span className="px-2 py-0.5 rounded-sm bg-[#181B20] border border-[#262A32] text-[10px] font-bold tracking-wider uppercase text-[#949BA6] shrink-0">
-                      Inactive
-                    </span>
-                  )}
+                  <span
+                    className={`text-[11px] font-semibold uppercase tracking-[0.1em] shrink-0 ${
+                      isG733Full || (isG733Charging && hasLiveG733Pct)
+                        ? "text-[#00E676]"
+                        : isG733Charging
+                          ? "text-[#9AA2AF]"
+                          : canConfigure
+                            ? "text-[#00B8FC]"
+                            : "text-[#6E7684]"
+                    }`}
+                  >
+                    {isG733Full
+                      ? "Full"
+                      : isG733Charging && hasLiveG733Pct
+                        ? "Charging"
+                        : isG733Charging
+                          ? "USB-C Plugged"
+                          : canConfigure
+                            ? "Active"
+                            : "Inactive"}
+                  </span>
                 </div>
 
-                {/* Telemetry Strip (matching official G HUB top-left icon row) */}
-                <div className="flex items-center gap-2.5 text-xs text-[#9A9AA6] min-h-[18px]">
+                <div className="flex items-center gap-3.5 text-[13px] text-[#8E96A4] min-h-[20px]">
                   {isG733 && (dev.online || isG733Charging) && (
-                    <span className="flex items-center gap-1 text-white font-medium">
+                    <span className="flex items-center gap-1.5 text-white font-semibold tabular-nums">
                       {isG733Full ? (
                         <BatteryFull className="w-4 h-4 text-[#00E676]" />
                       ) : isG733Charging ? (
@@ -203,7 +205,7 @@ export const HomeGrid = memo(function HomeGrid({
                       ) : pct !== null && pct <= 20 ? (
                         <BatteryLow className="w-4 h-4 text-[#FF4D6D]" />
                       ) : (
-                        <Battery className="w-4 h-4 text-[#D1D1DA]" />
+                        <Battery className="w-4 h-4 text-[#D5DAE2]" />
                       )}
                       <span>
                         {pct !== null
@@ -216,13 +218,13 @@ export const HomeGrid = memo(function HomeGrid({
                   )}
 
                   {isG403 && dev.online && status.g403.active_dpi && (
-                    <span className="text-[#D1D1DA] font-medium">
+                    <span className="text-[#E6E9EF] font-semibold tabular-nums">
                       {status.g403.active_dpi} DPI
                     </span>
                   )}
 
                   <span
-                    className="flex items-center gap-1 text-[#9A9AA6]"
+                    className="flex items-center gap-1.5 text-[#8E96A4]"
                     title={
                       dev.connection === "lightspeed"
                         ? "LIGHTSPEED Wireless"
@@ -233,31 +235,32 @@ export const HomeGrid = memo(function HomeGrid({
                       <Wifi
                         className="w-3.5 h-3.5"
                         style={{
-                          color: canConfigure ? "var(--ghub-accent)" : "#5C5C69",
+                          color: canConfigure
+                            ? "var(--ghub-accent)"
+                            : "#5C6370",
                         }}
                       />
                     ) : (
-                      <Usb className="w-3.5 h-3.5 text-[#9A9AA6]" />
+                      <Usb className="w-3.5 h-3.5 text-[#8E96A4]" />
                     )}
-                    <span className="text-[11px] uppercase tracking-wider">
+                    <span className="text-[11px] font-semibold uppercase tracking-[0.1em]">
                       {dev.connection === "lightspeed" ? "LIGHTSPEED" : "USB"}
                     </span>
                   </span>
                 </div>
               </div>
 
-              {/* Center Real Product Photo (zero CSS filter: for WebKitGTK safety) */}
               <div
-                className="relative flex-1 flex items-center justify-center my-2 overflow-hidden rounded-lg"
+                className="relative flex-1 flex items-center justify-center my-3 overflow-hidden"
                 style={
                   canConfigure
                     ? {
-                        background: `radial-gradient(circle at center, ${glowColor}1F 0%, transparent 66%)`,
+                        background: `radial-gradient(circle at center, ${glowColor}16 0%, transparent 64%)`,
                       }
                     : isG733Charging
                       ? {
                           background:
-                            "radial-gradient(circle at center, #00E67614 0%, transparent 64%)",
+                            "radial-gradient(circle at center, #00E67610 0%, transparent 62%)",
                         }
                       : undefined
                 }
@@ -268,36 +271,34 @@ export const HomeGrid = memo(function HomeGrid({
                   decoding="async"
                   draggable={false}
                   className={`${
-                    compact ? "w-[185px] h-[200px]" : "w-[220px] h-[240px]"
+                    compact ? "w-[220px] h-[230px]" : "w-[264px] h-[276px]"
                   } object-contain select-none transition-transform duration-200 ${
                     canConfigure
-                      ? "opacity-100 group-hover:scale-[1.04]"
+                      ? "opacity-100 group-hover:scale-[1.03]"
                       : isG733Charging
-                        ? "opacity-60"
-                        : "opacity-40"
+                        ? "opacity-55"
+                        : "opacity-35"
                   }`}
                 />
               </div>
 
-              {/* Subtle animated charging progress bar when G733 is charging */}
-              {isG733Charging && (
-                <div className="w-full h-1 rounded-full bg-[#1F1F28] overflow-hidden mb-2">
+              {isG733Charging && (hasLiveG733Pct || isG733Full) && (
+                <div className="w-full h-1 bg-[#22262E] overflow-hidden mb-3">
                   <div
                     className={`h-full ${
                       isG733Full ? "bg-[#00E676]" : "ghub-charging-bar"
-                    } ${pct === null && !isG733Full ? "opacity-65" : ""}`}
-                    style={{ width: `${isG733Full ? 100 : (pct ?? 100)}%` }}
+                    }`}
+                    style={{ width: `${isG733Full ? 100 : (pct ?? 0)}%` }}
                   />
                 </div>
               )}
 
-              {/* Bottom Bar: Status hint on left + G HUB quick action icons on right */}
-              <div className="flex items-center justify-between pt-1 z-10 min-h-[32px]">
+              <div className="flex items-center justify-between pt-3 border-t border-[#20242C] z-10 min-h-[40px]">
                 <span
-                  className={`text-[11px] truncate pr-2 ${
-                    isG733Charging && !canConfigure
+                  className={`text-xs truncate pr-3 ${
+                    isG733Charging && hasLiveG733Pct && !canConfigure
                       ? "text-[#00E676] font-medium"
-                      : "text-[#7E7E8A]"
+                      : "text-[#8E96A4]"
                   }`}
                 >
                   {isG733 ? (
@@ -306,23 +307,23 @@ export const HomeGrid = memo(function HomeGrid({
                     ) : isG733Charging ? (
                       inactiveChargingSummary
                     ) : (
-                      "Turn on device to configure"
+                      "Power on device to configure"
                     )
                   ) : isG403 ? (
                     canConfigure && status.g403.polling_rate_hz ? (
-                      `${status.g403.polling_rate_hz} Hz • Slot ${(status.g403.active_profile ?? 0) + 1}`
+                      `${status.g403.polling_rate_hz} Hz · Onboard Slot ${(status.g403.active_profile ?? 0) + 1}`
                     ) : (
-                      "Turn on device to configure"
+                      "Connect mouse to configure"
                     )
                   ) : canConfigure ? (
                     `${dev.vid}:${dev.pid}`
                   ) : (
-                    "Turn on device to configure"
+                    "Power on device to configure"
                   )}
                 </span>
 
                 {canConfigure && (
-                  <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="flex items-center gap-2 shrink-0">
                     {rgb && (
                       <button
                         type="button"
@@ -330,12 +331,14 @@ export const HomeGrid = memo(function HomeGrid({
                           e.stopPropagation();
                           onQuickToggleLed(dev);
                         }}
-                        title={ledOn ? "Turn LEDs Off" : "Turn LEDs On"}
-                        aria-label={ledOn ? "Turn LEDs Off" : "Turn LEDs On"}
-                        className={`w-9 h-9 rounded-md border flex items-center justify-center transition-colors cursor-pointer ${
+                        title={ledOn ? "Turn Lighting Off" : "Turn Lighting On"}
+                        aria-label={
+                          ledOn ? "Turn Lighting Off" : "Turn Lighting On"
+                        }
+                        className={`w-9 h-9 rounded-sm border flex items-center justify-center transition-colors cursor-pointer ${
                           ledOn
-                            ? "bg-[#00B8FC]/15 border-[#00B8FC]/45 text-[#00B8FC] hover:bg-[#00B8FC]/25"
-                            : "bg-[#181B20] border-[#262A32] text-[#949BA6] hover:text-white"
+                            ? "bg-[#00B8FC]/15 border-[#00B8FC]/50 text-[#00B8FC] hover:bg-[#00B8FC]/25"
+                            : "bg-[#1A1E26] border-[#2A2F3A] text-[#9AA2AF] hover:text-white"
                         }`}
                       >
                         {ledOn ? (
@@ -353,9 +356,9 @@ export const HomeGrid = memo(function HomeGrid({
                       }}
                       title={`Configure ${dev.name}`}
                       aria-label={`Configure ${dev.name}`}
-                      className="w-9 h-9 rounded-md bg-[#181B20] hover:bg-[#20242C] border border-[#262A32] text-[#D5DAE2] hover:text-white flex items-center justify-center transition-colors cursor-pointer"
+                      className="w-9 h-9 rounded-sm bg-[#1A1E26] hover:bg-[#232833] border border-[#2A2F3A] text-[#D5DAE2] hover:text-white flex items-center justify-center transition-colors cursor-pointer"
                     >
-                      <SlidersHorizontal className="w-3.5 h-3.5" />
+                      <SlidersHorizontal className="w-4 h-4" />
                     </button>
                   </div>
                 )}
