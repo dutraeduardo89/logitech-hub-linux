@@ -94,6 +94,7 @@ impl BatteryCalibrationStore {
     }
 
     /// Returns the persisted battery `%` if recorded within `max_age_secs` of `now_epoch_secs`.
+    #[allow(dead_code)]
     pub fn recent_battery_seed(&self, now_epoch_secs: u64, max_age_secs: u64) -> Option<u8> {
         let pct = self.last_battery_pct?;
         let ts = self.last_battery_epoch_secs?;

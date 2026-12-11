@@ -63,7 +63,13 @@ pub fn format_g733_line(state: &TrayState) -> String {
         Some(pct) => format!("G733: {pct}% ({charging})"),
         None => format!("G733: {charging}"),
     };
-    if let Some(mins) = g733.battery.estimated_minutes {
+    if let Some(mins) = if g733.battery.charging == ChargingState::Charging {
+        g733.battery
+            .estimated_charge_minutes
+            .or(g733.battery.estimated_minutes)
+    } else {
+        g733.battery.estimated_minutes
+    } {
         let hours = mins / 60;
         let rem_mins = mins % 60;
         let suffix = if g733.battery.charging == ChargingState::Charging {
@@ -356,6 +362,7 @@ mod tests {
                         percentage: Some(82),
                         charging: ChargingState::Discharging,
                         estimated_minutes: Some(840),
+                        estimated_charge_minutes: None,
                     },
                     ..Default::default()
                 },

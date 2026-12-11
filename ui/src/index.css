@@ -21,9 +21,10 @@
     height: 100%;
     width: 100%;
     margin: 0;
-    background-color: #08080a;
-    color: #ffffff;
+    background-color: #0e0f12;
+    color: #f3f5f8;
     user-select: none;
+    -webkit-font-smoothing: antialiased;
   }
 
   input[type="text"],
@@ -32,40 +33,38 @@
   }
 }
 
-/* Custom sleek dark scrollbar */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #0d0d11;
+  background: #0e0f12;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #2a2a34;
-  border-radius: 3px;
+  background: #282c34;
+  border-radius: 2px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #3d3d4a;
+  background: #3a404c;
 }
 
-/* G HUB style range slider */
 input[type="range"].ghub-range {
   -webkit-appearance: none;
   appearance: none;
   height: 4px;
-  border-radius: 9999px;
-  background: #26262e;
+  border-radius: 2px;
+  background: #282c34;
   outline: none;
 }
 
 input[type="range"].ghub-range::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
-  width: 14px;
-  height: 14px;
+  width: 16px;
+  height: 16px;
   border-radius: 50%;
   background: var(--ghub-accent);
   border: 2px solid #ffffff;
@@ -74,14 +73,13 @@ input[type="range"].ghub-range::-webkit-slider-thumb {
 }
 
 input[type="range"].ghub-range::-webkit-slider-thumb:hover {
-  transform: scale(1.15);
+  transform: scale(1.12);
 }
 
-/* Lightweight animations (software-compositing safe; zero blur/backdrop filters) */
 @keyframes ghub-fade-up {
   from {
     opacity: 0;
-    transform: translateY(6px);
+    transform: translateY(4px);
   }
   to {
     opacity: 1;
@@ -111,7 +109,7 @@ input[type="range"].ghub-range::-webkit-slider-thumb:hover {
 }
 
 .animate-ghub-view {
-  animation: ghub-fade-up 180ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  animation: ghub-fade-up 150ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
 }
 
 .animate-ghub-splash-bar {
@@ -121,11 +119,11 @@ input[type="range"].ghub-range::-webkit-slider-thumb:hover {
 .ghub-charging-bar {
   background-image: linear-gradient(
     90deg,
-    #00c864 0%,
+    #00b860 0%,
     #00e676 35%,
     #69ffb4 50%,
     #00e676 65%,
-    #00c864 100%
+    #00b860 100%
   );
   background-size: 200% 100%;
   animation: ghub-charge-shimmer 2.2s linear infinite;
@@ -137,4 +135,16 @@ input[type="range"].ghub-range::-webkit-slider-thumb:hover {
   .ghub-charging-bar {
     animation: none;
   }
+}
+
+/* Clean numeric inputs without native browser arrows */
+input[type="number"].no-spinner::-webkit-inner-spin-button,
+input[type="number"].no-spinner::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+input[type="number"].no-spinner {
+  -moz-appearance: textfield;
+  appearance: textfield;
 }

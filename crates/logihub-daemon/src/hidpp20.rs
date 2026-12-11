@@ -18,8 +18,7 @@ use logihub_core::error::LogiHubError;
 use logihub_core::models::{ButtonMapping, RgbConfig, RgbEffect, validate_button_action};
 use tracing::{debug, trace, warn};
 
-use crate::g733::build_g733_led_params_with_brightness;
-use crate::hid_actor::{HidActorHandle, HidppRawTransport, HidppTarget};
+use crate::hid_actor::{G403AsyncEvent, HidActorHandle, HidppRawTransport, HidppTarget};
 use crate::rgb::{normalize_rgb_config, parse_hex_color, scale_rgb_brightness, speed_to_period_ms};
 
 /// Logitech USB vendor ID.
@@ -286,9 +285,27 @@ pub fn decode_response_frame(
     Ok(Some(frame))
 }
 
+/// Parses a spontaneous G403 HERO HID++ 2.0 notification frame.
+///
+/// Physical DPI button presses emit `OnboardProfiles` (`0x8100`) `currentDPIIndexChanged`
+/// (`fn = 1`, `sw_id = 0` -> `0x10`) carrying the new 0-based DPI stage index in byte 4.
+pub fn parse_g403_async_frame(buf: &[u8], onboard_feat_idx: u8) -> Option<G403AsyncEvent> {
+    if buf.len() >= 5
+        && buf[0] == HIDPP_LONG_REPORT_ID
+        && buf[2] == onboard_feat_idx
+        && buf[3] == 0x10
+        && buf[4] < 5
+    {
+        return Some(G403AsyncEvent::DpiStageChanged(buf[4]));
+    }
+    None
+}
+
 /// Persistent `/dev/hidraw` (`hidapi`) raw HID++ 2.0 transport owned by the actor thread.
 pub struct HidapiRawTransport {
     devices: HashMap<HidppTarget, HidDevice>,
+    onboard_feature_idx: HashMap<HidppTarget, u8>,
+    pending_events: Vec<G403AsyncEvent>,
 }
 
 impl HidapiRawTransport {
@@ -296,6 +313,8 @@ impl HidapiRawTransport {
     pub fn new() -> Self {
         Self {
             devices: HashMap::new(),
+            onboard_feature_idx: HashMap::new(),
+            pending_events: Vec::new(),
         }
     }
 
@@ -368,6 +387,12 @@ impl HidppRawTransport for HidapiRawTransport {
         params: &[u8],
     ) -> Result<[u8; HIDPP_LONG_LEN], LogiHubError> {
         let frame = encode_frame(target.device_index, feature_idx, fn_sw, params)?;
+        let g403_onboard_idx = self
+            .onboard_feature_idx
+            .get(&target)
+            .copied()
+            .unwrap_or(0x0f);
+        let mut buffered_events = Vec::new();
         let dev = self.get_or_open(&target)?;
 
         if let Err(short_err) = dev.write(frame.as_bytes()) {
@@ -392,6 +417,7 @@ impl HidppRawTransport for HidapiRawTransport {
             let n = match dev.read_timeout(&mut buf, READ_TIMEOUT_MS) {
                 Ok(n) => n,
                 Err(err) => {
+                    self.pending_events.extend(buffered_events);
                     self.devices.remove(&target);
                     return Err(LogiHubError::Hardware(format!("HID++ read failed: {err}")));
                 }
@@ -401,31 +427,82 @@ impl HidppRawTransport for HidapiRawTransport {
                 continue;
             }
             match decode_response_frame(&buf[..n], target.device_index, feature_idx, fn_sw) {
-                Ok(Some(resp)) => return Ok(resp),
-                Ok(None) => continue,
+                Ok(Some(resp)) => {
+                    self.pending_events.extend(buffered_events);
+                    if feature_idx == FEATURE_ROOT_INDEX
+                        && (fn_sw >> 4) == 0
+                        && params.len() >= 2
+                        && u16::from_be_bytes([params[0], params[1]]) == FEATURE_ONBOARD_PROFILES
+                        && resp[4] != 0
+                    {
+                        self.onboard_feature_idx.insert(target, resp[4]);
+                    }
+                    return Ok(resp);
+                }
+                Ok(None) => {
+                    if target.vendor_id == 0x046d
+                        && target.product_id == 0xc08f
+                        && let Some(ev) = parse_g403_async_frame(&buf[..n], g403_onboard_idx)
+                    {
+                        buffered_events.push(ev);
+                    }
+                    continue;
+                }
                 Err(err) => {
+                    self.pending_events.extend(buffered_events);
                     if is_hidpp_invalid_feature_error(&err) {
                         warn!("HID++ 0x05 error received; invalidating raw handle");
                         self.devices.remove(&target);
+                        self.onboard_feature_idx.remove(&target);
                     }
                     return Err(err);
                 }
             }
         }
 
+        self.pending_events.extend(buffered_events);
         self.devices.remove(&target);
+        self.onboard_feature_idx.remove(&target);
         Err(LogiHubError::Hardware(
             "timed out waiting for HID++ 2.0 response".into(),
         ))
+    }
+
+    fn drain_async_events(&mut self) -> Vec<G403AsyncEvent> {
+        let mut events = std::mem::take(&mut self.pending_events);
+        for (target, dev) in &self.devices {
+            if target.vendor_id != 0x046d || target.product_id != 0xc08f {
+                continue;
+            }
+            let idx = self
+                .onboard_feature_idx
+                .get(target)
+                .copied()
+                .unwrap_or(0x0f);
+            for _ in 0..16 {
+                let mut buf = [0u8; HIDPP_LONG_LEN];
+                match dev.read_timeout(&mut buf, 0) {
+                    Ok(n) if n > 0 => {
+                        if let Some(ev) = parse_g403_async_frame(&buf[..n], idx) {
+                            events.push(ev);
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+        events
     }
 
     fn invalidate(&mut self, target: Option<HidppTarget>) {
         match target {
             Some(t) => {
                 self.devices.remove(&t);
+                self.onboard_feature_idx.remove(&t);
             }
             None => {
                 self.devices.clear();
+                self.onboard_feature_idx.clear();
             }
         }
     }
@@ -596,27 +673,33 @@ pub fn rate_hz_to_ms(rate_hz: u16) -> Result<u8, LogiHubError> {
 }
 
 /// Descriptor returned by `OnboardProfiles::getOnboardProfilesDesc` (`0x8100` fn `0`).
+///
+/// Field offsets match the Logitech HID++ 2.0 `hidpp20_onboard_profiles_info` layout
+/// (`memory_model`, `profile_format`, `macro_format`, `profile_count`, `profile_count_oob`,
+/// `button_count`, `sector_count`, `sector_size` BE, `mechanical_layout`, `various_info`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub struct OnboardProfilesDesc {
-    /// Device memory model ID.
+    /// Device memory model ID (`resp[4]`).
     pub memory_model_id: u8,
-    /// Onboard profile binary format version/ID.
+    /// Onboard profile binary format version/ID (`resp[5]`).
     pub profile_format_id: u8,
-    /// Onboard macro format ID.
+    /// Onboard macro format ID (`resp[6]`).
     pub macro_format_id: u8,
-    /// Generic feature flags.
-    pub generic_flags: u8,
-    /// Size of each onboard memory sector in bytes.
-    pub sector_size: u16,
-    /// Total number of onboard flash sectors.
-    pub sector_count: u8,
-    /// Maximum number of onboard profile slots.
+    /// Maximum number of onboard profile slots (`resp[7]`).
     pub profile_count: u8,
-    /// Number of physical mouse buttons.
+    /// Number of out-of-box ROM profile slots (`resp[8]`).
+    pub profile_count_oob: u8,
+    /// Number of physical mouse buttons (`resp[9]`).
     pub button_count: u8,
-    /// Number of onboard LED zones.
-    pub led_count: u8,
+    /// Total number of onboard flash sectors (`resp[10]`).
+    pub sector_count: u8,
+    /// Size of each onboard memory sector in bytes (`resp[11..13]` BE).
+    pub sector_size: u16,
+    /// Mechanical layout flags (`resp[13]`).
+    pub mechanical_layout: u8,
+    /// Various onboard profile flags (`resp[14]`).
+    pub various_info: u8,
 }
 
 /// Execution mode for `OnboardProfiles` (`0x8100`).
@@ -658,10 +741,14 @@ pub const HIDPP20_BUTTON_HID_TYPE_NOOP: u8 = 0x00;
 pub const HIDPP20_BUTTON_HID_TYPE_MOUSE: u8 = 0x01;
 /// HID++ 2.0 `0x8100` device-special action category (`HIDPP20_BUTTON_SPECIAL`).
 pub const HIDPP20_BUTTON_SPECIAL: u8 = 0x90;
-/// HID++ 2.0 `0x8100` special subtype for DPI cycle up (`HIDPP20_BUTTON_SPECIAL_NEXT_DPI`).
-pub const HIDPP20_BUTTON_SPECIAL_NEXT_DPI: u8 = 0x03;
+/// HID++ 2.0 `0x8100` special subtype for DPI up (`HIDPP20_BUTTON_SPECIAL_DPI_UP`).
+pub const HIDPP20_BUTTON_SPECIAL_DPI_UP: u8 = 0x03;
 /// HID++ 2.0 `0x8100` special subtype for DPI cycle down (`HIDPP20_BUTTON_SPECIAL_PREV_DPI`).
 pub const HIDPP20_BUTTON_SPECIAL_PREV_DPI: u8 = 0x04;
+/// HID++ 2.0 `0x8100` special subtype for DPI cycle up (`HIDPP20_BUTTON_SPECIAL_NEXT_DPI` on G403 HERO).
+pub const HIDPP20_BUTTON_SPECIAL_NEXT_DPI: u8 = 0x05;
+/// HID++ 2.0 `0x8100` alternate special subtype for DPI cycle down.
+pub const HIDPP20_BUTTON_SPECIAL_CYCLE_DOWN: u8 = 0x06;
 /// Legacy `0x8100` disabled button marker (`HIDPP20_BUTTON_DISABLED`).
 pub const HIDPP20_BUTTON_DISABLED: u8 = 0xFF;
 
@@ -686,7 +773,7 @@ pub fn crc16_ccitt(data: &[u8]) -> u16 {
 
 /// Validates and encodes a canonical button action into its 4-byte `0x8100` onboard binding.
 ///
-/// Mouse button masks (`button 1`..`button 5`) are encoded as a little-endian `u16` bitmask
+/// Mouse button masks (`button 1`..`button 5`) are encoded as a big-endian `u16` bitmask
 /// `1 << (btn - 1)` at bytes `2..4` under `[0x80, 0x01, ..]`. Disabled bindings emit
 /// `[0x80, 0x00, 0x00, 0x00]` rather than `[0x00, ..]` so firmware never misreads them as macros.
 pub fn encode_onboard_button_binding(action: &str) -> Result<[u8; 4], LogiHubError> {
@@ -718,12 +805,12 @@ pub fn encode_onboard_button_binding(action: &str) -> Result<[u8; 4], LogiHubErr
                     LogiHubError::Unsupported(format!("unsupported button action '{action}'"))
                 })?;
             let mask = 1u16 << (num - 1);
-            let [lo, hi] = mask.to_le_bytes();
+            let [hi, lo] = mask.to_be_bytes();
             Ok([
                 HIDPP20_BUTTON_HID_TYPE,
                 HIDPP20_BUTTON_HID_TYPE_MOUSE,
-                lo,
                 hi,
+                lo,
             ])
         }
     }
@@ -737,10 +824,10 @@ pub fn decode_onboard_button_binding(raw: [u8; 4]) -> String {
         [
             HIDPP20_BUTTON_HID_TYPE,
             HIDPP20_BUTTON_HID_TYPE_MOUSE,
-            lo,
             hi,
+            lo,
         ] => {
-            let mask = u16::from_le_bytes([lo, hi]);
+            let mask = u16::from_be_bytes([hi, lo]);
             if mask != 0 && mask.is_power_of_two() {
                 format!("button {}", mask.trailing_zeros() + 1)
             } else {
@@ -749,13 +836,13 @@ pub fn decode_onboard_button_binding(raw: [u8; 4]) -> String {
         }
         [
             HIDPP20_BUTTON_SPECIAL,
-            HIDPP20_BUTTON_SPECIAL_NEXT_DPI,
+            HIDPP20_BUTTON_SPECIAL_NEXT_DPI | HIDPP20_BUTTON_SPECIAL_DPI_UP,
             _,
             _,
         ] => "dpi_cycle_up".to_string(),
         [
             HIDPP20_BUTTON_SPECIAL,
-            HIDPP20_BUTTON_SPECIAL_PREV_DPI,
+            HIDPP20_BUTTON_SPECIAL_PREV_DPI | HIDPP20_BUTTON_SPECIAL_CYCLE_DOWN,
             _,
             _,
         ] => "dpi_cycle_down".to_string(),
@@ -829,6 +916,7 @@ pub struct HidppClient<T: HidppAsyncTransport> {
     transport: T,
     software_id: u8,
     feature_cache: HashMap<u16, Option<FeatureDescriptor>>,
+    color_led_effects_cache: HashMap<u8, Vec<(u8, u16)>>,
 }
 
 impl<T: HidppAsyncTransport> HidppClient<T> {
@@ -839,12 +927,14 @@ impl<T: HidppAsyncTransport> HidppClient<T> {
             transport,
             software_id: DEFAULT_SOFTWARE_ID,
             feature_cache: HashMap::new(),
+            color_led_effects_cache: HashMap::new(),
         }
     }
 
     /// Clears all cached `IRoot` feature indices.
     pub fn invalidate_cache(&mut self) {
         self.feature_cache.clear();
+        self.color_led_effects_cache.clear();
     }
 
     /// Resolves and caches a HID++ 2.0 feature index via `IRoot` (`0x0000`, fn `0`).
@@ -1026,8 +1116,25 @@ impl<T: HidppAsyncTransport> HidppClient<T> {
         };
 
         if self.resolve_feature(FEATURE_RGB_EFFECTS).await.is_ok() {
-            self.set_rgb_8071(&normalized, effect, primary_rgb, secondary_rgb)
+            match self
+                .set_rgb_8071(&normalized, effect, primary_rgb, secondary_rgb)
                 .await
+            {
+                Ok(()) => Ok(()),
+                Err(err) if is_hidpp_unsupported_fn_error(&err) => {
+                    if self
+                        .resolve_feature(FEATURE_COLOR_LED_EFFECTS)
+                        .await
+                        .is_ok()
+                    {
+                        self.set_rgb_8070(&normalized, effect, primary_rgb, secondary_rgb)
+                            .await
+                    } else {
+                        Err(err)
+                    }
+                }
+                Err(err) => Err(err),
+            }
         } else if self
             .resolve_feature(FEATURE_COLOR_LED_EFFECTS)
             .await
@@ -1054,23 +1161,74 @@ impl<T: HidppAsyncTransport> HidppClient<T> {
             .await?;
         let zones = info[6].clamp(1, 2);
 
-        // Request software lighting control best-effort (`fn 5`); ignore if unsupported.
-        let _ = self
+        // Request software lighting control (`fn 5`) before applying cluster effects.
+        // Fall back to `[0x01]` on invalid-argument (`0x02`/`0x03`) and ignore only when
+        // `fn 5` itself is unsupported (`0x06`/`0x08`); surface all other protocol errors.
+        if let Err(err) = self
             .call_feature(FEATURE_RGB_EFFECTS, 5, &[0x01, 0x01])
-            .await;
+            .await
+        {
+            if is_hidpp_invalid_argument_error(&err) {
+                if let Err(err2) = self.call_feature(FEATURE_RGB_EFFECTS, 5, &[0x01]).await
+                    && !is_hidpp_unsupported_fn_error(&err2)
+                {
+                    return Err(err2);
+                }
+            } else if !is_hidpp_unsupported_fn_error(&err) {
+                return Err(err);
+            }
+        }
 
         for zone in 0..zones {
             let zone_rgb = if zone == 1 { secondary } else { primary };
-            let params = build_8071_cluster_effect_params(
+            let mut params = build_8071_cluster_effect_params(
                 zone,
                 effect,
                 zone_rgb,
                 config.speed,
                 config.brightness,
             );
-            self.call_feature(FEATURE_RGB_EFFECTS, 1, &params).await?;
+            if let Err(err) = self.call_feature(FEATURE_RGB_EFFECTS, 1, &params).await {
+                if is_hidpp_invalid_argument_error(&err) {
+                    params[12] = 0x00;
+                    self.call_feature(FEATURE_RGB_EFFECTS, 1, &params).await?;
+                } else {
+                    return Err(err);
+                }
+            }
         }
         Ok(())
+    }
+
+    async fn resolve_8070_effect_index(&mut self, zone: u8, effect: RgbEffect) -> u8 {
+        if effect == RgbEffect::Off {
+            return 0x00;
+        }
+        if !self.color_led_effects_cache.contains_key(&zone)
+            && let Ok(zinfo) = self
+                .call_feature(FEATURE_COLOR_LED_EFFECTS, 1, &[zone])
+                .await
+        {
+            let count = zinfo[7].min(16);
+            let mut table = Vec::with_capacity(usize::from(count));
+            for idx in 0..count {
+                if let Ok(einfo) = self
+                    .call_feature(FEATURE_COLOR_LED_EFFECTS, 2, &[zone, idx])
+                    .await
+                {
+                    let effect_id = u16::from_be_bytes([einfo[6], einfo[7]]);
+                    table.push((idx, effect_id));
+                }
+            }
+            if !table.is_empty() {
+                self.color_led_effects_cache.insert(zone, table);
+            }
+        }
+
+        if let Some(table) = self.color_led_effects_cache.get(&zone) {
+            return resolve_8070_effect_index_from_table(table, effect);
+        }
+        default_8070_effect_index(effect)
     }
 
     async fn set_rgb_8070(
@@ -1083,23 +1241,37 @@ impl<T: HidppAsyncTransport> HidppClient<T> {
         let info = self.call_feature(FEATURE_COLOR_LED_EFFECTS, 0, &[]).await?;
         let zones = info[4].clamp(1, 2);
 
+        // Request software control (`fn 8`) best-effort; ignore only unsupported function IDs.
+        if let Err(err) = self
+            .call_feature(FEATURE_COLOR_LED_EFFECTS, 8, &[0x01])
+            .await
+            && !is_hidpp_unsupported_fn_error(&err)
+        {
+            return Err(err);
+        }
+
         for zone in 0..zones {
             let zone_rgb = if zone == 1 { secondary } else { primary };
-            let mut params = build_g733_led_params_with_brightness(
+            let eff_idx = self.resolve_8070_effect_index(zone, effect).await;
+            let mut params = build_8070_effect_params(
                 zone,
+                eff_idx,
                 effect,
                 zone_rgb,
                 config.speed,
                 config.brightness,
             );
-            if self
+            if let Err(err) = self
                 .call_feature(FEATURE_COLOR_LED_EFFECTS, 3, &params)
                 .await
-                .is_err()
             {
-                params[12] = 0x00;
-                self.call_feature(FEATURE_COLOR_LED_EFFECTS, 3, &params)
-                    .await?;
+                if is_hidpp_invalid_argument_error(&err) {
+                    params[12] = 0x00;
+                    self.call_feature(FEATURE_COLOR_LED_EFFECTS, 3, &params)
+                        .await?;
+                } else {
+                    return Err(err);
+                }
             }
         }
         Ok(())
@@ -1112,12 +1284,13 @@ impl<T: HidppAsyncTransport> HidppClient<T> {
             memory_model_id: resp[4],
             profile_format_id: resp[5],
             macro_format_id: resp[6],
-            generic_flags: resp[7],
-            sector_size: u16::from_be_bytes([resp[8], resp[9]]),
+            profile_count: resp[7],
+            profile_count_oob: resp[8],
+            button_count: resp[9],
             sector_count: resp[10],
-            profile_count: resp[11],
-            button_count: resp[12],
-            led_count: resp[13],
+            sector_size: u16::from_be_bytes([resp[11], resp[12]]),
+            mechanical_layout: resp[13],
+            various_info: resp[14],
         })
     }
 
@@ -1352,6 +1525,12 @@ impl<T: HidppAsyncTransport> HidppClient<T> {
         }
 
         let active_sector = self.get_active_profile_sector().await?;
+        if active_sector == 0x0000 {
+            return Err(LogiHubError::Unsupported(
+                "device is in host mode or has no active 0x8100 onboard profile sector (0x0000)"
+                    .into(),
+            ));
+        }
         let sector = self
             .read_onboard_sector(active_sector, usize::from(desc.sector_size))
             .await?;
@@ -1391,6 +1570,12 @@ impl<T: HidppAsyncTransport> HidppClient<T> {
 
         let desc = self.get_onboard_profiles_desc().await?;
         let active_sector = self.get_active_profile_sector().await?;
+        if active_sector == 0x0000 {
+            return Err(LogiHubError::Unsupported(
+                "device is in host mode or has no active 0x8100 onboard profile sector (0x0000)"
+                    .into(),
+            ));
+        }
         let mut sector = self
             .read_onboard_sector(active_sector, usize::from(desc.sector_size))
             .await?;
@@ -1403,7 +1588,25 @@ impl<T: HidppAsyncTransport> HidppClient<T> {
     }
 }
 
+fn is_hidpp_invalid_argument_error(err: &LogiHubError) -> bool {
+    matches!(err, LogiHubError::Hardware(msg) if msg.contains("error 0x02") || msg.contains("error 0x03"))
+}
+
+fn is_hidpp_unsupported_fn_error(err: &LogiHubError) -> bool {
+    matches!(err, LogiHubError::Unsupported(_))
+        || matches!(err, LogiHubError::Hardware(msg) if msg.contains("error 0x06") || msg.contains("error 0x08"))
+}
+
 /// Builds the 16-byte parameter payload for HID++ `0x8071` `setClusterEffect` (`fn 1`).
+///
+/// Byte offsets follow `libratbag`'s Logitech HID++ 2.0 `0x8071` specification across both zones
+/// (`0` = logo, `1` = scroll wheel):
+/// - `Off` (`0x00`): `params[1] = 0x00`, zeroed effect bytes.
+/// - `Fixed` (`0x01`): `params[1] = 0x01`, `params[2..5] = [R, G, B]` scaled by brightness.
+/// - `Breathing` (`0x02`): `params[1] = 0x02`, `params[2..5] = [R, G, B]`, `params[5..7] = period_ms` BE,
+///   `params[7] = 0x00` (waveform), `params[8] = brightness` (`1..=100`).
+/// - `Color Cycle` (`0x03`): `params[1] = 0x03`, `params[2..7] = [0; 5]` padding,
+///   `params[7..9] = period_ms` BE, `params[9] = brightness` (`1..=100`).
 pub fn build_8071_cluster_effect_params(
     cluster: u8,
     effect: RgbEffect,
@@ -1417,6 +1620,7 @@ pub fn build_8071_cluster_effect_params(
     let clamped_bright = brightness.min(100);
     if clamped_bright == 0 || effect == RgbEffect::Off {
         params[1] = 0x00;
+        params[12] = 0x01;
         return params;
     }
 
@@ -1435,21 +1639,100 @@ pub fn build_8071_cluster_effect_params(
         }
         RgbEffect::Breathing => {
             params[1] = 0x02;
-            params[2] = scaled.0;
-            params[3] = scaled.1;
-            params[4] = scaled.2;
+            params[2] = rgb.0;
+            params[3] = rgb.1;
+            params[4] = rgb.2;
             params[5] = p_hi;
             params[6] = p_lo;
-            params[7] = clamped_bright.clamp(1, 100);
+            params[7] = 0x00; // waveform = 0x00 (smooth sine pulse)
+            params[8] = clamped_bright.clamp(1, 100);
         }
         RgbEffect::Cycle => {
             params[1] = 0x03;
-            params[5] = p_hi;
-            params[6] = p_lo;
-            params[7] = clamped_bright.clamp(1, 100);
+            // params[2..7] remain 0x00 (5 padding bytes before period_ms BE)
+            params[7] = p_hi;
+            params[8] = p_lo;
+            params[9] = clamped_bright.clamp(1, 100);
         }
     }
 
+    params[12] = 0x01;
+    params
+}
+
+/// Default `0x8070` effect index when a device does not expose an effect table.
+pub fn default_8070_effect_index(effect: RgbEffect) -> u8 {
+    match effect {
+        RgbEffect::Off => 0x00,
+        RgbEffect::Fixed | RgbEffect::BatteryReactive => 0x01,
+        RgbEffect::Breathing => 0x02,
+        RgbEffect::Cycle => 0x03,
+    }
+}
+
+/// Resolves the firmware `eff_idx` for `effect` from a `0x8070 fn 2` `(index, effect_id)` table.
+///
+/// On Logitech G403 HERO (`046d:c08f`), `0x8070` v4 maps `0x0003` (Color Cycle) to index `2`
+/// and `0x000A` (Breathing) to index `3` — inverted relative to G733.
+pub fn resolve_8070_effect_index_from_table(table: &[(u8, u16)], effect: RgbEffect) -> u8 {
+    let matched = table.iter().find_map(|&(idx, effect_id)| match effect {
+        RgbEffect::Off if effect_id == 0x0000 => Some(idx),
+        RgbEffect::Fixed | RgbEffect::BatteryReactive if effect_id == 0x0001 => Some(idx),
+        RgbEffect::Cycle if effect_id == 0x0003 => Some(idx),
+        RgbEffect::Breathing if effect_id == 0x000A || effect_id == 0x0002 => Some(idx),
+        _ => None,
+    });
+    matched.unwrap_or_else(|| default_8070_effect_index(effect))
+}
+
+/// Builds the 16-byte `0x8070` `setZoneEffect` (`fn 3`) payload using a resolved `effect_idx`.
+pub fn build_8070_effect_params(
+    zone: u8,
+    effect_idx: u8,
+    effect: RgbEffect,
+    rgb: (u8, u8, u8),
+    speed: u8,
+    brightness: u8,
+) -> [u8; 16] {
+    let mut params = [0u8; 16];
+    params[0] = zone;
+    let clamped_bright = brightness.min(100);
+    if clamped_bright == 0 || effect == RgbEffect::Off {
+        params[1] = 0x00;
+        params[12] = 0x01;
+        return params;
+    }
+
+    let [p_hi, p_lo] = speed_to_period_ms(speed).to_be_bytes();
+    let scaled = scale_rgb_brightness(rgb, clamped_bright);
+
+    match effect {
+        RgbEffect::Off => {
+            params[1] = 0x00;
+        }
+        RgbEffect::Fixed | RgbEffect::BatteryReactive => {
+            params[1] = effect_idx;
+            params[2] = scaled.0;
+            params[3] = scaled.1;
+            params[4] = scaled.2;
+        }
+        RgbEffect::Breathing => {
+            params[1] = effect_idx;
+            params[2] = rgb.0;
+            params[3] = rgb.1;
+            params[4] = rgb.2;
+            params[5] = p_hi;
+            params[6] = p_lo;
+            params[7] = 0x00;
+            params[8] = clamped_bright.clamp(1, 100);
+        }
+        RgbEffect::Cycle => {
+            params[1] = effect_idx;
+            params[7] = p_hi;
+            params[8] = p_lo;
+            params[9] = clamped_bright.clamp(1, 100);
+        }
+    }
     params[12] = 0x01;
     params
 }
@@ -1701,6 +1984,7 @@ mod tests {
         t2.push_frame(0x00, 0x0a, &[0x00, 0x00, 0x00]); // 0x8071 missing
         t2.push_frame(0x00, 0x0a, &[0x08, 0x00, 0x00]); // 0x8070 -> 0x08
         t2.push_frame(0x08, 0x0a, &[0x01]); // 1 zone
+        t2.push_frame(0x08, 0x8a, &[]); // setSwControl
         t2.push_frame(0x08, 0x3a, &[]); // setZoneEffect Off
 
         let mut c2 = HidppClient::new(t2.clone(), G403_HIDPP_TARGET);
@@ -1711,16 +1995,16 @@ mod tests {
         .await
         .unwrap();
         let reqs2 = t2.requests();
-        assert_eq!(reqs2[3].1, 0x08);
-        assert_eq!(reqs2[3].3[1], 0x00);
+        assert_eq!(reqs2[4].1, 0x08);
+        assert_eq!(reqs2[4].3[1], 0x00);
     }
 
     #[tokio::test]
     async fn onboard_profiles_lists_slots_selects_profile_and_reads_writes_memory() {
         let transport = MockHidppTransport::new();
         transport.push_frame(0x00, 0x0a, &[0x0A, 0x00, 0x00]); // 0x8100 -> 0x0A
-        // getOnboardProfilesDesc: 3 profiles, 6 buttons, 256-byte sectors
-        transport.push_frame(0x0A, 0x0a, &[1, 1, 1, 0, 0x01, 0x00, 4, 3, 6, 2]);
+        // getOnboardProfilesDesc: 3 profiles, 1 oob, 6 buttons, 4 sectors, 256-byte sectors
+        transport.push_frame(0x0A, 0x0a, &[1, 1, 1, 3, 1, 6, 4, 0x01, 0x00, 0, 2]);
         // getActiveProfile -> sector 0x0001
         transport.push_frame(0x0A, 0x4a, &[0x00, 0x01]);
         // memoryRead(0x0000, 0x0000) directory:
@@ -1798,15 +2082,15 @@ mod tests {
 
         assert_eq!(
             encode_onboard_button_binding("button 1").unwrap(),
-            [0x80, 0x01, 0x01, 0x00]
+            [0x80, 0x01, 0x00, 0x01]
         );
         assert_eq!(
             encode_onboard_button_binding("Button 5").unwrap(),
-            [0x80, 0x01, 0x10, 0x00]
+            [0x80, 0x01, 0x00, 0x10]
         );
         assert_eq!(
             encode_onboard_button_binding("dpi_cycle_up").unwrap(),
-            [0x90, 0x03, 0x00, 0x00]
+            [0x90, 0x05, 0x00, 0x00]
         );
         assert_eq!(
             encode_onboard_button_binding("resolution-cycle-down").unwrap(),
@@ -1818,12 +2102,16 @@ mod tests {
         );
 
         assert_eq!(
-            decode_onboard_button_binding([0x80, 0x01, 0x01, 0x00]),
+            decode_onboard_button_binding([0x80, 0x01, 0x00, 0x01]),
             "button 1"
         );
         assert_eq!(
-            decode_onboard_button_binding([0x80, 0x01, 0x10, 0x00]),
+            decode_onboard_button_binding([0x80, 0x01, 0x00, 0x10]),
             "button 5"
+        );
+        assert_eq!(
+            decode_onboard_button_binding([0x90, 0x05, 0x00, 0x00]),
+            "dpi_cycle_up"
         );
         assert_eq!(
             decode_onboard_button_binding([0x90, 0x03, 0x00, 0x00]),
@@ -1854,18 +2142,18 @@ mod tests {
     #[test]
     fn patch_onboard_buttons_enforces_crc_bounds_and_noop_diff() {
         let defaults = [
-            [0x80, 0x01, 0x01, 0x00],
-            [0x80, 0x01, 0x02, 0x00],
-            [0x80, 0x01, 0x04, 0x00],
-            [0x80, 0x01, 0x08, 0x00],
-            [0x80, 0x01, 0x10, 0x00],
-            [0x90, 0x03, 0x00, 0x00],
+            [0x80, 0x01, 0x00, 0x01],
+            [0x80, 0x01, 0x00, 0x02],
+            [0x80, 0x01, 0x00, 0x04],
+            [0x80, 0x01, 0x00, 0x08],
+            [0x80, 0x01, 0x00, 0x10],
+            [0x90, 0x05, 0x00, 0x00],
         ];
         let mut sector = build_valid_sector(64, &defaults);
 
         // No-op returns Ok(false)
         assert!(
-            !patch_onboard_buttons_in_sector(&mut sector, 6, &[(5, [0x90, 0x03, 0x00, 0x00])])
+            !patch_onboard_buttons_in_sector(&mut sector, 6, &[(5, [0x90, 0x05, 0x00, 0x00])])
                 .unwrap()
         );
 
@@ -1901,12 +2189,12 @@ mod tests {
         let sector = build_valid_sector(
             64,
             &[
-                [0x80, 0x01, 0x01, 0x00],
-                [0x80, 0x01, 0x02, 0x00],
-                [0x80, 0x01, 0x04, 0x00],
-                [0x80, 0x01, 0x08, 0x00],
-                [0x80, 0x01, 0x10, 0x00],
-                [0x90, 0x03, 0x00, 0x00],
+                [0x80, 0x01, 0x00, 0x01],
+                [0x80, 0x01, 0x00, 0x02],
+                [0x80, 0x01, 0x00, 0x04],
+                [0x80, 0x01, 0x00, 0x08],
+                [0x80, 0x01, 0x00, 0x10],
+                [0x90, 0x05, 0x00, 0x00],
             ],
         );
 
@@ -1914,7 +2202,7 @@ mod tests {
         // Resolve 0x8100 -> 0x0A
         transport.push_frame(0x00, 0x0a, &[0x0A, 0x00, 0x00]);
         // read_onboard_buttons: desc (sector_size=64, 6 buttons), active_sector=1, 4x16B chunks
-        transport.push_frame(0x0A, 0x0a, &[1, 1, 1, 0, 0x00, 64, 4, 3, 6, 2]);
+        transport.push_frame(0x0A, 0x0a, &[1, 1, 1, 3, 1, 6, 4, 0x00, 64, 0, 2]);
         transport.push_frame(0x0A, 0x4a, &[0x00, 0x01]);
         for chunk in sector.chunks(16) {
             transport.push_frame(0x0A, 0x5a, chunk);
@@ -1928,7 +2216,7 @@ mod tests {
         assert_eq!(btns[5].action, "dpi_cycle_up");
 
         // No-op prepare returns None without needing write frames
-        transport.push_frame(0x0A, 0x0a, &[1, 1, 1, 0, 0x00, 64, 4, 3, 6, 2]);
+        transport.push_frame(0x0A, 0x0a, &[1, 1, 1, 3, 1, 6, 4, 0x00, 64, 0, 2]);
         transport.push_frame(0x0A, 0x4a, &[0x00, 0x01]);
         for chunk in sector.chunks(16) {
             transport.push_frame(0x0A, 0x5a, chunk);
@@ -1942,7 +2230,7 @@ mod tests {
         );
 
         // Actual change prepares sector patch and writes atomically (1x fn6 + 4x fn7 + 1x fn8)
-        transport.push_frame(0x0A, 0x0a, &[1, 1, 1, 0, 0x00, 64, 4, 3, 6, 2]);
+        transport.push_frame(0x0A, 0x0a, &[1, 1, 1, 3, 1, 6, 4, 0x00, 64, 0, 2]);
         transport.push_frame(0x0A, 0x4a, &[0x00, 0x01]);
         for chunk in sector.chunks(16) {
             transport.push_frame(0x0A, 0x5a, chunk);
@@ -1971,5 +2259,191 @@ mod tests {
         assert_eq!(tail[0].3, vec![0x00, 0x01, 0x00, 0x00, 0x00, 64]);
         assert_eq!(tail[1].2, make_fn_sw(7, DEFAULT_SOFTWARE_ID));
         assert_eq!(tail[5].2, make_fn_sw(8, DEFAULT_SOFTWARE_ID));
+    }
+
+    #[tokio::test]
+    async fn onboard_desc_decodes_real_g403_layout_and_rejects_host_mode_sector_zero() {
+        let transport = MockHidppTransport::new();
+        // Resolve 0x8100 -> 0x0A
+        transport.push_frame(0x00, 0x0a, &[0x0A, 0x00, 0x00]);
+        // Real G403 HERO 0x8100 fn0 response:
+        // mem=1, prof_fmt=1, macro_fmt=1, prof_count=5, prof_oob=1, btn_count=6, sector_count=16, sector_size=256 (0x0100)
+        transport.push_frame(0x0A, 0x0a, &[1, 1, 1, 5, 1, 6, 16, 0x01, 0x00, 1, 2]);
+
+        let mut client = HidppClient::new(transport.clone(), G403_HIDPP_TARGET);
+        let desc = client.get_onboard_profiles_desc().await.unwrap();
+        assert_eq!(desc.profile_count, 5);
+        assert_eq!(desc.button_count, 6);
+        assert_eq!(desc.sector_size, 256);
+
+        // read_onboard_buttons must reject active_sector=0x0000 cleanly without reading sector 0
+        transport.push_frame(0x0A, 0x0a, &[1, 1, 1, 5, 1, 6, 16, 0x01, 0x00, 1, 2]);
+        transport.push_frame(0x0A, 0x4a, &[0x00, 0x00]);
+        let err = client.read_onboard_buttons().await.unwrap_err();
+        assert!(matches!(err, LogiHubError::Unsupported(msg) if msg.contains("host mode")));
+        assert_eq!(transport.requests().len(), 4);
+    }
+
+    #[test]
+    fn g403_buttons_1_to_5_and_dpi_cycle_up_roundtrip_big_endian() {
+        let hw_bytes: [([u8; 4], &str); 6] = [
+            ([0x80, 0x01, 0x00, 0x01], "button 1"),
+            ([0x80, 0x01, 0x00, 0x02], "button 2"),
+            ([0x80, 0x01, 0x00, 0x04], "button 3"),
+            ([0x80, 0x01, 0x00, 0x08], "button 4"),
+            ([0x80, 0x01, 0x00, 0x10], "button 5"),
+            ([0x90, 0x05, 0x00, 0x00], "dpi_cycle_up"),
+        ];
+        for (raw, expected) in hw_bytes {
+            let decoded = decode_onboard_button_binding(raw);
+            assert_eq!(decoded, expected);
+            let re_encoded = encode_onboard_button_binding(&decoded).unwrap();
+            assert_eq!(re_encoded, raw);
+        }
+    }
+
+    #[test]
+    fn rgb_8071_cluster_payloads_match_spec_across_both_zones() {
+        for zone in [0u8, 1u8] {
+            let off = build_8071_cluster_effect_params(zone, RgbEffect::Off, (255, 0, 0), 5, 100);
+            assert_eq!(off[0], zone);
+            assert_eq!(off[1], 0x00);
+            assert_eq!(&off[2..12], &[0u8; 10]);
+            assert_eq!(off[12], 0x01);
+
+            let zero_bright =
+                build_8071_cluster_effect_params(zone, RgbEffect::Cycle, (255, 255, 255), 5, 0);
+            assert_eq!(zero_bright[0], zone);
+            assert_eq!(zero_bright[1], 0x00);
+            assert_eq!(zero_bright[12], 0x01);
+
+            let fixed =
+                build_8071_cluster_effect_params(zone, RgbEffect::Fixed, (200, 100, 50), 5, 50);
+            assert_eq!(fixed[0], zone);
+            assert_eq!(fixed[1], 0x01);
+            assert_eq!(&fixed[2..5], &[100, 50, 25]);
+            assert_eq!(fixed[12], 0x01);
+
+            let breathing = build_8071_cluster_effect_params(
+                zone,
+                RgbEffect::Breathing,
+                (0x12, 0x34, 0x56),
+                6,
+                75,
+            );
+            assert_eq!(breathing[0], zone);
+            assert_eq!(breathing[1], 0x02);
+            assert_eq!(&breathing[2..5], &[0x12, 0x34, 0x56]);
+            assert_eq!(&breathing[5..7], &[0x13, 0x88]); // 5000 ms BE
+            assert_eq!(breathing[7], 0x00); // waveform = 0x00
+            assert_eq!(breathing[8], 75); // brightness 1..=100
+            assert_eq!(breathing[12], 0x01);
+
+            let cycle = build_8071_cluster_effect_params(zone, RgbEffect::Cycle, (0, 0, 0), 10, 60);
+            assert_eq!(cycle[0], zone);
+            assert_eq!(cycle[1], 0x03);
+            assert_eq!(&cycle[2..7], &[0u8; 5]); // 5 bytes padding
+            assert_eq!(&cycle[7..9], &[0x03, 0xE8]); // 1000 ms BE
+            assert_eq!(cycle[9], 60); // brightness (never 0)
+            assert_eq!(cycle[12], 0x01);
+        }
+    }
+
+    #[tokio::test]
+    async fn rgb_8071_propagates_hidpp_error_and_retries_control_mode() {
+        let t = MockHidppTransport::new();
+        t.push_frame(0x00, 0x0a, &[0x09, 0x00, 0x00]); // 0x8071 -> 0x09
+        t.push_frame(0x09, 0x0a, &[0xFF, 0x00, 0x02]); // 2 zones
+        t.push_err(LogiHubError::Hardware(
+            "HID++ 2.0 (0xff) error 0x02 (invalid argument) for feature 0x09 fn_sw 0x5a".into(),
+        ));
+        t.push_frame(0x09, 0x5a, &[]); // retry fn 5 with [0x01] succeeds
+        t.push_err(LogiHubError::Hardware(
+            "HID++ 2.0 (0xff) error 0x04 (hardware error) for feature 0x09 fn_sw 0x1a".into(),
+        ));
+
+        let mut client = HidppClient::new(t.clone(), G403_HIDPP_TARGET);
+        let cfg = RgbConfig {
+            enabled: true,
+            effect: RgbEffect::Cycle,
+            speed: 5,
+            brightness: 80,
+            ..RgbConfig::default()
+        };
+        let err = client.set_rgb(&cfg).await.unwrap_err();
+        assert!(matches!(err, LogiHubError::Hardware(msg) if msg.contains("0x04")));
+        let reqs = t.requests();
+        assert_eq!(reqs[2].3, vec![0x01, 0x01]);
+        assert_eq!(reqs[3].3, vec![0x01]);
+    }
+
+    #[test]
+    fn g403_8070_table_resolves_cycle_idx_2_and_breathing_idx_3() {
+        let g403_table = [(0u8, 0x0000u16), (1, 0x0001), (2, 0x0003), (3, 0x000A)];
+        assert_eq!(
+            resolve_8070_effect_index_from_table(&g403_table, RgbEffect::Off),
+            0
+        );
+        assert_eq!(
+            resolve_8070_effect_index_from_table(&g403_table, RgbEffect::Fixed),
+            1
+        );
+        assert_eq!(
+            resolve_8070_effect_index_from_table(&g403_table, RgbEffect::Cycle),
+            2
+        );
+        assert_eq!(
+            resolve_8070_effect_index_from_table(&g403_table, RgbEffect::Breathing),
+            3
+        );
+
+        let cycle = build_8070_effect_params(0, 2, RgbEffect::Cycle, (0, 0, 0), 8, 100);
+        assert_eq!(cycle[0], 0x00);
+        assert_eq!(cycle[1], 0x02);
+        assert_eq!(&cycle[2..7], &[0, 0, 0, 0, 0]);
+        assert_eq!(
+            u16::from_be_bytes([cycle[7], cycle[8]]),
+            speed_to_period_ms(8)
+        );
+        assert_eq!(cycle[9], 100);
+        assert_eq!(cycle[12], 0x01);
+
+        let breathing =
+            build_8070_effect_params(1, 3, RgbEffect::Breathing, (0xFF, 0x00, 0x00), 8, 80);
+        assert_eq!(breathing[0], 0x01);
+        assert_eq!(breathing[1], 0x03);
+        assert_eq!(&breathing[2..5], &[0xFF, 0x00, 0x00]);
+        assert_eq!(
+            u16::from_be_bytes([breathing[5], breathing[6]]),
+            speed_to_period_ms(8)
+        );
+        assert_eq!(breathing[7], 0x00);
+        assert_eq!(breathing[8], 80);
+        assert_eq!(breathing[12], 0x01);
+    }
+
+    #[test]
+    fn parse_g403_async_frame_decodes_physical_dpi_cycle_events() {
+        for stage in 0u8..5 {
+            let mut frame = [0u8; 20];
+            frame[0] = 0x11;
+            frame[1] = 0xff;
+            frame[2] = 0x0f;
+            frame[3] = 0x10;
+            frame[4] = stage;
+            assert_eq!(
+                parse_g403_async_frame(&frame, 0x0f),
+                Some(G403AsyncEvent::DpiStageChanged(stage))
+            );
+        }
+        // Reject out-of-range stage or non-event sw_id
+        let bad = [
+            0x11, 0xff, 0x0f, 0x1a, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        assert_eq!(parse_g403_async_frame(&bad, 0x0f), None);
+        let oob = [
+            0x11, 0xff, 0x0f, 0x10, 0x09, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        assert_eq!(parse_g403_async_frame(&oob, 0x0f), None);
     }
 }

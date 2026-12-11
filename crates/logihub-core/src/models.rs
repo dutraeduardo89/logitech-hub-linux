@@ -26,8 +26,11 @@ pub struct BatteryState {
     pub percentage: Option<u8>,
     /// Current charging state.
     pub charging: ChargingState,
-    /// Estimated remaining runtime in minutes, if enough history exists.
+    /// Estimated remaining runtime in minutes while discharging (or ETA fallback), if known.
     pub estimated_minutes: Option<u32>,
+    /// Estimated remaining time in minutes to reach 100% while charging, if known.
+    #[serde(default)]
+    pub estimated_charge_minutes: Option<u32>,
 }
 
 /// Supported RGB lighting effects.

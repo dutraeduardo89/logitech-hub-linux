@@ -40,13 +40,13 @@ use crate::auto_profile::{
 use crate::battery::{BatteryEngine, DeviceLifecycle};
 use crate::calibration::{BatteryCalibrationStore, default_calibration_path};
 use crate::g403::G403HybridBackend;
-use crate::g733::G733RawBattery;
-use crate::hid_actor::HidActorHandle;
+use crate::g733::{G733AsyncEvent, G733RawBattery};
+use crate::hid_actor::{G403AsyncEvent, HidActorHandle};
 use crate::hotplug::{
     HOTPLUG_DEBOUNCE, HotplugEvent, run_hotplug_debouncer, run_ratbag_monitor, spawn_udev_monitor,
 };
 use crate::ipc::run_ipc_server;
-use crate::notifications::{NotificationTracker, send_desktop_notification};
+use crate::notifications::{NotificationTracker, send_desktop_notification, send_dpi_notification};
 use crate::profiles::{
     apply_g733_profile, apply_g733_profile_opts, apply_profile, apply_synced_rgb,
 };
@@ -82,7 +82,7 @@ pub async fn run_daemon() {
         "starting logihub-daemon"
     );
 
-    let hid_actor = HidActorHandle::spawn();
+    let (hid_actor, g733_events_rx, g403_events_rx) = HidActorHandle::spawn_with_all_events();
     let state = Arc::new(RwLock::new(DaemonState::new(config, config_path)));
     {
         let mut guard = state.write().await;
@@ -148,12 +148,14 @@ pub async fn run_daemon() {
         hid_actor.clone(),
         poll_interval,
         usb_rx,
+        g733_events_rx,
         shutdown_rx.clone(),
     ));
     let g403_task = tokio::spawn(run_g403_poll_loop(
         Arc::clone(&state),
         poll_interval,
         mouse_rx,
+        g403_events_rx,
         shutdown_rx.clone(),
     ));
     let audio_task = tokio::spawn(run_audio_poll_loop(
@@ -244,19 +246,225 @@ impl SleepLifecycleActions for DaemonSleepActions {
     }
 }
 
+struct G733LoopContext<'a> {
+    state: &'a Arc<RwLock<DaemonState>>,
+    hid_actor: &'a HidActorHandle,
+    engine: &'a mut BatteryEngine,
+    cal_path: &'a std::path::Path,
+    cal_store: &'a mut BatteryCalibrationStore,
+    lifecycle: &'a mut DeviceLifecycle,
+    notifier: &'a mut NotificationTracker,
+    was_connected: &'a mut bool,
+    wired_charging_active: &'a mut bool,
+}
+
+async fn handle_g733_online_reading(
+    ctx: &mut G733LoopContext<'_>,
+    mut raw: G733RawBattery,
+    sidetone: Option<u8>,
+    timeout_min: Option<u8>,
+    usb_0ab6_present: bool,
+) {
+    let leds_enabled = ctx.state.read().await.status.g733.rgb.enabled;
+    *ctx.wired_charging_active = false;
+    if usb_0ab6_present {
+        normalize_wired_charging_state(&mut raw);
+    }
+
+    let now = Instant::now();
+    let cal_key = if leds_enabled {
+        "g733_leds_on"
+    } else {
+        "g733_leds_off"
+    };
+    let calibrated_total = ctx.cal_store.calibrated_total_minutes(cal_key);
+    let (is_connected, battery) =
+        ctx.engine
+            .record_reading_with_calibration(raw, now, leds_enabled, calibrated_total);
+    if is_connected {
+        let mut cal_dirty = false;
+        if let Some(obs_rate) = ctx.engine.observed_minutes_per_percent(now) {
+            ctx.cal_store.record_sample(cal_key, obs_rate);
+            cal_dirty = true;
+        }
+        if let Some(pct) = battery.percentage
+            && ctx.cal_store.record_stable_battery(pct, unix_epoch_secs())
+        {
+            cal_dirty = true;
+        }
+        if cal_dirty {
+            ctx.cal_store.save_to_path(ctx.cal_path);
+        }
+    }
+    let should_sync = if is_connected {
+        ctx.lifecycle.on_activity(now)
+    } else {
+        ctx.lifecycle.on_disconnect();
+        false
+    };
+
+    let (reactive_cfg, active_profile_to_sync) = {
+        let mut guard = ctx.state.write().await;
+        let prev = guard.status.g733.clone();
+        guard.status.g733.connected = is_connected;
+        guard.status.g733.usb_charging_connected = usb_0ab6_present;
+        guard.status.g733.battery = battery.clone();
+        if is_connected {
+            if let Some(st) = sidetone {
+                guard.status.g733.sidetone = Some(st);
+            }
+            if let Some(tm) = timeout_min {
+                guard.status.g733.inactive_timeout_min = Some(tm);
+            }
+        } else {
+            guard.status.g733.sidetone = None;
+            guard.status.g733.inactive_timeout_min = None;
+        }
+        if guard.status.g733 != prev {
+            guard.status.devices = scan_connected_devices(&guard.status.g733, &guard.status.g403);
+            guard.publish_status();
+        }
+        let active_profile_rgb = guard
+            .config
+            .profiles
+            .get(&guard.config.active_profile)
+            .map(|p| &p.headset.rgb);
+        let reactive = if should_apply_battery_reactive(
+            is_connected,
+            active_profile_rgb,
+            &guard.status.g733.rgb,
+            prev.battery != battery,
+        ) {
+            Some(guard.status.g733.rgb.clone())
+        } else {
+            None
+        };
+        let sync_prof = if should_sync {
+            guard
+                .config
+                .profiles
+                .get(&guard.config.active_profile)
+                .cloned()
+        } else {
+            None
+        };
+        (reactive, sync_prof)
+    };
+
+    if let Some(rgb_cfg) = reactive_cfg
+        && let Err(err) = ctx
+            .hid_actor
+            .set_g733_rgb(rgb_cfg, Some(battery.clone()))
+            .await
+    {
+        debug!(error = %err, "battery-reactive G733 LED update skipped");
+    }
+
+    if let Some(prof) = active_profile_to_sync {
+        if prof.sync_lightsync_devices {
+            info!(profile = %prof.name, "G733 synced; re-aligning cross-device LIGHTSYNC phase");
+            let _ = apply_g733_profile_opts(&prof, ctx.state, false).await;
+            let synced_rgb = sanitize_synced_rgb(prof.headset.rgb.clone(), Some(&prof.mouse.rgb));
+            if let Err(err) = apply_synced_rgb(ctx.state, synced_rgb, true).await
+                && !matches!(err, LogiHubError::DeviceNotFound(_))
+            {
+                debug!(error = %err, "G733 cross-device LIGHTSYNC resync skipped");
+            }
+        } else {
+            info!(profile = %prof.name, "G733 synced; reapplying G733 profile settings only");
+            let _ = apply_g733_profile(&prof, ctx.state).await;
+        }
+        ctx.lifecycle.mark_synced();
+        ctx.state.read().await.publish_status();
+    }
+
+    if is_connected {
+        let notif_settings = ctx.state.read().await.config.notifications.clone();
+        for alert in ctx.notifier.evaluate(&battery, &notif_settings) {
+            if let Err(err) = send_desktop_notification(&alert).await {
+                warn!(error = %err, "failed to send desktop battery notification");
+            }
+        }
+    }
+    if is_connected && !*ctx.was_connected {
+        info!("Logitech G733 connected");
+        *ctx.was_connected = true;
+    } else if !is_connected && *ctx.was_connected {
+        info!("Logitech G733 offline");
+        *ctx.was_connected = false;
+    }
+}
+
+async fn apply_g733_offline_state(ctx: &mut G733LoopContext<'_>, usb_0ab6_present: bool) {
+    ctx.lifecycle.on_disconnect();
+    let next_battery = if usb_0ab6_present {
+        let wired_raw = ctx.hid_actor.poll_g733_wired().await;
+        if let Some(mut wraw) = wired_raw {
+            normalize_wired_charging_state(&mut wraw);
+            let now = Instant::now();
+            let (_, bat) = ctx.engine.record_reading_with_calibration(
+                wraw,
+                now,
+                false,
+                ctx.cal_store.calibrated_total_minutes("g733_leds_off"),
+            );
+            if let Some(pct) = bat.percentage
+                && ctx.cal_store.record_stable_battery(pct, unix_epoch_secs())
+            {
+                ctx.cal_store.save_to_path(ctx.cal_path);
+            }
+            *ctx.wired_charging_active = true;
+            bat
+        } else {
+            ctx.engine.on_disconnect();
+            *ctx.wired_charging_active = true;
+            ctx.engine.fallback_charging_state()
+        }
+    } else {
+        *ctx.wired_charging_active = false;
+        ctx.notifier.on_disconnect();
+        ctx.engine.on_disconnect()
+    };
+
+    let mut guard = ctx.state.write().await;
+    let prev = guard.status.g733.clone();
+    guard.status.g733.connected = false;
+    guard.status.g733.usb_charging_connected = usb_0ab6_present;
+    guard.status.g733.battery = next_battery.clone();
+    guard.status.g733.sidetone = None;
+    guard.status.g733.inactive_timeout_min = None;
+    let new_devices = scan_connected_devices(&guard.status.g733, &guard.status.g403);
+    if guard.status.g733 != prev || guard.status.devices != new_devices {
+        guard.status.devices = new_devices;
+        guard.publish_status();
+    }
+    drop(guard);
+
+    if usb_0ab6_present {
+        let notif_settings = ctx.state.read().await.config.notifications.clone();
+        for alert in ctx.notifier.evaluate(&next_battery, &notif_settings) {
+            if let Err(nerr) = send_desktop_notification(&alert).await {
+                warn!(error = %nerr, "failed to send wired charging notification");
+            }
+        }
+    }
+    if *ctx.was_connected {
+        info!("Logitech G733 wireless link offline/standby");
+        *ctx.was_connected = false;
+    }
+}
+
 async fn run_g733_poll_loop(
     state: Arc<RwLock<DaemonState>>,
     hid_actor: HidActorHandle,
     poll_interval: Duration,
     mut hotplug_rx: mpsc::Receiver<()>,
+    mut async_events_rx: mpsc::Receiver<G733AsyncEvent>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut engine = BatteryEngine::new();
     let cal_path = default_calibration_path();
     let mut cal_store = BatteryCalibrationStore::load_from_path(&cal_path);
-    if let Some(seed) = cal_store.recent_battery_seed(unix_epoch_secs(), 1800) {
-        engine.seed_persisted_percentage(seed);
-    }
     let mut lifecycle = DeviceLifecycle::default();
     let mut notifier = NotificationTracker::new();
     let mut was_connected = false;
@@ -280,7 +488,38 @@ async fn run_g733_poll_loop(
             tokio::select! {
                 _ = tokio::time::sleep(probe_delay) => {}
                 Some(()) = hotplug_rx.recv() => {
-                    debug!("G733 loop woken by debounced udev hotplug");
+                    debug!("G733 loop woken immediately by udev USB hotplug");
+                }
+                Some(ev) = async_events_rx.recv() => {
+                    if !state.read().await.is_suspended() {
+                        let usb_0ab6_present = is_usb_device_present("046d", "0ab6");
+                        let mut ctx = G733LoopContext {
+                            state: &state,
+                            hid_actor: &hid_actor,
+                            engine: &mut engine,
+                            cal_path: &cal_path,
+                            cal_store: &mut cal_store,
+                            lifecycle: &mut lifecycle,
+                            notifier: &mut notifier,
+                            was_connected: &mut was_connected,
+                            wired_charging_active: &mut wired_charging_active,
+                        };
+                        match ev {
+                            G733AsyncEvent::Battery(raw) => {
+                                debug!("G733 spontaneous HID++ battery report received");
+                                handle_g733_online_reading(&mut ctx, raw, None, None, usb_0ab6_present).await;
+                                continue;
+                            }
+                            G733AsyncEvent::LinkChanged { connected: true } => {
+                                debug!("G733 wireless link wakeup notification received");
+                            }
+                            G733AsyncEvent::LinkChanged { connected: false } => {
+                                debug!("G733 wireless link standby/off notification received");
+                                apply_g733_offline_state(&mut ctx, usb_0ab6_present).await;
+                                continue;
+                            }
+                        }
+                    }
                 }
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
@@ -297,13 +536,11 @@ async fn run_g733_poll_loop(
             continue;
         }
 
-        let leds_enabled = state.read().await.status.g733.rgb.enabled;
         match hid_actor.poll_g733().await {
             Ok(snapshot) => {
                 let mut raw = snapshot.battery;
                 let sidetone = snapshot.sidetone;
                 let timeout_min = snapshot.inactive_timeout_min;
-                wired_charging_active = false;
                 let usb_0ab6_present = is_usb_device_present("046d", "0ab6");
                 if usb_0ab6_present {
                     normalize_wired_charging_state(&mut raw);
@@ -329,204 +566,60 @@ async fn run_g733_poll_loop(
                     }
                 }
 
-                let now = Instant::now();
-                let cal_key = if leds_enabled {
-                    "g733_leds_on"
-                } else {
-                    "g733_leds_off"
+                let mut ctx = G733LoopContext {
+                    state: &state,
+                    hid_actor: &hid_actor,
+                    engine: &mut engine,
+                    cal_path: &cal_path,
+                    cal_store: &mut cal_store,
+                    lifecycle: &mut lifecycle,
+                    notifier: &mut notifier,
+                    was_connected: &mut was_connected,
+                    wired_charging_active: &mut wired_charging_active,
                 };
-                let calibrated_total = cal_store.calibrated_total_minutes(cal_key);
-                let (is_connected, battery) = engine.record_reading_with_calibration(
-                    raw,
-                    now,
-                    leds_enabled,
-                    calibrated_total,
-                );
-                if is_connected {
-                    let mut cal_dirty = false;
-                    if let Some(obs_rate) = engine.observed_minutes_per_percent(now) {
-                        cal_store.record_sample(cal_key, obs_rate);
-                        cal_dirty = true;
-                    }
-                    if let Some(pct) = battery.percentage
-                        && cal_store.record_stable_battery(pct, unix_epoch_secs())
-                    {
-                        cal_dirty = true;
-                    }
-                    if cal_dirty {
-                        cal_store.save_to_path(&cal_path);
-                    }
-                }
-                let should_sync = if is_connected {
-                    lifecycle.on_activity(now)
-                } else {
-                    lifecycle.on_disconnect();
-                    false
-                };
-
-                let (reactive_cfg, active_profile_to_sync) = {
-                    let mut guard = state.write().await;
-                    let prev = guard.status.g733.clone();
-                    guard.status.g733.connected = is_connected;
-                    guard.status.g733.usb_charging_connected = usb_0ab6_present;
-                    guard.status.g733.battery = battery.clone();
-                    if is_connected {
-                        if let Some(st) = sidetone {
-                            guard.status.g733.sidetone = Some(st);
-                        }
-                        if let Some(tm) = timeout_min {
-                            guard.status.g733.inactive_timeout_min = Some(tm);
-                        }
-                    } else {
-                        guard.status.g733.sidetone = None;
-                        guard.status.g733.inactive_timeout_min = None;
-                    }
-                    if guard.status.g733 != prev {
-                        guard.status.devices =
-                            scan_connected_devices(&guard.status.g733, &guard.status.g403);
-                        guard.publish_status();
-                    }
-                    let active_profile_rgb = guard
-                        .config
-                        .profiles
-                        .get(&guard.config.active_profile)
-                        .map(|p| &p.headset.rgb);
-                    let reactive = if should_apply_battery_reactive(
-                        is_connected,
-                        active_profile_rgb,
-                        &guard.status.g733.rgb,
-                        prev.battery != battery,
-                    ) {
-                        Some(guard.status.g733.rgb.clone())
-                    } else {
-                        None
-                    };
-                    let sync_prof = if should_sync {
-                        guard
-                            .config
-                            .profiles
-                            .get(&guard.config.active_profile)
-                            .cloned()
-                    } else {
-                        None
-                    };
-                    (reactive, sync_prof)
-                };
-
-                if let Some(rgb_cfg) = reactive_cfg
-                    && let Err(err) = hid_actor.set_g733_rgb(rgb_cfg, Some(battery.clone())).await
-                {
-                    debug!(error = %err, "battery-reactive G733 LED update skipped");
-                }
-
-                if let Some(prof) = active_profile_to_sync {
-                    if prof.sync_lightsync_devices {
-                        info!(profile = %prof.name, "G733 synced; re-aligning cross-device LIGHTSYNC phase");
-                        let _ = apply_g733_profile_opts(&prof, &state, false).await;
-                        let synced_rgb =
-                            sanitize_synced_rgb(prof.headset.rgb.clone(), Some(&prof.mouse.rgb));
-                        if let Err(err) = apply_synced_rgb(&state, synced_rgb, true).await
-                            && !matches!(err, LogiHubError::DeviceNotFound(_))
-                        {
-                            debug!(error = %err, "G733 cross-device LIGHTSYNC resync skipped");
-                        }
-                    } else {
-                        info!(profile = %prof.name, "G733 synced; reapplying G733 profile settings only");
-                        let _ = apply_g733_profile(&prof, &state).await;
-                    }
-                    lifecycle.mark_synced();
-                    state.read().await.publish_status();
-                }
-
-                if is_connected {
-                    let notif_settings = state.read().await.config.notifications.clone();
-                    for alert in notifier.evaluate(&battery, &notif_settings) {
-                        if let Err(err) = send_desktop_notification(&alert).await {
-                            warn!(error = %err, "failed to send desktop battery notification");
-                        }
-                    }
-                }
-                if is_connected && !was_connected {
-                    info!("Logitech G733 connected");
-                    was_connected = true;
-                } else if !is_connected && was_connected {
-                    info!("Logitech G733 offline");
-                    was_connected = false;
-                }
+                handle_g733_online_reading(&mut ctx, raw, sidetone, timeout_min, usb_0ab6_present)
+                    .await;
             }
             Err(err) => {
-                let usb_0ab6_present = is_usb_device_present("046d", "0ab6");
+                let mut usb_0ab6_present = is_usb_device_present("046d", "0ab6");
                 let usb_0ab5_present = is_usb_device_present("046d", "0ab5");
                 let (still_connected, _) = if !usb_0ab5_present
-                    || (usb_0ab6_present && (!was_connected || wired_charging_active))
+                    || !was_connected
+                    || (usb_0ab6_present && wired_charging_active)
                 {
                     (false, BatteryState::default())
                 } else {
                     engine.record_probe_failure()
                 };
                 if !still_connected {
-                    lifecycle.on_disconnect();
-                    let next_battery = if usb_0ab6_present {
-                        let wired_raw = hid_actor.poll_g733_wired().await;
-                        if let Some(mut wraw) = wired_raw {
-                            normalize_wired_charging_state(&mut wraw);
-                            let now = Instant::now();
-                            let (_, bat) = engine.record_reading_with_calibration(
-                                wraw,
-                                now,
-                                false,
-                                cal_store.calibrated_total_minutes("g733_leds_off"),
-                            );
-                            if let Some(pct) = bat.percentage
-                                && cal_store.record_stable_battery(pct, unix_epoch_secs())
-                            {
-                                cal_store.save_to_path(&cal_path);
-                            }
-                            wired_charging_active = true;
-                            bat
-                        } else {
-                            engine.on_disconnect();
-                            wired_charging_active = true;
-                            engine.fallback_charging_state()
+                    if !usb_0ab6_present {
+                        let was_charging_recently = {
+                            let guard = state.read().await;
+                            guard.status.g733.usb_charging_connected
+                                || matches!(
+                                    guard.status.g733.battery.charging,
+                                    ChargingState::Charging | ChargingState::Full
+                                )
+                        };
+                        if was_charging_recently {
+                            // G733 briefly re-enumerates 046d:0ab6 on power-off while plugged in.
+                            tokio::time::sleep(Duration::from_millis(1200)).await;
+                            usb_0ab6_present = is_usb_device_present("046d", "0ab6");
                         }
-                    } else {
-                        wired_charging_active = false;
-                        if let Some(seed) = cal_store.recent_battery_seed(unix_epoch_secs(), 1800) {
-                            engine.seed_persisted_percentage(seed);
-                        }
-                        notifier.on_disconnect();
-                        engine.on_disconnect()
+                    }
+                    let mut ctx = G733LoopContext {
+                        state: &state,
+                        hid_actor: &hid_actor,
+                        engine: &mut engine,
+                        cal_path: &cal_path,
+                        cal_store: &mut cal_store,
+                        lifecycle: &mut lifecycle,
+                        notifier: &mut notifier,
+                        was_connected: &mut was_connected,
+                        wired_charging_active: &mut wired_charging_active,
                     };
-
-                    let mut guard = state.write().await;
-                    let prev = guard.status.g733.clone();
-                    guard.status.g733.connected = false;
-                    guard.status.g733.usb_charging_connected = usb_0ab6_present;
-                    guard.status.g733.battery = next_battery.clone();
-                    guard.status.g733.sidetone = None;
-                    guard.status.g733.inactive_timeout_min = None;
-                    let new_devices =
-                        scan_connected_devices(&guard.status.g733, &guard.status.g403);
-                    if guard.status.g733 != prev || guard.status.devices != new_devices {
-                        guard.status.devices = new_devices;
-                        guard.publish_status();
-                    }
-                    drop(guard);
-
-                    if usb_0ab6_present {
-                        let notif_settings = state.read().await.config.notifications.clone();
-                        for alert in notifier.evaluate(&next_battery, &notif_settings) {
-                            if let Err(nerr) = send_desktop_notification(&alert).await {
-                                warn!(error = %nerr, "failed to send wired charging notification");
-                            }
-                        }
-                    }
-                    if was_connected {
-                        info!(
-                            "Logitech G733 wireless link offline after 3 consecutive failed probes"
-                        );
-                        was_connected = false;
-                    } else if !matches!(err, LogiHubError::DeviceNotFound(_)) {
+                    apply_g733_offline_state(&mut ctx, usb_0ab6_present).await;
+                    if !matches!(err, LogiHubError::DeviceNotFound(_)) {
                         debug!(error = %err, "G733 poll failed");
                     }
                 } else {
@@ -541,6 +634,7 @@ async fn run_g403_poll_loop(
     state: Arc<RwLock<DaemonState>>,
     poll_interval: Duration,
     mut hotplug_rx: mpsc::Receiver<()>,
+    mut g403_events_rx: mpsc::Receiver<G403AsyncEvent>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let hid_actor = state.read().await.hid_actor.clone();
@@ -553,6 +647,54 @@ async fn run_g403_poll_loop(
             _ = ticker.tick() => {}
             Some(()) = hotplug_rx.recv() => {
                 debug!("G403 loop woken by ratbagd hotplug");
+            }
+            Some(G403AsyncEvent::DpiStageChanged(stage_idx)) = g403_events_rx.recv() => {
+                if state.read().await.is_suspended() {
+                    continue;
+                }
+                let mut latest_stage = stage_idx;
+                while let Ok(G403AsyncEvent::DpiStageChanged(next)) = g403_events_rx.try_recv() {
+                    latest_stage = next;
+                }
+                let resolved = {
+                    let guard = state.read().await;
+                    let stages = &guard.status.g403.dpi_stages;
+                    stages
+                        .get(usize::from(latest_stage))
+                        .copied()
+                        .map(|dpi| (dpi, usize::from(latest_stage) + 1, stages.len()))
+                };
+                let dpi_info = match resolved {
+                    Some(info) => Some(info),
+                    None => backend.read_state().await.ok().and_then(|st| {
+                        let dpi = st.active_dpi?;
+                        let pos = st.dpi_stages.iter().position(|&d| d == dpi).map(|i| i + 1);
+                        let total = st.dpi_stages.len().max(1);
+                        Some((dpi, pos.unwrap_or(usize::from(latest_stage) + 1), total))
+                    }),
+                };
+                if let Some((dpi, stage_num, total_stages)) = dpi_info {
+                    let notify_enabled = {
+                        let mut guard = state.write().await;
+                        guard.status.g403.active_dpi = Some(dpi);
+                        let active_name = guard.config.active_profile.clone();
+                        if let Some(profile) = guard.config.profiles.get_mut(&active_name) {
+                            profile.mouse.active_dpi = dpi;
+                        }
+                        guard.publish_status();
+                        guard.config.notifications.enabled
+                    };
+                    if notify_enabled {
+                        tokio::spawn(async move {
+                            if let Err(err) =
+                                send_dpi_notification(dpi, Some((stage_num, total_stages))).await
+                            {
+                                debug!(error = %err, "failed to send hardware DPI notification");
+                            }
+                        });
+                    }
+                }
+                continue;
             }
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
@@ -569,14 +711,45 @@ async fn run_g403_poll_loop(
 
         match backend.read_state().await {
             Ok(mut g403_state) => {
+                let mut dpi_changed_notify: Option<(u16, Option<(usize, usize)>)> = None;
                 let reapply_rgb = {
                     let mut guard = state.write().await;
-                    let active_prof = guard.config.profiles.get(&guard.config.active_profile);
-                    let sync_devices = active_prof.is_some_and(|p| p.sync_lightsync_devices);
-                    let target_rgb = active_prof
-                        .map(|p| p.mouse.rgb.clone())
-                        .unwrap_or_else(|| guard.status.g403.rgb.clone());
+                    let prev_dpi = guard.status.g403.active_dpi;
+                    let active_name = guard.config.active_profile.clone();
+                    let sync_devices = guard
+                        .config
+                        .profiles
+                        .get(&active_name)
+                        .is_some_and(|p| p.sync_lightsync_devices);
+                    let hw_rgb_present =
+                        g403_state.rgb != logihub_core::models::RgbConfig::default();
+                    let target_rgb = if !was_connected && hw_rgb_present {
+                        if let Some(prof) = guard.config.profiles.get_mut(&active_name) {
+                            prof.mouse.rgb = g403_state.rgb.clone();
+                        }
+                        g403_state.rgb.clone()
+                    } else {
+                        guard
+                            .config
+                            .profiles
+                            .get(&active_name)
+                            .map(|p| p.mouse.rgb.clone())
+                            .unwrap_or_else(|| guard.status.g403.rgb.clone())
+                    };
                     g403_state.rgb = target_rgb.clone();
+                    if was_connected
+                        && let Some(new_dpi) = g403_state.active_dpi
+                        && prev_dpi.is_some()
+                        && prev_dpi != Some(new_dpi)
+                        && guard.config.notifications.enabled
+                    {
+                        let stage_info = g403_state
+                            .dpi_stages
+                            .iter()
+                            .position(|&d| d == new_dpi)
+                            .map(|i| (i + 1, g403_state.dpi_stages.len()));
+                        dpi_changed_notify = Some((new_dpi, stage_info));
+                    }
                     if guard.status.g403 != g403_state {
                         guard.status.g403 = g403_state;
                         guard.status.devices =
@@ -589,6 +762,13 @@ async fn run_g403_poll_loop(
                         None
                     }
                 };
+                if let Some((new_dpi, stage_info)) = dpi_changed_notify {
+                    tokio::spawn(async move {
+                        if let Err(err) = send_dpi_notification(new_dpi, stage_info).await {
+                            debug!(error = %err, "failed to send polled DPI notification");
+                        }
+                    });
+                }
                 if let Some((rgb_cfg, sync_devices)) = reapply_rgb {
                     if sync_devices {
                         let synced = sanitize_synced_rgb(rgb_cfg, None);
@@ -860,23 +1040,23 @@ fn compute_g733_poll_delay(
     let is_full = battery.charging == ChargingState::Full;
     let is_charging = (usb_0ab6_present || battery.charging == ChargingState::Charging) && !is_full;
     if is_charging {
-        return Duration::from_secs(12);
+        return Duration::from_secs(5);
     }
     if lifecycle == DeviceLifecycle::Online {
         if gui_connected {
-            base_poll_interval
+            base_poll_interval.min(Duration::from_secs(10))
         } else if battery.percentage.is_some_and(|p| p <= 20) {
             Duration::from_secs(60)
         } else {
             base_poll_interval.clamp(Duration::from_secs(90), Duration::from_secs(120))
         }
     } else if usb_0ab6_present {
-        Duration::from_secs(30)
+        Duration::from_secs(15)
     } else if dongle_present {
         if gui_connected {
             Duration::from_secs(3)
         } else {
-            Duration::from_secs(12)
+            Duration::from_secs(30)
         }
     } else {
         Duration::from_secs(60)
@@ -994,6 +1174,7 @@ mod tests {
             voltage_mv: Some(3890),
             charging: ChargingState::Discharging,
             estimated_minutes: Some(500),
+            estimated_charge_minutes: None,
         };
         let low = BatteryState {
             percentage: Some(15),
@@ -1001,6 +1182,7 @@ mod tests {
         };
         let charging = BatteryState {
             charging: ChargingState::Charging,
+            estimated_charge_minutes: Some(60),
             ..normal.clone()
         };
         let full = BatteryState {
@@ -1045,7 +1227,7 @@ mod tests {
                 true,
                 false
             ),
-            Duration::from_secs(12)
+            Duration::from_secs(5)
         );
         assert_eq!(
             compute_g733_poll_delay(
@@ -1057,11 +1239,11 @@ mod tests {
                 true,
                 false
             ),
-            Duration::from_secs(30)
+            Duration::from_secs(15)
         );
         assert_eq!(
             compute_g733_poll_delay(base, 0, DeviceLifecycle::Online, &normal, false, true, true),
-            base
+            Duration::from_secs(10)
         );
         assert_eq!(
             compute_g733_poll_delay(base, 0, DeviceLifecycle::Online, &low, false, true, false),
@@ -1101,7 +1283,7 @@ mod tests {
                 true,
                 false
             ),
-            Duration::from_secs(12)
+            Duration::from_secs(30)
         );
         assert_eq!(
             compute_g733_poll_delay(
