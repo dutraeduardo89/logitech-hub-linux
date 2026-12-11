@@ -65,81 +65,23 @@ interface DeviceDetailProps {
   onSetEqPreset: (preset: string | null) => void;
 }
 
-// Calibrated to the official top-down assets/devices/g403.webp (453x900)
 const G403_CALLOUTS: {
   index: number;
   code: string;
-  anchorX: number; // % inside 620x460 showcase SVG
+  anchorX: number;
   anchorY: number;
   labelX: number;
   labelY: number;
   side: "left" | "right";
 }[] = [
-  {
-    index: 0,
-    code: "G1",
-    anchorX: 43,
-    anchorY: 32,
-    labelX: 8,
-    labelY: 22,
-    side: "left",
-  },
-  {
-    index: 4,
-    code: "G5",
-    anchorX: 37.5,
-    anchorY: 46,
-    labelX: 8,
-    labelY: 46,
-    side: "left",
-  },
-  {
-    index: 3,
-    code: "G4",
-    anchorX: 38.5,
-    anchorY: 60,
-    labelX: 8,
-    labelY: 66,
-    side: "left",
-  },
-  {
-    index: 2,
-    code: "G3",
-    anchorX: 50.5,
-    anchorY: 34,
-    labelX: 92,
-    labelY: 16,
-    side: "right",
-  },
-  {
-    index: 1,
-    code: "G2",
-    anchorX: 57,
-    anchorY: 32,
-    labelX: 92,
-    labelY: 34,
-    side: "right",
-  },
-  {
-    index: 5,
-    code: "G6",
-    anchorX: 50.5,
-    anchorY: 47,
-    labelX: 92,
-    labelY: 54,
-    side: "right",
-  },
+  { index: 0, code: "G1", anchorX: 43, anchorY: 32, labelX: 8, labelY: 22, side: "left" },
+  { index: 4, code: "G5", anchorX: 37.5, anchorY: 46, labelX: 8, labelY: 46, side: "left" },
+  { index: 3, code: "G4", anchorX: 38.5, anchorY: 60, labelX: 8, labelY: 66, side: "left" },
+  { index: 2, code: "G3", anchorX: 50.5, anchorY: 34, labelX: 92, labelY: 16, side: "right" },
+  { index: 1, code: "G2", anchorX: 57, anchorY: 32, labelX: 92, labelY: 34, side: "right" },
+  { index: 5, code: "G6", anchorX: 50.5, anchorY: 47, labelX: 92, labelY: 54, side: "right" },
 ];
 
-/**
- * Manages transient sidebar tooltip visibility with sticky-focus prevention.
- *
- * Invariants:
- * - Tooltips appear only on pointer hover or keyboard `:focus-visible` navigation
- *   (never left stuck on `:focus` after a mouse click in WebKitGTK).
- * - Clicking, leaving, or blurring clears any pending auto-dismiss timer immediately.
- * - Unmount cleanup clears active timers so no callbacks fire on unmounted views.
- */
 function useSidebarTooltip<T extends string>(autoDismissMs = 1200) {
   const [visibleId, setVisibleId] = useState<T | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -180,7 +122,6 @@ function useSidebarTooltip<T extends string>(autoDismissMs = 1200) {
   const handleClick = useCallback(
     (event: MouseEvent<HTMLButtonElement>) => {
       hide();
-      // Drop mouse-induced focus ring/state so WebKitGTK never keeps a sticky tooltip active.
       if (!event.currentTarget.matches(":focus-visible")) {
         event.currentTarget.blur();
       }
@@ -190,13 +131,7 @@ function useSidebarTooltip<T extends string>(autoDismissMs = 1200) {
 
   useEffect(() => clearTimer, [clearTimer]);
 
-  return {
-    visibleId,
-    show,
-    hide,
-    handleFocus,
-    handleClick,
-  };
+  return { visibleId, show, hide, handleFocus, handleClick };
 }
 
 export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps) {
@@ -211,38 +146,14 @@ export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps)
     () =>
       isMouse
         ? [
-            {
-              id: "lighting",
-              label: "LIGHTSYNC",
-              icon: <Sun className="w-5 h-5" />,
-            },
-            {
-              id: "assignments",
-              label: "Assignments",
-              icon: <PlusSquare className="w-5 h-5" />,
-            },
-            {
-              id: "sensitivity",
-              label: "Sensitivity (DPI)",
-              icon: <Crosshair className="w-5 h-5" />,
-            },
+            { id: "lighting", label: "LIGHTSYNC", icon: <Sun className="w-5 h-5" /> },
+            { id: "assignments", label: "Assignments", icon: <PlusSquare className="w-5 h-5" /> },
+            { id: "sensitivity", label: "Sensitivity (DPI)", icon: <Crosshair className="w-5 h-5" /> },
           ]
         : [
-            {
-              id: "lighting",
-              label: "LIGHTSYNC",
-              icon: <Sun className="w-5 h-5" />,
-            },
-            {
-              id: "audio",
-              label: "Acoustics & Mic",
-              icon: <Volume2 className="w-5 h-5" />,
-            },
-            {
-              id: "power",
-              label: "Power & Battery",
-              icon: <BatteryCharging className="w-5 h-5" />,
-            },
+            { id: "lighting", label: "LIGHTSYNC", icon: <Sun className="w-5 h-5" /> },
+            { id: "audio", label: "Acoustics & Mic", icon: <Volume2 className="w-5 h-5" /> },
+            { id: "power", label: "Power & Battery", icon: <BatteryCharging className="w-5 h-5" /> },
           ],
     [isMouse]
   );
@@ -272,9 +183,8 @@ export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps)
       : "#00B8FC";
 
   return (
-    <div className="flex-1 flex min-h-0 overflow-hidden animate-ghub-view">
-      {/* Left 56px Vertical Icon Rail (hover / focus-visible tooltips with auto-dismiss) */}
-      <aside className="w-14 shrink-0 bg-[#0C0C10] border-r border-[#1F1F27] flex flex-col items-center py-3 gap-2 z-30">
+    <div className="flex-1 flex min-h-0 overflow-hidden bg-[#0E0F12] animate-ghub-view">
+      <aside className="w-[68px] shrink-0 bg-[#101216] border-r border-[#22262E] flex flex-col items-center py-5 gap-3 z-30">
         {railItems.map((item) => {
           const active = tab === item.id;
           const showTooltip = tooltip.visibleId === item.id;
@@ -295,10 +205,10 @@ export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps)
                 style={
                   active ? { backgroundColor: "var(--ghub-accent)" } : undefined
                 }
-                className={`w-11 h-11 rounded-md flex items-center justify-center transition-all duration-150 cursor-pointer active:scale-[0.95] ${
+                className={`w-12 h-12 rounded-sm flex items-center justify-center transition-colors duration-150 cursor-pointer ${
                   active
-                    ? "text-[#08080A]"
-                    : "text-[#8A8A96] hover:text-white hover:bg-[#18181F]"
+                    ? "text-[#0B0C0E]"
+                    : "text-[#8E96A4] hover:text-white hover:bg-[#191D25]"
                 }`}
               >
                 {item.icon}
@@ -306,7 +216,7 @@ export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps)
               {showTooltip && (
                 <span
                   role="tooltip"
-                  className="pointer-events-none select-none absolute left-13 top-1/2 -translate-y-1/2 px-2.5 py-1 rounded-md bg-[#181820] border border-[#2C2C38] text-[11px] font-semibold text-white whitespace-nowrap z-50 shadow-lg"
+                  className="pointer-events-none select-none absolute left-14 top-1/2 -translate-y-1/2 px-3 py-1.5 rounded-sm bg-[#1A1E26] border border-[#2C323E] text-xs font-semibold text-white whitespace-nowrap z-50 shadow-lg"
                 >
                   {item.label}
                 </span>
@@ -316,15 +226,14 @@ export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps)
         })}
       </aside>
 
-      {/* Middle Configuration Panel (~330px) */}
       <section
         key={tab}
-        className="w-[332px] shrink-0 bg-[#121216] border-r border-[#1F1F27] overflow-y-auto p-5 animate-ghub-view"
+        className="w-[440px] xl:w-[464px] shrink-0 bg-[#14161B] border-r border-[#22262E] overflow-y-auto p-7 animate-ghub-view"
       >
         <Suspense
           fallback={
-            <div className="py-8 text-center text-xs text-[#8A8A96]">
-              Loading panel…
+            <div className="py-10 text-center text-xs text-[#8E96A4]">
+              Loading…
             </div>
           }
         >
@@ -385,26 +294,23 @@ export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps)
         </Suspense>
       </section>
 
-      {/* Right Device Showcase */}
       <main
-        className="flex-1 bg-[#08080A] relative flex flex-col items-center justify-center p-6 overflow-hidden"
+        className="flex-1 bg-[#0E0F12] relative flex flex-col items-center justify-center p-10 overflow-hidden"
         style={{
-          backgroundImage: `radial-gradient(circle at center, ${glowColor}1F 0%, transparent 55%)`,
+          backgroundImage: `radial-gradient(circle at center, ${glowColor}14 0%, transparent 56%)`,
         }}
       >
         {isMouse && tab === "assignments" ? (
-          /* G403 HERO Interactive Callout Showcase */
-          <div className="relative w-full max-w-[640px] h-[460px] flex items-center justify-center">
+          <div className="relative w-full max-w-[660px] h-[500px] flex items-center justify-center">
             <img
               src={deviceImageUrl(device.image_key)}
               alt={device.name}
               loading="lazy"
               decoding="async"
               draggable={false}
-              className="h-[400px] w-auto object-contain select-none"
+              className="h-[430px] w-auto object-contain select-none"
             />
 
-            {/* Crisp Leader Lines SVG */}
             <svg
               viewBox="0 0 100 100"
               preserveAspectRatio="none"
@@ -421,7 +327,7 @@ export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps)
                     <polyline
                       points={`${c.anchorX},${c.anchorY} ${kneeX},${c.labelY} ${c.labelX},${c.labelY}`}
                       fill="none"
-                      stroke={isSelected ? "#00B8FC" : "#4A4A58"}
+                      stroke={isSelected ? "#00B8FC" : "#4A5160"}
                       strokeWidth={isSelected ? "0.45" : "0.28"}
                     />
                   </g>
@@ -429,7 +335,6 @@ export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps)
               })}
             </svg>
 
-            {/* Interactive Anchor Dots & Labels */}
             {G403_CALLOUTS.map((c) => {
               const isSelected = selectedButton === c.index;
               const mapped =
@@ -437,7 +342,6 @@ export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps)
                 (c.index === 5 ? "dpi_cycle_up" : `button ${c.index + 1}`);
               return (
                 <div key={c.code}>
-                  {/* Dot on mouse button */}
                   <button
                     type="button"
                     onClick={() => setSelectedButton(c.index)}
@@ -449,7 +353,6 @@ export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps)
                         : "w-2.5 h-2.5 bg-white/90 hover:bg-[#00B8FC] z-10"
                     }`}
                   />
-                  {/* Callout label */}
                   <button
                     type="button"
                     onClick={() => setSelectedButton(c.index)}
@@ -458,13 +361,13 @@ export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps)
                       right: c.side === "right" ? "2%" : undefined,
                       top: `${c.labelY}%`,
                     }}
-                    className={`absolute -translate-y-1/2 px-2.5 py-1 rounded border text-xs transition-colors cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
+                    className={`absolute -translate-y-1/2 px-3.5 py-2 rounded-sm border text-xs transition-colors cursor-pointer whitespace-nowrap flex items-center gap-2 ${
                       isSelected
                         ? "bg-[#00B8FC]/15 border-[#00B8FC] text-white"
-                        : "bg-[#141418]/90 border-[#26262E] text-[#D1D1DA] hover:border-[#4A4A58] hover:text-white"
+                        : "bg-[#14161B]/95 border-[#282D37] text-[#D5DAE2] hover:border-[#3E4554] hover:text-white"
                     }`}
                   >
-                    <span className="text-[10px] font-bold text-[#00B8FC]">
+                    <span className="text-[11px] font-bold text-[#00B8FC]">
                       {c.code}
                     </span>
                     <span className="font-medium">
@@ -476,35 +379,41 @@ export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps)
             })}
           </div>
         ) : (
-          /* Clean Studio Product Showcase */
-          <div className="flex flex-col items-center gap-6 z-10">
+          <div className="flex flex-col items-center gap-8 z-10">
             <img
               src={deviceImageUrl(device.image_key)}
               alt={device.name}
               loading="lazy"
               decoding="async"
               draggable={false}
-              className="w-[380px] h-[380px] object-contain select-none"
+              className="w-[410px] h-[410px] object-contain select-none"
             />
-            <div className="flex items-center gap-3 text-xs">
+            <div className="flex items-center gap-6 text-[13px] text-[#B8C0CC] border-t border-[#22262E] pt-4 px-4">
               {isMouse ? (
                 <>
-                  <span className="px-3 py-1.5 rounded-md bg-[#141418] border border-[#26262E] text-[#D1D1DA] font-medium">
+                  <span className="font-semibold text-white tabular-nums">
                     {status.g403.active_dpi ?? "--"} DPI
                   </span>
-                  <span className="px-3 py-1.5 rounded-md bg-[#141418] border border-[#26262E] text-[#D1D1DA] font-medium">
+                  <span className="w-px h-4 bg-[#282D37]" />
+                  <span className="font-medium tabular-nums">
                     {status.g403.polling_rate_hz ?? "--"} Hz
+                  </span>
+                  <span className="w-px h-4 bg-[#282D37]" />
+                  <span className="text-[#8E96A4] capitalize">
+                    {status.g403.rgb.effect === "cycle"
+                      ? "Color Cycle"
+                      : status.g403.rgb.effect.replace("_", " ")}
                   </span>
                 </>
               ) : (
                 <>
-                  <span className="px-3 py-1.5 rounded-md bg-[#141418] border border-[#26262E] text-[#D1D1DA] font-medium">
+                  <span className="font-semibold text-white tabular-nums">
                     {status.g733.battery.percentage !== null &&
                     (status.g733.connected ||
                       status.g733.usb_charging_connected ||
                       status.g733.battery.charging === "charging" ||
                       status.g733.battery.charging === "full")
-                      ? `Battery ${status.g733.battery.percentage}%`
+                      ? `${status.g733.battery.percentage}%`
                       : status.g733.battery.charging === "full"
                         ? "Fully Charged"
                         : status.g733.usb_charging_connected ||
@@ -516,9 +425,12 @@ export const DeviceDetail = memo(function DeviceDetail(props: DeviceDetailProps)
                     status.g733.usb_charging_connected ||
                     status.g733.battery.charging === "charging" ||
                     status.g733.battery.charging === "full") && (
-                    <span className="px-3 py-1.5 rounded-md bg-[#141418] border border-[#26262E] text-[#9A9AA6]">
-                      {formatBatteryStatus(status.g733.battery)}
-                    </span>
+                    <>
+                      <span className="w-px h-4 bg-[#282D37]" />
+                      <span className="text-[#8E96A4]">
+                        {formatBatteryStatus(status.g733.battery)}
+                      </span>
+                    </>
                   )}
                 </>
               )}

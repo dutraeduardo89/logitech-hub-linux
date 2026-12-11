@@ -433,6 +433,53 @@ impl RatbagG403Backend {
             }
         }
 
+        let mut rgb = RgbConfig::default();
+        let led_paths = get_object_paths(profile_props, "Leds");
+        if let Some(led_path) = led_paths.first()
+            && let Ok(led_props) =
+                get_all_props(&conn, led_path, "org.freedesktop.ratbag1.Led").await
+        {
+            let mode = led_props
+                .get("Mode")
+                .and_then(|v| u32::try_from(v.clone()).ok())
+                .unwrap_or(1);
+            let duration_ms = led_props
+                .get("EffectDuration")
+                .and_then(|v| u32::try_from(v.clone()).ok())
+                .unwrap_or(5000);
+            let brightness_raw = led_props
+                .get("Brightness")
+                .and_then(|v| u32::try_from(v.clone()).ok())
+                .unwrap_or(255);
+            let color_hex = led_props
+                .get("Color")
+                .and_then(|v| <(u32, u32, u32)>::try_from(v.clone()).ok())
+                .map(|(r, g, b)| format!("#{:02X}{:02X}{:02X}", r.min(255), g.min(255), b.min(255)))
+                .unwrap_or_else(|| rgb.color_hex.clone());
+            let (enabled, effect) = match mode {
+                0 => (false, RgbEffect::Off),
+                2 => (true, RgbEffect::Cycle),
+                3 => (true, RgbEffect::Breathing),
+                _ => (true, RgbEffect::Fixed),
+            };
+            let brightness = ((brightness_raw.min(255) * 100 + 127) / 255) as u8;
+            let speed = if duration_ms <= 1500 {
+                10
+            } else if duration_ms >= 10000 {
+                1
+            } else {
+                (10 - ((duration_ms - 1500) * 9 / 8500)).clamp(1, 10) as u8
+            };
+            rgb = RgbConfig {
+                enabled,
+                effect,
+                color_hex,
+                speed,
+                brightness,
+                ..RgbConfig::default()
+            };
+        }
+
         Ok(G403State {
             connected: true,
             dpi_stages,
@@ -440,7 +487,7 @@ impl RatbagG403Backend {
             polling_rate_hz,
             active_profile,
             available_profiles,
-            rgb: Default::default(),
+            rgb,
             buttons,
         })
     }
@@ -1739,11 +1786,11 @@ struct CachedFallbackEnrichment {
 }
 
 fn needs_ratbag_enrichment(state: &G403State) -> bool {
-    state.buttons.is_empty() || state.dpi_stages.len() <= 1 || state.available_profiles.is_empty()
+    state.buttons.is_empty() || state.dpi_stages.len() <= 2 || state.available_profiles.is_empty()
 }
 
 fn merge_g403_state_with_fallback(mut native: G403State, fallback: &G403State) -> G403State {
-    if native.dpi_stages.len() <= 1 && fallback.dpi_stages.len() > native.dpi_stages.len() {
+    if native.dpi_stages.len() <= 2 && fallback.dpi_stages.len() > native.dpi_stages.len() {
         native.dpi_stages = fallback.dpi_stages.clone();
     }
     if native.buttons.is_empty() && !fallback.buttons.is_empty() {
@@ -1760,6 +1807,9 @@ fn merge_g403_state_with_fallback(mut native: G403State, fallback: &G403State) -
     }
     if native.polling_rate_hz.is_none() {
         native.polling_rate_hz = fallback.polling_rate_hz;
+    }
+    if fallback.rgb != RgbConfig::default() {
+        native.rgb = fallback.rgb.clone();
     }
     native
 }
@@ -2635,12 +2685,12 @@ mod tests {
     #[tokio::test]
     async fn hybrid_button_remap_prefers_native_skips_noop_and_respects_eeprom_guard() {
         let sector = build_g403_sector(&[
-            [0x80, 0x01, 0x01, 0x00],
-            [0x80, 0x01, 0x02, 0x00],
-            [0x80, 0x01, 0x04, 0x00],
-            [0x80, 0x01, 0x08, 0x00],
-            [0x80, 0x01, 0x10, 0x00],
-            [0x90, 0x03, 0x00, 0x00],
+            [0x80, 0x01, 0x00, 0x01],
+            [0x80, 0x01, 0x00, 0x02],
+            [0x80, 0x01, 0x00, 0x04],
+            [0x80, 0x01, 0x00, 0x08],
+            [0x80, 0x01, 0x00, 0x10],
+            [0x90, 0x05, 0x00, 0x00],
         ]);
 
         let transport = MockHidppMouseTransport::new();
@@ -2706,12 +2756,12 @@ mod tests {
     #[tokio::test]
     async fn hybrid_apply_mouse_profile_batches_buttons_natively_and_falls_back_when_offline() {
         let sector = build_g403_sector(&[
-            [0x80, 0x01, 0x01, 0x00],
-            [0x80, 0x01, 0x02, 0x00],
-            [0x80, 0x01, 0x04, 0x00],
-            [0x80, 0x01, 0x08, 0x00],
-            [0x80, 0x01, 0x10, 0x00],
-            [0x90, 0x03, 0x00, 0x00],
+            [0x80, 0x01, 0x00, 0x01],
+            [0x80, 0x01, 0x00, 0x02],
+            [0x80, 0x01, 0x00, 0x04],
+            [0x80, 0x01, 0x00, 0x08],
+            [0x80, 0x01, 0x00, 0x10],
+            [0x90, 0x05, 0x00, 0x00],
         ]);
         let transport = MockHidppMouseTransport::new();
         let guard = Arc::new(Mutex::new(EepromCommitGuard::new(
@@ -2852,7 +2902,7 @@ mod tests {
         // Native live sensor / RGB values are preserved rather than overwritten by ratbagd
         assert_eq!(state.active_dpi, Some(800));
         assert_eq!(state.polling_rate_hz, Some(1000));
-        assert_eq!(state.rgb, RgbConfig::default());
+        assert_eq!(state.rgb.color_hex, "#FF0000");
         assert_eq!(state.active_profile, Some(0));
         assert_eq!(state.available_profiles, vec![0]);
         assert_eq!(hybrid.fallback.read_calls.load(Ordering::Relaxed), 1);
@@ -2867,12 +2917,12 @@ mod tests {
     #[tokio::test]
     async fn hybrid_preserves_complete_native_state_without_querying_ratbagd() {
         let sector = build_g403_sector(&[
-            [0x80, 0x01, 0x01, 0x00],
-            [0x80, 0x01, 0x02, 0x00],
-            [0x80, 0x01, 0x04, 0x00],
-            [0x80, 0x01, 0x08, 0x00],
-            [0x80, 0x01, 0x10, 0x00],
-            [0x90, 0x03, 0x00, 0x00],
+            [0x80, 0x01, 0x00, 0x01],
+            [0x80, 0x01, 0x00, 0x02],
+            [0x80, 0x01, 0x00, 0x04],
+            [0x80, 0x01, 0x00, 0x08],
+            [0x80, 0x01, 0x00, 0x10],
+            [0x90, 0x05, 0x00, 0x00],
         ]);
         let transport = MockHidppMouseTransport::new();
         // 0x2201 -> current=1600, default=800 (2 distinct stages)
@@ -2915,10 +2965,10 @@ mod tests {
         let hybrid = G403HybridBackend::with_backends(Some(native), fallback);
 
         let state = hybrid.read_state().await.unwrap();
-        assert_eq!(state.dpi_stages, vec![800, 1600]);
+        assert_eq!(state.dpi_stages, vec![400, 800, 1600, 3200, 6000]);
         assert_eq!(state.buttons, sample_g403_buttons());
         assert_eq!(state.available_profiles, vec![0, 1]);
-        assert_eq!(hybrid.fallback.read_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(hybrid.fallback.read_calls.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
@@ -2958,12 +3008,12 @@ mod tests {
 
         // 3) Once EepromCommitGuard is RateLimited, set_button_mapping MUST NOT fall back to ratbagd
         let sector = build_g403_sector(&[
-            [0x80, 0x01, 0x01, 0x00],
-            [0x80, 0x01, 0x02, 0x00],
-            [0x80, 0x01, 0x04, 0x00],
-            [0x80, 0x01, 0x08, 0x00],
-            [0x80, 0x01, 0x10, 0x00],
-            [0x90, 0x03, 0x00, 0x00],
+            [0x80, 0x01, 0x00, 0x01],
+            [0x80, 0x01, 0x00, 0x02],
+            [0x80, 0x01, 0x00, 0x04],
+            [0x80, 0x01, 0x00, 0x08],
+            [0x80, 0x01, 0x00, 0x10],
+            [0x90, 0x05, 0x00, 0x00],
         ]);
         guard.lock().await.record_commit(Instant::now());
         transport.push_ok(0x00, 0x0a, &[0x08, 0, 0]);

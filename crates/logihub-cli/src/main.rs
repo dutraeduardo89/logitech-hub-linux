@@ -391,7 +391,13 @@ fn print_battery(battery: &BatteryState) {
         "Battery: {pct} ({mv}, {})",
         format_charging(battery.charging)
     );
-    if let Some(mins) = battery.estimated_minutes {
+    if let Some(mins) = if battery.charging == ChargingState::Charging {
+        battery
+            .estimated_charge_minutes
+            .or(battery.estimated_minutes)
+    } else {
+        battery.estimated_minutes
+    } {
         let label = if battery.charging == ChargingState::Charging {
             "Estimated to full"
         } else {
@@ -780,6 +786,7 @@ mod tests {
                 voltage_mv: Some(4100),
                 charging: ChargingState::Discharging,
                 estimated_minutes: Some(420),
+                estimated_charge_minutes: None,
             }),
             None,
             None,

@@ -13,7 +13,7 @@ const SettingsPanel = lazy(() =>
 
 function PanelLoadingFallback() {
   return (
-    <div className="flex-1 flex items-center justify-center bg-[#08080A] text-xs text-[#8A8A96]">
+    <div className="flex-1 flex items-center justify-center bg-[#0B0C0E] text-xs text-[#949BA6]">
       Loading…
     </div>
   );
@@ -525,7 +525,7 @@ export default function App() {
   );
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-[#08080A] text-white overflow-hidden">
+    <div className="h-screen w-screen flex flex-col bg-[#0B0C0E] text-white overflow-hidden">
       <TopBar
         selectedDeviceName={selectedDeviceName}
         settingsOpen={settingsOpen}
@@ -622,7 +622,7 @@ export default function App() {
       )}
 
       {toast && (
-        <div className="fixed bottom-4 right-5 z-40 px-3.5 py-2 rounded-lg bg-[#14141A] border border-[#2C2C38] text-xs text-[#E4E4EC] animate-ghub-view pointer-events-none">
+        <div className="fixed bottom-5 right-6 z-40 px-4 py-2.5 rounded-md bg-[#181B20] border border-[#262A32] text-xs text-[#E6E9EF] shadow-xl animate-ghub-view pointer-events-none">
           {toast}
         </div>
       )}

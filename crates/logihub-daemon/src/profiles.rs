@@ -617,7 +617,20 @@ mod tests {
         let gaming = cfg.profiles.get("gaming").unwrap().clone();
         let state = Arc::new(RwLock::new(DaemonState::new(cfg, cfg_path.clone())));
 
-        let _warnings = apply_profile(&gaming, &state).await;
+        let st_clone = Arc::clone(&state);
+        let expected = gaming.mouse.buttons.clone();
+        let warnings = apply_profile_with(
+            async move {
+                let mut guard = st_clone.write().await;
+                guard.status.g403.buttons = expected;
+                Vec::new()
+            },
+            async { Vec::new() },
+            async { Vec::new() },
+            async { Vec::new() },
+        )
+        .await;
+        assert!(warnings.is_empty());
 
         let guard = state.read().await;
         assert_eq!(

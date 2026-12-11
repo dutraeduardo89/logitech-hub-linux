@@ -1,12 +1,13 @@
 //! Logitech G733 LIGHTSPEED HID++ 2.0 hardware communication and dynamic feature discovery.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::path::Path;
 
 use hidapi::{HidApi, HidDevice};
 use logihub_core::error::LogiHubError;
 use logihub_core::models::{BatteryState, ChargingState, RgbConfig, RgbEffect};
-use tracing::{debug, warn};
+use tracing::{debug, info};
 
 use crate::battery::percentage_to_voltage;
 use crate::rgb::{
@@ -65,6 +66,18 @@ pub struct G733RawBattery {
     pub reported_pct: Option<u8>,
 }
 
+/// Spontaneous asynchronous HID++ event emitted by the G733 LIGHTSPEED dongle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum G733AsyncEvent {
+    /// Headset broadcast an immediate battery/charging telemetry update.
+    Battery(G733RawBattery),
+    /// Dongle reported wireless link state transition (`0x41` DeviceConnection).
+    LinkChanged {
+        /// `true` when the wireless headset link became active, `false` when disconnected/standby.
+        connected: bool,
+    },
+}
+
 /// Hardware backend abstraction for querying G733 battery telemetry.
 pub trait G733Backend: Send {
     /// Polls the headset for a raw battery reading.
@@ -72,7 +85,7 @@ pub trait G733Backend: Send {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BatteryFeature {
+pub(crate) enum BatteryFeature {
     Adc1f20(u8),
     Unified1004(u8),
     Voltage1001(u8),
@@ -80,11 +93,52 @@ enum BatteryFeature {
 }
 
 #[derive(Debug, Default, Clone, Copy)]
-struct G733Features {
-    rgb: Option<u8>,
-    sidetone: Option<u8>,
-    timeout: Option<u8>,
-    battery: Option<BatteryFeature>,
+pub(crate) struct G733Features {
+    pub(crate) rgb: Option<u8>,
+    pub(crate) sidetone: Option<u8>,
+    pub(crate) timeout: Option<u8>,
+    pub(crate) battery: Option<BatteryFeature>,
+}
+
+/// Decodes a spontaneous/asynchronous HID++ frame received from the G733 dongle.
+pub(crate) fn parse_g733_async_frame(
+    buf: &[u8],
+    features: &G733Features,
+) -> Option<G733AsyncEvent> {
+    if buf.len() < 7 || (buf[0] != HIDPP_LONG_REPORT_ID && buf[0] != HIDPP_SHORT_REPORT_ID) {
+        return None;
+    }
+
+    // HID++ 1.0 receiver wireless link notification (sub-ID 0x41: bit 6 set = link off/standby).
+    if buf[2] == 0x41 {
+        let link_off = (buf[4] & 0x40) != 0;
+        return Some(G733AsyncEvent::LinkChanged {
+            connected: !link_off,
+        });
+    }
+
+    // Unsolicited HID++ 2.0 event broadcast uses software_id == 0x00 in low nibble of buf[3].
+    let sw_id = buf[3] & 0x0f;
+    if sw_id != 0x00 {
+        return None;
+    }
+
+    let feat_idx = buf[2];
+    match features.battery {
+        Some(BatteryFeature::Adc1f20(idx)) if feat_idx == idx => {
+            parse_battery_1f20(buf).map(G733AsyncEvent::Battery)
+        }
+        Some(BatteryFeature::Unified1004(idx)) if feat_idx == idx => {
+            parse_battery_1004(buf).map(G733AsyncEvent::Battery)
+        }
+        Some(BatteryFeature::Voltage1001(idx)) if feat_idx == idx => {
+            parse_battery_1001(buf).map(G733AsyncEvent::Battery)
+        }
+        Some(BatteryFeature::Level1000(idx)) if feat_idx == idx => {
+            parse_battery_1000(buf).map(G733AsyncEvent::Battery)
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn parse_battery_1f20(buf: &[u8]) -> Option<G733RawBattery> {
@@ -229,11 +283,12 @@ pub fn build_g733_led_params_with_brightness(
         }
         RgbEffect::Breathing => {
             params[1] = 0x02;
-            params[2] = scaled.0;
-            params[3] = scaled.1;
-            params[4] = scaled.2;
+            params[2] = rgb.0;
+            params[3] = rgb.1;
+            params[4] = rgb.2;
             params[5] = p_hi;
             params[6] = p_lo;
+            params[7] = 0x00; // waveform = 0x00
             params[8] = clamped_bright.clamp(1, 100);
         }
         RgbEffect::Cycle => {
@@ -254,6 +309,8 @@ pub fn build_g733_led_params_with_brightness(
 pub struct HidapiG733Backend {
     device: Option<HidDevice>,
     features: G733Features,
+    pending_events: VecDeque<G733AsyncEvent>,
+    standby: bool,
 }
 
 impl HidapiG733Backend {
@@ -262,6 +319,8 @@ impl HidapiG733Backend {
         Self {
             device: None,
             features: G733Features::default(),
+            pending_events: VecDeque::new(),
+            standby: false,
         }
     }
 
@@ -400,31 +459,48 @@ impl HidapiG733Backend {
         let idx = match get_idx(&self.features) {
             Some(i) => i,
             None => {
-                self.rediscover_features()?;
+                self.discover_all_features()?;
                 get_idx(&self.features)
                     .ok_or_else(|| LogiHubError::Unsupported(missing_msg.to_string()))?
             }
         };
 
         match self.hidpp_request(idx, fn_sw, params) {
-            Ok(resp) => Ok(resp),
+            Ok(resp) => {
+                self.note_online();
+                Ok(resp)
+            }
             Err(err) if is_hidpp_error_05(&err) => {
-                warn!("G733 returned HID++ 0x05; triggering immediate Root (0x0000) rediscovery");
-                self.rediscover_features()?;
+                debug!(
+                    "G733 returned HID++ 0x05; refreshing Root (0x0000) features on open handle"
+                );
+                self.features = G733Features::default();
+                self.discover_all_features()?;
                 let new_idx = get_idx(&self.features)
                     .ok_or_else(|| LogiHubError::Unsupported(missing_msg.to_string()))?;
-                self.hidpp_request(new_idx, fn_sw, params)
+                let resp = self.hidpp_request(new_idx, fn_sw, params)?;
+                self.note_online();
+                Ok(resp)
             }
             Err(err) => Err(err),
         }
     }
 
-    fn rediscover_features(&mut self) -> Result<(), LogiHubError> {
-        self.reset_connection();
-        self.ensure_connected()
+    fn note_online(&mut self) {
+        if self.standby {
+            self.standby = false;
+            info!("Logitech G733 HID++ link active");
+        }
     }
 
-    fn ensure_connected(&mut self) -> Result<(), LogiHubError> {
+    fn note_standby(&mut self) {
+        if !self.standby {
+            self.standby = true;
+            debug!("Logitech G733 headset offline or in standby; keeping dongle handle open");
+        }
+    }
+
+    fn ensure_dongle_open(&mut self) -> Result<(), LogiHubError> {
         if self.device.is_some() {
             return Ok(());
         }
@@ -452,28 +528,27 @@ impl HidapiG733Backend {
         let dev = api
             .open_path(&path)
             .map_err(|err| LogiHubError::Hardware(format!("failed to open G733: {err}")))?;
-        debug!("opened G733 HID++ interface");
+        debug!("opened persistent G733 HID++ dongle interface");
         self.device = Some(dev);
+        Ok(())
+    }
 
-        let timeout = self.discover_feature(FEATURE_ID_BATTERY_ADC);
-        let battery = timeout
-            .map(BatteryFeature::Adc1f20)
-            .or_else(|| {
-                self.discover_feature(FEATURE_ID_UNIFIED_BATTERY)
-                    .map(BatteryFeature::Unified1004)
-            })
-            .or_else(|| {
-                self.discover_feature(FEATURE_ID_BATTERY_VOLTAGE)
-                    .map(BatteryFeature::Voltage1001)
-            })
-            .or_else(|| {
-                self.discover_feature(FEATURE_ID_BATTERY_LEVEL)
-                    .map(BatteryFeature::Level1000)
-            });
+    fn discover_all_features(&mut self) -> Result<(), LogiHubError> {
+        let timeout = self.discover_feature(FEATURE_ID_BATTERY_ADC)?;
+        let battery = if let Some(idx) = timeout {
+            Some(BatteryFeature::Adc1f20(idx))
+        } else if let Some(idx) = self.discover_feature(FEATURE_ID_UNIFIED_BATTERY)? {
+            Some(BatteryFeature::Unified1004(idx))
+        } else if let Some(idx) = self.discover_feature(FEATURE_ID_BATTERY_VOLTAGE)? {
+            Some(BatteryFeature::Voltage1001(idx))
+        } else {
+            self.discover_feature(FEATURE_ID_BATTERY_LEVEL)?
+                .map(BatteryFeature::Level1000)
+        };
 
         self.features = G733Features {
-            rgb: self.discover_feature(FEATURE_ID_RGB_EFFECTS),
-            sidetone: self.discover_feature(FEATURE_ID_SIDETONE),
+            rgb: self.discover_feature(FEATURE_ID_RGB_EFFECTS)?,
+            sidetone: self.discover_feature(FEATURE_ID_SIDETONE)?,
             timeout,
             battery,
         };
@@ -481,13 +556,29 @@ impl HidapiG733Backend {
         Ok(())
     }
 
-    fn discover_feature(&mut self, feature_id: u16) -> Option<u8> {
+    fn ensure_connected(&mut self) -> Result<(), LogiHubError> {
+        self.ensure_dongle_open()?;
+        if self.features.battery.is_none()
+            && self.features.rgb.is_none()
+            && self.features.sidetone.is_none()
+        {
+            self.discover_all_features()?;
+        }
+        Ok(())
+    }
+
+    fn discover_feature(&mut self, feature_id: u16) -> Result<Option<u8>, LogiHubError> {
         let [hi, lo] = feature_id.to_be_bytes();
-        let resp = self
-            .hidpp_request(FEATURE_ROOT, ROOT_GET_FEATURE_FN, &[hi, lo])
-            .ok()?;
-        let idx = resp[4];
-        if idx == 0 { None } else { Some(idx) }
+        match self.hidpp_request(FEATURE_ROOT, ROOT_GET_FEATURE_FN, &[hi, lo]) {
+            Ok(resp) => {
+                let idx = resp[4];
+                Ok(if idx == 0 { None } else { Some(idx) })
+            }
+            // If headset is in standby, propagate DeviceNotFound without dropping the dongle handle;
+            // real USB I/O errors already cleared the handle inside hidpp_request.
+            Err(err @ (LogiHubError::DeviceNotFound(_) | LogiHubError::Hardware(_))) => Err(err),
+            Err(_) => Ok(None),
+        }
     }
 
     fn hidpp_request(
@@ -511,7 +602,7 @@ impl HidapiG733Backend {
         };
 
         if let Err(err) = device.write(&req) {
-            self.reset_connection();
+            self.drop_handle_on_io_error();
             return Err(LogiHubError::Hardware(format!("HID++ write failed: {err}")));
         }
 
@@ -520,7 +611,7 @@ impl HidapiG733Backend {
             let read = match device.read_timeout(&mut buf, READ_TIMEOUT_MS) {
                 Ok(n) => n,
                 Err(err) => {
-                    self.reset_connection();
+                    self.drop_handle_on_io_error();
                     return Err(LogiHubError::Hardware(format!("HID++ read failed: {err}")));
                 }
             };
@@ -534,19 +625,70 @@ impl HidapiG733Backend {
                 if buf[2] == HIDPP_ERROR_FEATURE && buf[3] == feature_idx {
                     let code = buf[5];
                     if code == 0x05 {
-                        self.reset_connection();
+                        // Error 0x05 means wireless link/index stale while headset is asleep/waking;
+                        // keep the dongle handle open instead of tearing down /dev/hidraw in a loop.
+                        self.note_standby();
+                        return Err(LogiHubError::DeviceNotFound(format!(
+                            "G733 HID++ error code 0x{code:02x} for feature 0x{feature_idx:02x}"
+                        )));
                     }
                     return Err(LogiHubError::Hardware(format!(
                         "G733 HID++ error code 0x{code:02x} for feature 0x{feature_idx:02x}"
                     )));
                 }
+                if let Some(ev) = parse_g733_async_frame(&buf[..read], &self.features) {
+                    self.pending_events.push_back(ev);
+                }
             }
         }
 
-        self.reset_connection();
-        Err(LogiHubError::Hardware(
-            "timed out waiting for G733 HID++ response".into(),
+        // Timed out waiting for headset reply — headset is off or in standby; keep dongle handle open.
+        self.note_standby();
+        Err(LogiHubError::DeviceNotFound(
+            "Logitech G733 headset offline or in standby".into(),
         ))
+    }
+
+    /// Drains any pending spontaneous HID++ reports from the open dongle `/dev/hidraw` handle
+    /// without blocking or tearing down the handle on standby.
+    pub fn drain_async_events(&mut self) -> Vec<G733AsyncEvent> {
+        let mut out = Vec::new();
+        while let Some(ev) = self.pending_events.pop_front() {
+            out.push(ev);
+        }
+
+        if self.device.is_none() && self.ensure_dongle_open().is_err() {
+            return out;
+        }
+
+        for _ in 0..16 {
+            let Some(device) = self.device.as_ref() else {
+                break;
+            };
+            let mut buf = [0u8; 20];
+            match device.read_timeout(&mut buf, 0) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Some(ev) = parse_g733_async_frame(&buf[..n], &self.features) {
+                        if matches!(
+                            ev,
+                            G733AsyncEvent::LinkChanged { connected: true }
+                                | G733AsyncEvent::Battery(_)
+                        ) {
+                            self.note_online();
+                        } else if matches!(ev, G733AsyncEvent::LinkChanged { connected: false }) {
+                            self.note_standby();
+                        }
+                        out.push(ev);
+                    }
+                }
+                Err(_) => {
+                    self.drop_handle_on_io_error();
+                    break;
+                }
+            }
+        }
+        out
     }
 
     /// Returns `true` if a persistent HID++ device handle is currently open.
@@ -554,11 +696,21 @@ impl HidapiG733Backend {
         self.device.is_some()
     }
 
-    /// Closes the current HID++ handle and clears cached feature indices.
-    pub fn reset_connection(&mut self) {
-        warn!("resetting G733 HID++ handle");
+    fn drop_handle_on_io_error(&mut self) {
+        debug!("dropping G733 HID++ handle after USB/I/O disconnect");
         self.device = None;
         self.features = G733Features::default();
+        self.pending_events.clear();
+        self.standby = false;
+    }
+
+    /// Closes the current HID++ handle and clears cached feature indices.
+    pub fn reset_connection(&mut self) {
+        debug!("closing G733 HID++ handle");
+        self.device = None;
+        self.features = G733Features::default();
+        self.pending_events.clear();
+        self.standby = false;
     }
 }
 
@@ -591,6 +743,10 @@ impl crate::hid_actor::G733ActorTransport for HidapiG733Backend {
         poll_wired_g733_battery()
     }
 
+    fn drain_async_events(&mut self) -> Vec<G733AsyncEvent> {
+        HidapiG733Backend::drain_async_events(self)
+    }
+
     fn invalidate(&mut self) {
         if self.device.is_some() {
             self.reset_connection();
@@ -610,8 +766,8 @@ impl G733Backend for HidapiG733Backend {
         let feature = self.features.battery.ok_or_else(|| {
             LogiHubError::Unsupported("G733 battery feature not discovered".into())
         })?;
-        // Single fast probe; on 0x05/timeout the daemon poll loop runs a 600ms fast-verify burst.
-        match feature {
+        // Single fast probe; on 0x05/timeout the daemon poll loop handles standby cleanly.
+        let res = match feature {
             BatteryFeature::Adc1f20(idx) => {
                 let buf = self.hidpp_request(idx, BATTERY_GET_VOLTAGE_FN, &[])?;
                 parse_battery_1f20(&buf).ok_or_else(|| {
@@ -636,7 +792,11 @@ impl G733Backend for HidapiG733Backend {
                     LogiHubError::Hardware("invalid G733 0x1000 battery frame".into())
                 })
             }
+        };
+        if res.is_ok() {
+            self.note_online();
         }
+        res
     }
 }
 
@@ -891,7 +1051,7 @@ fn wired_hidpp_request(
 }
 
 fn is_hidpp_error_05(err: &LogiHubError) -> bool {
-    matches!(err, LogiHubError::Hardware(msg) if msg.contains("error code 0x05"))
+    matches!(err, LogiHubError::Hardware(msg) | LogiHubError::DeviceNotFound(msg) if msg.contains("error code 0x05"))
 }
 
 #[cfg(test)]
@@ -1027,5 +1187,56 @@ mod tests {
         let full = parse_battery_1000(&[0x10, 0x01, 0x04, 0x0a, 100, 0x00, 0x03]).unwrap();
         assert_eq!(full.reported_pct, Some(100));
         assert_eq!(full.charging, ChargingState::Full);
+    }
+
+    #[test]
+    fn parse_g733_async_frame_decodes_link_events_and_unsolicited_battery() {
+        let feats = G733Features {
+            rgb: Some(0x06),
+            sidetone: Some(0x07),
+            timeout: Some(0x05),
+            battery: Some(BatteryFeature::Adc1f20(0x05)),
+        };
+
+        // HID++ 1.0 link connected (0x41, bit 6 clear) and link standby/off (0x41, bit 6 set)
+        assert_eq!(
+            parse_g733_async_frame(&[0x10, 0xff, 0x41, 0x04, 0x00, 0x00, 0x00], &feats),
+            Some(G733AsyncEvent::LinkChanged { connected: true })
+        );
+        assert_eq!(
+            parse_g733_async_frame(&[0x10, 0xff, 0x41, 0x04, 0x40, 0x00, 0x00], &feats),
+            Some(G733AsyncEvent::LinkChanged { connected: false })
+        );
+
+        // Unsolicited 0x1f20 broadcast (sw_id == 0x00 -> buf[3] == 0x00)
+        let mv = 3980u16.to_be_bytes();
+        assert_eq!(
+            parse_g733_async_frame(&[0x11, 0xff, 0x05, 0x00, mv[0], mv[1], 0x02], &feats),
+            Some(G733AsyncEvent::Battery(G733RawBattery {
+                voltage_mv: 3980,
+                charging: ChargingState::Charging,
+                reported_pct: None,
+            }))
+        );
+
+        // Non-zero sw_id (0x0a) is a synchronous reply, NOT an async broadcast
+        assert_eq!(
+            parse_g733_async_frame(&[0x11, 0xff, 0x05, 0x0a, mv[0], mv[1], 0x02], &feats),
+            None
+        );
+
+        // Unified 0x1004 unsolicited broadcast
+        let feats_1004 = G733Features {
+            battery: Some(BatteryFeature::Unified1004(0x04)),
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_g733_async_frame(&[0x11, 0xff, 0x04, 0x00, 68, 0x02, 0x01], &feats_1004),
+            Some(G733AsyncEvent::Battery(G733RawBattery {
+                voltage_mv: percentage_to_voltage(68),
+                charging: ChargingState::Charging,
+                reported_pct: Some(68),
+            }))
+        );
     }
 }

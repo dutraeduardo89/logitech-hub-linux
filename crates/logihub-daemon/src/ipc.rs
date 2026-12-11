@@ -409,6 +409,19 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
                 async move { G403HybridBackend::new(hid_actor).set_active_dpi(dpi).await },
                 move |guard| {
                     persist_g403_active_dpi(guard, dpi);
+                    if guard.config.notifications.enabled {
+                        let stage_info = guard
+                            .status
+                            .g403
+                            .dpi_stages
+                            .iter()
+                            .position(|&d| d == dpi)
+                            .map(|i| (i + 1, guard.status.g403.dpi_stages.len()));
+                        tokio::spawn(async move {
+                            let _ =
+                                crate::notifications::send_dpi_notification(dpi, stage_info).await;
+                        });
+                    }
                 },
             )
             .await
@@ -440,6 +453,12 @@ async fn dispatch_command(command: IpcCommand, state: &Arc<RwLock<DaemonState>>)
                 },
                 move |guard| {
                     persist_g403_polling_rate(guard, rate_hz);
+                    if guard.config.notifications.enabled {
+                        tokio::spawn(async move {
+                            let _ =
+                                crate::notifications::send_polling_rate_notification(rate_hz).await;
+                        });
+                    }
                 },
             )
             .await
